@@ -3,6 +3,53 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.78.0 — 2026-11-28
+
+Minor: the variance-kept criterion (psytwill-space 0.3.0 rules 5.1–5.3, 5.7)
+chooses k by default. Space schema 1.22 → 1.23.
+
+### Changed
+- **`fit_block(criterion="variance_kept")` is the default** (`space fit
+  --criterion`). k is the smallest schedule k at which every non-deferred member
+  keeps ≥ `VAR_KEPT_FLOOR` (.80) of its variance in the block's reconstruction
+  S_k V_k on each fold's held-out rows (at the member's own scale, α 0). It is
+  scored in the worst fold, pooled and, whenever the rows name two or more
+  corpora, per corpus (`space fit` reads the corpora from the row ids).
+  - A corpus cell whose within-corpus variance is under `LOW_VARIANCE_RATIO`
+    (.10) of the pooled one is reported but does not decide k.
+  - A cell under `MIN_CELL_ROWS` (10) rows is not scored.
+  - A member with no scored cell blocks k.
+  - The criterion is not weighted, and its default schedule adds
+    288 / 320 / 384 / 448 (`VARIANCE_KEPT_K_SCHEDULE`).
+- **`criterion="ridge"` (`--criterion ridge`)** is the 0.1–0.2.x ridge R² +
+  neighbour-overlap criterion, unchanged. `space fit --like` keeps the source's
+  criterion (a manifest before 1.23 is a ridge fit). Naming the other criterion
+  walks k afresh under it. `--per-corpus` and outside targets
+  (`--targets`, `--leave-out`) are the ridge criterion's: under variance kept
+  they are refused before the tables load. A target's coverage is the
+  membership pass's (rule 6.4).
+
+### Added
+- **Auto-attach (rule 5.3).** The member that binds k is named, with k with and
+  without it (`binding`).
+  - A binder of whitened rank ≤ `AUTO_ATTACH_MAX_RANK` (2) leaves the block, the
+    fold maps are refitted without it (the fit's rows and the other members'
+    whiteners stay exactly as they were), and the walk reruns, repeatedly.
+  - The block is the earliest walk that reaches the walks' lowest k. Its moves
+    are `auto_attached` (with `k_with`, `k_without`, `k_cost`); later moves that
+    bought no k are `auto_attach_not_kept`.
+  - A binder of higher rank stays in the block.
+- **`fit_block(attach=...)`**: declared members kept out of the block from the
+  start, so `--like` at a fixed k (and `space subspaces`) rebuild a moved block
+  exactly.
+- `fit_block_map(whiteners=...)` reuses members' whiteners.
+- `space fit --var-kept-floor`, for a diagnostic arm.
+- **Manifest 1.23:** `criterion.name` and the rule's parameters;
+  `members_declared`, `attached_given`, `auto_attached`,
+  `auto_attach_not_kept`, `binding`, `k_walks`. Per member: `var_kept_worst` (+
+  its cell), `var_kept_per_fold`, `low_variance_cells`, `per_corpus`.
+- **Curve rows** carry `criterion`, `walk`, `status`, `var_ratio`, `var_kept`.
+
 ## 0.77.0 — 2026-11-28
 
 Minor: the stage-0 row cache (psytwill-space 0.3.0 rule 10.2). Space schema
