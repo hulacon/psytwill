@@ -15,8 +15,10 @@ import pytest
 from psytwill.cli import main
 
 N_STIM, N_BINS, LATENT = 24, 6, 2
+# the 0.2.x ridge criterion these tests were written for (`--criterion ridge`);
+# the variance-kept default's CLI paths are tests/test_variance_kept.py's
 FIT_ARGS = ["--members", "a,b", "--block", "T", "--k-schedule", "2,4", "--n-splits", "3",
-            "--n-perm", "150", "--k-nn", "10", "--eval-n", "0", "--seed", "0"]
+            "--n-perm", "150", "--k-nn", "10", "--eval-n", "0", "--seed", "0", "--criterion", "ridge"]
 
 
 def _table(path, corpus, rng, W):
@@ -217,7 +219,7 @@ def faces_table(tmp_path):
 
 
 SPLIT_ARGS = ["--block", "V", "--k-schedule", "2,4", "--n-splits", "3", "--n-perm", "150",
-              "--k-nn", "10", "--eval-n", "0", "--seed", "0"]
+              "--k-nn", "10", "--eval-n", "0", "--seed", "0", "--criterion", "ridge"]
 
 
 def test_block_default_splits_faces(faces_table, tmp_path, capsys):
@@ -270,7 +272,7 @@ def test_manifest_reports_walk_top_and_captured_share(faces_table, tmp_path):
     manifest = json.loads((out / "V_split.json").read_text())
     # concat_rank is the fold maps' full rank, not the chosen k (bug before 1.5)
     assert manifest["concat_rank"] == max(manifest["k_schedule"])
-    assert manifest["space_schema_version"] == "1.22"
+    assert manifest["space_schema_version"] == "1.23"
     for m, pm in manifest["per_member"].items():
         assert len(pm["block_captured_at_k_max"]) == 3
         assert all(0.0 <= c <= 1.0 + 1e-9 for c in pm["block_captured_at_k_max"])

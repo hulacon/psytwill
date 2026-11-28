@@ -2,14 +2,17 @@
 
 A private block is a frozen linear map from the concatenation of a block's
 member spaces (as the battery emits them, at the native grain) to ``k``
-block scores. Fitting is unsupervised; the acceptance test is the
-feature-space-geometry pre-registered subsumption criterion applied to
-every member space on held-out rows:
+block scores. Fitting is unsupervised; ``k`` is chosen on held-out rows by
+one of two criteria (``fit_block(criterion=...)``):
 
-    ridge R^2 (block scores -> space) >= ``r2_min``   AND
-    top-``k_nn`` neighbour overlap beating its permutation null at ``alpha``
-
-with ``k`` below the summed participation ratios of the members.
+* ``variance_kept`` (the default; psytwill-space 0.3.0 rules 5.1-5.3): every
+  non-deferred member keeps >= .80 of its variance in the block's
+  reconstruction, in the worst fold, pooled and per corpus; a binding member
+  of whitened rank <= 2 moves to the attached tier;
+* ``ridge`` (0.1-0.2.x, kept to rebuild those fits): the feature-space-geometry
+  pre-registered subsumption criterion, ridge R^2 (block scores -> space) >=
+  ``r2_min`` AND top-``k_nn`` neighbour overlap beating its permutation null
+  at ``alpha``.
 
 Pipeline (design on record in the psytwill-space workbench,
 ``out/space-fit-design.md``):
@@ -25,9 +28,9 @@ Pipeline (design on record in the psytwill-space workbench,
    NaN policy) -- and the PCA then runs on the pairwise-complete covariance;
 4. retention walks a ``k`` schedule and keeps the smallest ``k`` at which
    every member passes the criterion in every outer fold (block map fitted
-   on the training rows, ridge/overlap evaluated on the test rows);
-   with ``per_corpus``, inside every corpus instead, on all of its rows
-   placed out of fold (see :func:`fit_block`);
+   on the training rows, the criterion evaluated on the test rows); the
+   ridge criterion with ``per_corpus`` scores inside every corpus instead, on
+   all of its rows placed out of fold (see :func:`fit_block`);
 5. the frozen fit is refitted on all rows at that ``k``.
 
 Private blocks are grain-free: mean pooling commutes with a linear map, so
@@ -278,7 +281,16 @@ def split_members(models: Sequence[str]) -> list[str]:
 # 1.22: `row_cache` (`space fit --row-cache`, rule 10.2): the cache dir, its
 # version and environment key, each input table's content sha256, and the
 # hit / miss / rebuilt tally. None when the fit read its tables directly.
-SPACE_SCHEMA_VERSION = "1.22"
+# 1.23: the variance-kept criterion (psytwill-space 0.3.0 rules 5.1-5.3, 5.7) is
+# the default. `criterion.name` ("variance_kept" | "ridge"; absent before 1.23 =
+# ridge) with the rule's parameters; curve rows carry `criterion`, `walk`,
+# `status`, `var_ratio`, `var_kept`; per member `var_kept_worst` (+ cell),
+# `var_kept_per_fold`, `low_variance_cells`, `per_corpus` and no ridge fields.
+# Top level: `members_declared`, `attached_given`, `auto_attached` (rule 5.3
+# moves kept, each with its k cost; `auto_attach_not_kept`: later moves that
+# bought no k), `binding` (the member that sets k, k with and without it) and
+# `k_walks` (one per walk, `kept` marking the block's; empty for a ridge fit).
+SPACE_SCHEMA_VERSION = "1.23"
 TARGET_ROW_MODES = ("narrow", "block")
 WINDOW_SOURCES = ("sidecar", "battery", "undeclared")
 
@@ -621,16 +633,24 @@ def _pairwise_block_pca(W: np.ndarray, rel_tol: float = 1e-10, weights: np.ndarr
 
 def fit_block_map(spaces: dict[str, SpaceMatrix], members: Sequence[str], rows: np.ndarray,
                   *, k_max: int | None = None, weights: np.ndarray | None = None,
-                  member_scaling: str = "pr") -> BlockMap:
+                  member_scaling: str = "pr", whiteners: dict[str, SpaceWhitener] | None = None) -> BlockMap:
     """Whiteners and block PCA on ``rows``; ``weights`` (one per entry of
-    ``rows``) weight both, see :func:`fit_whitener`."""
+    ``rows``) weight both, see :func:`fit_whitener`.
+
+    ``whiteners`` reuses members' whiteners already fitted on the same rows,
+    weights and scaling (a member's whitener reads only its own columns, so a
+    block refitted without one member keeps the others' exactly)."""
     rows = np.asarray(rows)
     if weights is not None:
         weights = np.asarray(weights, dtype=float)
         if weights.shape[0] != rows.shape[0]:
             raise SpaceError("weights must have one entry per fitted row")
+    given = whiteners or {}
     whiteners = {}
     for m in members:
+        if m in given:
+            whiteners[m] = given[m]
+            continue
         X = np.asarray(spaces[m].X, dtype=float)[rows]
         ok = ~np.isnan(X).any(axis=1)
         whiteners[m] = fit_whitener(spaces[m], X[ok],
@@ -1423,12 +1443,246 @@ def _captured(bm: BlockMap, member: str, k: int) -> float:
     return float((V ** 2).sum() / ranks[i])
 
 
+# --------------------------------------------------------------------------
+# the variance-kept criterion (psytwill-space 0.3.0 rules 5.1-5.3, 5.7)
+# --------------------------------------------------------------------------
+
+#: How `fit_block` chooses k. ``variance_kept`` is psytwill-space 0.3.0's rule
+#: 5.1, which retires the ridge R^2 + neighbour-overlap criterion; ``ridge``
+#: (0.1-0.2.x) is kept so a 0.2.x fit is rebuilt as it was fitted.
+CRITERIA = ("variance_kept", "ridge")
+DEFAULT_CRITERION = "variance_kept"
+VARIANCE_KEPT_RULE = "psytwill-space 0.3.0 rules 5.1-5.3, 5.7"
+#: rule 5.1: every non-deferred member keeps at least this share of its variance
+VAR_KEPT_FLOOR = 0.80
+#: rule 5.2: a (member, corpus) cell is skipped when the member's within-corpus
+#: variance is below this share of its pooled variance (same fold's held-out rows)
+LOW_VARIANCE_RATIO = 0.10
+#: rule 5.2: a cell with fewer rows is not scored
+MIN_CELL_ROWS = 10
+#: rule 5.3: a binding member of whitened rank at most this moves to the attached tier
+AUTO_ATTACH_MAX_RANK = 2
+#: the 0.2.x schedule plus the steps between 256 and full rank that the class-5
+#: and settle-4 scoring read (V's 320 and L's 384 were set on them)
+VARIANCE_KEPT_K_SCHEDULE: tuple[int, ...] = DEFAULT_K_SCHEDULE + (288, 320, 384, 448)
+#: curve-row status of a variance-kept cell; only "scored" cells decide k
+CELL_STATUSES = ("scored", "low_variance", "too_few_rows", "no_variance")
+
+
+@dataclass
+class _HeldOut:
+    """One fold map's held-out rows: concatenated once, placed per k."""
+
+    bm: BlockMap
+    test: np.ndarray
+    W: np.ndarray  # the test rows' concatenation (not centred)
+    full: np.ndarray | None  # scores at k_max when no row is masked (sliced per k)
+    slices: dict
+    own: dict  # member -> per-direction factor from the whitened slice back to its own scale
+
+
+def _held_out(bm: BlockMap, aligned: dict[str, SpaceMatrix], test: np.ndarray) -> _HeldOut:
+    W = bm.concat(aligned, test)
+    full = None if np.isnan(W).any() else bm.scores_from_concat(W)
+    slices, o = {}, 0
+    for m in bm.members:
+        r = bm.whiteners[m].rank
+        slices[m] = slice(o, o + r)
+        o += r
+    # transform = (Z @ components.T) * scales, so dividing by `scales` puts the
+    # slice at the member's own variance whatever its scaling ("pr": x sqrt(eig))
+    own = {m: 1.0 / np.asarray(bm.whiteners[m].scales, dtype=float) for m in bm.members}
+    return _HeldOut(bm=bm, test=np.asarray(test), W=W, full=full, slices=slices, own=own)
+
+
+def variance_kept_cells(ho: _HeldOut, k: int, members: Sequence[str], present: dict[str, np.ndarray],
+                        corpora: np.ndarray | None = None, *, low_variance: float = LOW_VARIANCE_RATIO,
+                        min_rows: int = MIN_CELL_ROWS) -> list[dict]:
+    """Rule 5.1's estimator on one fold's held-out rows at ``k``: one row per (member, scope).
+
+    For member m on the held-out rows where m is present and the row is placed
+    at k, T is m's whitened slice minus the fold map's block mean, at m's own
+    scale (alpha 0), and Y the block's reconstruction S_k V_k on the same
+    columns and scale:
+
+        var_kept = 1 - ||T - Y||^2 / ||T||^2
+
+    Scopes: ``"all"`` (pooled) and, when ``corpora`` (one label per held-out
+    row) names two or more corpora, each corpus. A corpus cell whose
+    within-corpus variance of T is below ``low_variance`` of the pooled one is
+    ``low_variance`` (rule 5.2: reported, never deciding); a cell under
+    ``min_rows`` rows is ``too_few_rows`` and not scored. The denominator is
+    centred on the fold map's mean, not the cell's, as in the scoring the
+    class-5 and settle-4 k's were set on.
+    """
+    bm, k = ho.bm, int(k)
+    S = ho.full[:, :k] if ho.full is not None else bm.scores_from_concat(ho.W, k)
+    placed = np.isfinite(S).all(axis=1)
+    V = bm.block_components[:k]
+    scopes: list[tuple[str, np.ndarray | None]] = [("all", None)]
+    if corpora is not None:
+        names = sorted(set(np.asarray(corpora).tolist()))
+        if len(names) > 1:
+            scopes += [(c, np.asarray(corpora) == c) for c in names]
+    out = []
+    for m in members:
+        sl, own = ho.slices[m], ho.own[m]
+        base = present[m][ho.test] & placed
+        rows_all = np.flatnonzero(base)
+        T = (ho.W[rows_all, sl] - bm.block_mean[sl]) * own
+        Y = (S[rows_all] @ V[:, sl]) * own
+        pooled_var = (float(((T - T.mean(axis=0)) ** 2).sum() / rows_all.size)
+                      if rows_all.size else 0.0)
+        for scope, in_scope in scopes:
+            pick = np.arange(rows_all.size) if in_scope is None else np.flatnonzero(in_scope[rows_all])
+            row = {"member": m, "k": k, "corpus": scope, "n_rows": int(pick.size),
+                   "var_ratio": None, "status": "scored", "var_kept": None}
+            if pick.size < min_rows:
+                row["status"] = "too_few_rows"
+                out.append(row)
+                continue
+            Tc, Yc = T[pick], Y[pick]
+            cvar = float(((Tc - Tc.mean(axis=0)) ** 2).sum() / pick.size)
+            row["var_ratio"] = cvar / pooled_var if pooled_var > 0 else None
+            den = float((Tc ** 2).sum())
+            if den <= 0:
+                row["status"] = "no_variance"
+                out.append(row)
+                continue
+            row["var_kept"] = 1.0 - float(((Tc - Yc) ** 2).sum()) / den
+            if in_scope is not None and cvar < low_variance * pooled_var:
+                row["status"] = "low_variance"
+            out.append(row)
+    return out
+
+
+def _worst_cells(rows: list[dict], members: Sequence[str]) -> dict[str, dict | None]:
+    """Per member, the scored cell with the lowest variance kept (None: no scored cell)."""
+    worst: dict[str, dict | None] = {m: None for m in members}
+    for r in rows:
+        if r["status"] != "scored" or r["member"] not in worst:
+            continue
+        w = worst[r["member"]]
+        if w is None or r["var_kept"] < w["var_kept"]:
+            worst[r["member"]] = r
+    return worst
+
+
+def _keeps(cell: dict | None, floor: float) -> bool:
+    return cell is not None and cell["var_kept"] >= floor
+
+
+def _binding_member(worst_by_k: dict[int, dict], chosen: int | None, deciding: Sequence[str],
+                    floor: float, rank: dict[str, int]) -> dict | None:
+    """Rule 5.3: the member that sets k, with k with and without it on the same fold maps.
+
+    The binder is the deciding member that keeps least at the schedule k just
+    below the chosen one (at the top k when none passes); a member with no
+    scored cell there counts as keeping least. None when k is the schedule's
+    first step (nothing binds). ``k_without`` is the smallest walked k at which
+    every OTHER deciding member passes, on the walk's own fold maps.
+    """
+    ks = list(worst_by_k)
+    if not ks or not deciding:
+        return None
+    if chosen is not None:
+        i = ks.index(chosen)
+        if i == 0:
+            return None
+        kb = ks[i - 1]
+    else:
+        kb = ks[-1]
+    fails = [m for m in deciding if not _keeps(worst_by_k[kb][m], floor)]
+    if not fails:
+        return None
+    b = min(fails, key=lambda m: -math.inf if worst_by_k[kb][m] is None else worst_by_k[kb][m]["var_kept"])
+    cell = worst_by_k[kb][b]
+    rest = [m for m in deciding if m != b]
+    k_without = next((k for k in ks if all(_keeps(worst_by_k[k][m], floor) for m in rest)), None)
+    return {"member": b, "whitened_rank": int(rank[b]), "k_below": int(kb),
+            "var_kept": None if cell is None else cell["var_kept"],
+            "corpus": None if cell is None else cell["corpus"],
+            "fold": None if cell is None else cell["fold"],
+            "n_rows": None if cell is None else cell["n_rows"],
+            "k_with": chosen, "k_without": k_without}
+
+
+def _walk_variance_kept(fold_maps: list[BlockMap], aligned: dict[str, SpaceMatrix], folds, members: Sequence[str],
+                        present: dict[str, np.ndarray], corpora: np.ndarray | None, schedule: Sequence[int], *,
+                        deciding: Sequence[str], floor: float, low_variance: float, min_rows: int, walk: int,
+                        record=None, progress=None) -> tuple[int | None, dict[int, dict]]:
+    """Walk ``schedule`` on the fold maps; stop at the first k every deciding member passes.
+
+    ``record`` receives each curve row. Returns the k (None: none passes) and,
+    per walked k, each member's worst scored cell.
+    """
+    held = [_held_out(fm, aligned, test) for fm, (_, test) in zip(fold_maps, folds)]
+    corp = [None if corpora is None else corpora[ho.test] for ho in held]
+    worst_by_k: dict[int, dict] = {}
+    n_steps, step = len(schedule) * len(held), 0
+    for k in schedule:
+        rows = []
+        for fi, ho in enumerate(held):
+            step += 1
+            if progress:
+                progress(step, n_steps, f"walk {walk} k={k} fold={fi}")
+            for r in variance_kept_cells(ho, k, members, present, corp[fi], low_variance=low_variance,
+                                         min_rows=min_rows):
+                r.update(criterion="variance_kept", walk=walk, fold=fi, role="member",
+                         decides=r["member"] in deciding and r["status"] == "scored",
+                         passed=None if r["status"] != "scored" else bool(r["var_kept"] >= floor))
+                rows.append(r)
+                if record is not None:
+                    record(r)
+        worst_by_k[int(k)] = _worst_cells(rows, members)
+        if all(_keeps(worst_by_k[int(k)][m], floor) for m in deciding):
+            return int(k), worst_by_k
+    return None, worst_by_k
+
+
+def _vk_schedule(k_schedule: Sequence[int], k_top: int) -> list[int]:
+    return sorted({int(k) for k in k_schedule if 1 <= int(k) < k_top} | {int(k_top)})
+
+
+def _vk_member_summary(rows_at_k: list[dict], member: str, floor: float, scored: bool,
+                       per_corpus: bool) -> dict:
+    """A member's variance-kept record at the fit's k (rows of the final walk at k)."""
+    rows = [r for r in rows_at_k if r["member"] == member]
+    pooled = sorted((r for r in rows if r["corpus"] == "all"), key=lambda r: r["fold"])
+    worst = _worst_cells(rows, [member])[member]
+    out = {
+        "var_kept_worst": None if worst is None else worst["var_kept"],
+        "var_kept_worst_cell": None if worst is None else {
+            "corpus": worst["corpus"], "fold": worst["fold"], "n_rows": worst["n_rows"]},
+        "var_kept_per_fold": [r["var_kept"] for r in pooled],
+        "n_rows_per_fold": [r["n_rows"] for r in pooled],
+        "low_variance_cells": sorted({r["corpus"] for r in rows if r["status"] == "low_variance"}),
+        # None: not scored, or no cell could be scored (which blocks k for a
+        # deciding member: no evidence either way, as with the ridge criterion)
+        "passed_all_folds": None if not scored or worst is None else bool(worst["var_kept"] >= floor),
+    }
+    if per_corpus:
+        by: dict[str, list[dict]] = {}
+        for r in rows:
+            if r["corpus"] != "all":
+                by.setdefault(r["corpus"], []).append(r)
+        out["per_corpus"] = {}
+        for c, rs in sorted(by.items()):
+            rs = sorted(rs, key=lambda r: r["fold"])
+            ok = [r["var_kept"] for r in rs if r["status"] == "scored"]
+            out["per_corpus"][c] = {"var_kept_min": min(ok) if ok else None,
+                                    "var_kept_per_fold": [r["var_kept"] for r in rs],
+                                    "n_rows_per_fold": [r["n_rows"] for r in rs],
+                                    "status_per_fold": [r["status"] for r in rs]}
+    return out
+
+
 def fit_block(
     spaces: dict[str, SpaceMatrix],
     members: Sequence[str],
     *,
     block: str = "block",
-    k_schedule: Sequence[int] = DEFAULT_K_SCHEDULE,
+    k_schedule: Sequence[int] | None = None,
     n_splits: int = DEFAULT_N_SPLITS,
     groups: Sequence | None = None,
     r2_min: float = 0.5,
@@ -1463,8 +1717,36 @@ def fit_block(
     absent: dict[str, dict[str, set]] | None = None,
     target_rows: str = "narrow",
     keep_rows: bool = False,
+    criterion: str = DEFAULT_CRITERION,
+    var_kept_floor: float = VAR_KEPT_FLOOR,
+    low_variance: float = LOW_VARIANCE_RATIO,
+    min_cell_rows: int = MIN_CELL_ROWS,
+    auto_attach_max_rank: int | None = AUTO_ATTACH_MAX_RANK,
+    attach: Sequence[str] = (),
 ) -> BlockFit:
     """Fit one private block; see the module docstring for the pipeline.
+
+    ``criterion`` chooses k. ``"variance_kept"`` (the default; psytwill-space
+    0.3.0 rules 5.1-5.3, 5.7): k is the smallest schedule k at which every
+    non-deferred member keeps at least ``var_kept_floor`` of its variance in
+    the block's reconstruction (:func:`variance_kept_cells`) in every scored
+    cell -- every fold's held-out rows, pooled and, when ``corpora`` names two
+    or more corpora, per corpus (``low_variance`` / ``min_cell_rows``: rule
+    5.2). A member with no scored cell blocks k. The member that binds k is
+    recorded with k with and without it (``binding``). A binder of whitened
+    rank <= ``auto_attach_max_rank`` (None: never) moves to the attached tier:
+    it leaves the block, the fold maps are refitted without it (its rows stay
+    the fit's rows) and the walk reruns, repeatedly. The block is the earliest
+    walk reaching the walks' lowest k: its moves go in ``auto_attached`` with
+    their k cost, later (zero-gain) ones in ``auto_attach_not_kept``. A
+    binder of higher rank stays, for a logged class-6 decision. ``attach``
+    names declared members kept out of the block
+    from the start, as a source fit's moves (``space fit --like``). The
+    criterion reads no outside ``targets`` (their coverage estimator is the
+    membership pass's, rule 6.4) and is not weighted. ``"ridge"``: the 0.1-0.2.x
+    ridge R^2 + neighbour-overlap criterion below (``r2_min`` ... ``block_size``,
+    ``per_corpus``), kept to rebuild a 0.2.x fit as it was. ``k_schedule``
+    defaults to :data:`VARIANCE_KEPT_K_SCHEDULE` or :data:`DEFAULT_K_SCHEDULE`.
 
     ``targets`` are OUTSIDE targets: spaces scored by the block exactly as a
     member is (same folds, same per-corpus out-of-fold read, same criterion)
@@ -1545,9 +1827,29 @@ def fit_block(
         raise SpaceError(f"unknown member scaling {member_scaling!r}; use one of {MEMBER_SCALINGS}")
     if not score and fixed_k is None:
         raise SpaceError("without the criterion nothing can choose k: give fixed_k")
-    _check_perm_floor(n_perm, alpha)
-    _check_eval_blocks(eval_n, block_size)
+    if criterion not in CRITERIA:
+        raise SpaceError(f"unknown criterion {criterion!r}; use one of {CRITERIA}")
+    ridge = criterion == "ridge"
+    if ridge:
+        _check_perm_floor(n_perm, alpha)
+        _check_eval_blocks(eval_n, block_size)
+    elif targets and score:
+        raise SpaceError(
+            f"outside targets {list(targets)} are not read by the variance-kept criterion: a target's "
+            "coverage is the block without it at its k (psytwill-space 0.3.0 rule 6.4), read by the "
+            "membership pass. Score them with criterion='ridge' (0.2.x) or fit without them.")
+    elif not 0 < var_kept_floor <= 1:
+        raise SpaceError(f"var_kept_floor must be in (0, 1], not {var_kept_floor}")
+    if k_schedule is None:
+        k_schedule = DEFAULT_K_SCHEDULE if ridge else VARIANCE_KEPT_K_SCHEDULE
+    attach = list(dict.fromkeys(attach))
+    if attach and ridge:
+        raise SpaceError("attach keeps members out of the block under the variance-kept criterion; "
+                         "the ridge criterion has no attached tier")
     members = list(members)
+    stray = [m for m in attach if m not in members]
+    if stray:
+        raise SpaceError(f"attach {stray}: not declared members {members}")
     missing = [m for m in members if m not in spaces]
     if missing:
         raise SpaceError(f"members not in the loaded spaces: {missing}; have {sorted(spaces)}")
@@ -1578,6 +1880,9 @@ def fit_block(
     defer = [m for m in defer if m in members]
     if defer and len(defer) == len(members):
         raise SpaceError("the selection leaves only deferred members, so nothing can choose k")
+    attach = [m for m in attach if m in members]
+    if not [m for m in members if m not in attach and m not in defer]:
+        raise SpaceError(f"attach {attach} leaves the block no member that can choose k")
     every = members + targets
     # block mode: targets ride on their OWN rows (those the block also holds)
     # through the checks and column drops below, and are reindexed onto the
@@ -1740,155 +2045,236 @@ def fit_block(
     # weights, so the bound follows it. Raw-covariance PR remains the basis of
     # the Contract B section 4.4 space manifest; `pr_basis` names which is which.
     folds = _folds(n, n_splits, g, random_state)
-    corp = np.asarray(corpora) if per_corpus else None
-    corpus_names = sorted(set(corp.tolist())) if per_corpus else []
-    if per_corpus:
-        # each corpus is scored once on all its rows (out of fold), so it
-        # needs >= 3 rows, and >= 2 groups for the grouped ridge
-        thin = []
-        for c in corpus_names:
-            sel = corp == c
-            n_g = len(np.unique(g[sel])) if g is not None else int(sel.sum())
-            if sel.sum() < 3 or n_g < 2:
-                thin.append(f"{c} ({int(sel.sum())} rows, {n_g} groups)")
-        if thin:
-            raise SpaceError(
-                "per-corpus criterion cannot score " + "; ".join(thin) + ". Every corpus "
-                "needs >= 3 rows and >= 2 groups: leave the thin corpus out of the fit.")
     corp_all = np.asarray(corpora) if corpus_weights is not None else None
 
     def _weights(rows):
         return None if corp_all is None else corpus_row_weights(corp_all[rows], corpus_weights,
                                                                  corpus_weight_exponent_)
 
-    fold_maps = ([fit_block_map(aligned, members, train, weights=_weights(train), member_scaling=member_scaling)
-                  for train, _ in folds] if score else [])
-    # a target's whitener, fitted as a member's would be on each fold's
-    # training rows: it sets the neighbour metric and the spread floor, and
-    # never enters the block
-    target_whiteners = [{t: _fit_target_whitener(aligned[t], train, _weights(train), member_scaling)
-                         for t in targets} for train, _ in folds] if score else []
-    k_top = min(fm.k_max for fm in fold_maps) if score else None
-    if fixed_k is not None:
-        # k is given (a baseline matched to another fit's k): the criterion,
-        # when scored, is a diagnostic at that k and does not move it
-        if score and int(fixed_k) > k_top:
+    members_declared = list(members)
+    auto_attached: list[dict] = []
+    auto_attach_not_kept: list[dict] = []
+    k_walks: list[dict] = []
+    final_walk = 0
+    binding: dict | None = None
+    if not ridge:
+        # rule 5.1: pooled and per corpus whenever the rows name two or more
+        corp = np.asarray(corpora) if corpora is not None and len(set(corpora)) > 1 else None
+        corpus_names = sorted(set(corp.tolist())) if corp is not None else []
+        target_whiteners, frame_r2 = [], {}
+        members = [m for m in members if m not in attach]
+        fold_maps = ([fit_block_map(aligned, members, train, weights=_weights(train), member_scaling=member_scaling)
+                      for train, _ in folds] if score else [])
+        k_top = min(fm.k_max for fm in fold_maps) if score else None
+        if fixed_k is not None and score and int(fixed_k) > k_top:
             raise SpaceError(f"fixed k {fixed_k} exceeds the concatenation's rank {k_top}")
-        schedule = [int(fixed_k)] if score else []
+        schedule = ([] if not score else [int(fixed_k)] if fixed_k is not None
+                    else _vk_schedule(k_schedule, k_top))
+        curve: list[dict] = []
+        chosen: int | None = None
+
+        def _record_vk(row: dict) -> None:
+            curve.append(row)
+            if on_row is not None:
+                on_row(row)
+
+        # rule 5.3: a binder of whitened rank <= auto_attach_max_rank leaves the
+        # block; the fold maps are refitted without it (the other members'
+        # whiteners kept exactly) and the walk reruns, until a walk's binder is
+        # of higher rank, nothing binds, or one deciding member is left. The
+        # moves are then kept only up to the earliest walk reaching the walks'
+        # lowest k (DECIDED 2026-11-28, Ben: keep moves that pay); later ones are
+        # recorded as considered, not kept
+        states: list[dict] = []
+        while score:
+            deciding = [m for m in members if m not in defer]
+            rank = {m: max(fm.whiteners[m].rank for fm in fold_maps) for m in members}
+            walk = len(k_walks)
+            chosen, worst_by_k = _walk_variance_kept(
+                fold_maps, aligned, folds, members, present, corp, schedule, deciding=deciding,
+                floor=var_kept_floor, low_variance=low_variance, min_rows=min_cell_rows, walk=walk,
+                record=_record_vk, progress=progress)
+            binding = (None if fixed_k is not None
+                       else _binding_member(worst_by_k, chosen, deciding, var_kept_floor, rank))
+            k_walks.append({"walk": walk, "n_members": len(members), "k": chosen, "k_top": int(k_top),
+                            "schedule": [int(k) for k in schedule]})
+            states.append({"members": list(members), "fold_maps": fold_maps, "chosen": chosen,
+                           "binding": binding, "k_top": k_top, "schedule": list(schedule)})
+            if (binding is None or auto_attach_max_rank is None or len(deciding) <= 1
+                    or binding["whitened_rank"] > auto_attach_max_rank):
+                break
+            b = binding["member"]
+            auto_attached.append({"member": b, "basis": "auto", "rule": "psytwill-space 0.3.0 rule 5.3",
+                                  "walk": walk, **{f: binding[f] for f in ("whitened_rank", "k_below", "var_kept",
+                                                                          "corpus", "fold", "n_rows", "k_with")}})
+            members = [m for m in members if m != b]
+            fold_maps = [fit_block_map(aligned, members, train, weights=_weights(train),
+                                       member_scaling=member_scaling, whiteners=fm.whiteners)
+                         for fm, (train, _) in zip(fold_maps, folds)]
+            k_top = min(fm.k_max for fm in fold_maps)
+            schedule = _vk_schedule(k_schedule, k_top)
+        for i, mv in enumerate(auto_attached):
+            # k after the move (the next walk's), and what keeping it cost (None
+            # where a walk found no passing k)
+            after = k_walks[i + 1]["k"]
+            mv["k_without"] = after
+            mv["k_cost"] = None if mv["k_with"] is None or after is None else int(mv["k_with"]) - int(after)
+        final_walk = 0
+        if states:
+            ks_walked = [math.inf if w["k"] is None else w["k"] for w in k_walks]
+            final_walk = ks_walked.index(min(ks_walked))
+            st = states[final_walk]
+            members, fold_maps, chosen, binding = st["members"], st["fold_maps"], st["chosen"], st["binding"]
+            k_top, schedule = st["k_top"], st["schedule"]
+            for w in k_walks:
+                w["kept"] = w["walk"] == final_walk
+        auto_attach_not_kept = auto_attached[final_walk:]
+        auto_attached = auto_attached[:final_walk]
+        defer = [m for m in defer if m in members]
     else:
-        schedule = sorted({int(k) for k in k_schedule if 1 <= int(k) < k_top} | {k_top})
-    curve: list[dict] = []
-    chosen: int | None = None
-    fold_concat = [fm.concat(aligned, test) for fm, (_, test) in zip(fold_maps, folds)]
-    masked = [bool(np.isnan(W).any()) for W in fold_concat]
-    # a complete concatenation scores once at full k and is sliced (0.20.0);
-    # with an absent member the least-squares placement depends on k
-    fold_scores = [None if masked[i] else fold_maps[i].scores_from_concat(W)
-                   for i, W in enumerate(fold_concat)]
-    # per-corpus scoring stacks every fold's test scores, so each fold map is
-    # aligned to fold 0's frame on the rows both trained on
-    frames = ([None] + [_fold_frame(fold_maps[i], fold_maps[0], aligned,
-                                    np.intersect1d(folds[0][0], folds[i][0]), k_top)
-                        for i in range(1, len(folds))]) if per_corpus and score else []
-    frame_r2: dict[int, list[float]] = {}
-    n_steps = len(schedule) * (len(folds) + int(per_corpus)) * len(every)
-    step = 0
-
-    def _record(mc: MemberCheck, scope: str) -> bool:
-        row = asdict(mc)
-        row["corpus"] = scope
-        row["role"] = "target" if mc.member in targets else "member"
-        row["passed"] = mc.passes(r2_min, alpha)
-        curve.append(row)
-        if on_row is not None:
-            on_row(row)
-        decides = (scope != "all") if per_corpus else True
-        # an unscoreable row (passed None) neither passes nor blocks k; a
-        # target never does either
-        return not (decides and row["passed"] is False and mc.member not in defer
-                    and mc.member not in targets)
-
-    for k in schedule:
-        all_pass = True
-        S_oof = np.full((n, k), np.nan) if per_corpus else None
-        for fi, (_, test) in enumerate(folds):
-            S = (fold_scores[fi][:, :k] if fold_scores[fi] is not None
-                 else fold_maps[fi].scores_from_concat(fold_concat[fi], k))
-            placed = np.isfinite(S).all(axis=1)
-            gt = g[test] if g is not None else None
-            if per_corpus:
-                if fi == 0:
-                    S_oof[test], r2f = S, 1.0
-                else:
-                    S_oof[test], r2f = frames[fi].apply(S, k)
-                frame_r2.setdefault(k, []).append(r2f)
-            for m in members:
-                step += 1
-                if progress:
-                    progress(step, n_steps, f"k={k} fold={fi} {m}")
-                mc = _check_present(S, aligned[m].X[test], present[m][test], placed, member=m,
-                                    k=k, fold=fi, groups=gt, k_nn=k_nn, n_perm=n_perm,
-                                    eval_n=eval_n, block_size=block_size,
-                                    random_state=random_state,
-                                    metric=metric_for_rank(fold_maps[fi].whiteners[m].rank))
-                all_pass &= _record(mc, "all")
-            for t in targets:
-                step += 1
-                if progress:
-                    progress(step, n_steps, f"k={k} fold={fi} target {t}")
-                _record(_check_present(S, aligned[t].X[test], present[t][test], placed, member=t,
-                                       k=k, fold=fi, groups=gt, k_nn=k_nn, n_perm=n_perm,
-                                       eval_n=eval_n, block_size=block_size,
-                                       random_state=random_state,
-                                       metric=metric_for_rank(target_whiteners[fi][t].rank)), "all")
+        corp = np.asarray(corpora) if per_corpus else None
+        corpus_names = sorted(set(corp.tolist())) if per_corpus else []
         if per_corpus:
-            placed = np.isfinite(S_oof).all(axis=1)
-            for m in members:
-                step += 1
-                if progress:
-                    progress(step, n_steps, f"k={k} per-corpus {m}")
-                # rows are in their original (temporal) order, so the block
-                # null's blocks hold; the metric follows the reference frame
-                metric = metric_for_rank(fold_maps[0].whiteners[m].rank)
-                scored_somewhere = False
-                for c in corpus_names:
-                    sel = corp == c
-                    # fold=0 only seeds the overlap subsample; the row is
-                    # recorded as OOF_FOLD
-                    mc = _check_present(S_oof[sel], aligned[m].X[sel], present[m][sel],
-                                        placed[sel], member=m, k=k, fold=0,
-                                        groups=None if g is None else g[sel], k_nn=k_nn,
-                                        n_perm=n_perm, eval_n=eval_n, block_size=block_size,
-                                        random_state=random_state, metric=metric,
-                                        min_rows_per_k=min_rows_per_k,
-                                        whitener=fold_maps[0].whiteners[m],
-                                        min_spread=min_spread)
-                    mc.fold = OOF_FOLD
-                    all_pass &= _record(mc, c)
-                    scored_somewhere |= not mc.unscoreable
-                # a member no corpus can score gives k no evidence either way,
-                # so k cannot pass on its account (the floor only rises with k)
-                if not scored_somewhere and m not in defer:
-                    all_pass = False
-            for t in targets:
-                step += 1
-                if progress:
-                    progress(step, n_steps, f"k={k} per-corpus target {t}")
-                for c in corpus_names:
-                    sel = corp == c
-                    mc = _check_present(S_oof[sel], aligned[t].X[sel], present[t][sel],
-                                        placed[sel], member=t, k=k, fold=0,
-                                        groups=None if g is None else g[sel], k_nn=k_nn,
-                                        n_perm=n_perm, eval_n=eval_n, block_size=block_size,
+            # each corpus is scored once on all its rows (out of fold), so it
+            # needs >= 3 rows, and >= 2 groups for the grouped ridge
+            thin = []
+            for c in corpus_names:
+                sel = corp == c
+                n_g = len(np.unique(g[sel])) if g is not None else int(sel.sum())
+                if sel.sum() < 3 or n_g < 2:
+                    thin.append(f"{c} ({int(sel.sum())} rows, {n_g} groups)")
+            if thin:
+                raise SpaceError(
+                    "per-corpus criterion cannot score " + "; ".join(thin) + ". Every corpus "
+                    "needs >= 3 rows and >= 2 groups: leave the thin corpus out of the fit.")
+        fold_maps = ([fit_block_map(aligned, members, train, weights=_weights(train), member_scaling=member_scaling)
+                      for train, _ in folds] if score else [])
+        # a target's whitener, fitted as a member's would be on each fold's
+        # training rows: it sets the neighbour metric and the spread floor, and
+        # never enters the block
+        target_whiteners = [{t: _fit_target_whitener(aligned[t], train, _weights(train), member_scaling)
+                             for t in targets} for train, _ in folds] if score else []
+        k_top = min(fm.k_max for fm in fold_maps) if score else None
+        if fixed_k is not None:
+            # k is given (a baseline matched to another fit's k): the criterion,
+            # when scored, is a diagnostic at that k and does not move it
+            if score and int(fixed_k) > k_top:
+                raise SpaceError(f"fixed k {fixed_k} exceeds the concatenation's rank {k_top}")
+            schedule = [int(fixed_k)] if score else []
+        else:
+            schedule = sorted({int(k) for k in k_schedule if 1 <= int(k) < k_top} | {k_top})
+        curve: list[dict] = []
+        chosen: int | None = None
+        fold_concat = [fm.concat(aligned, test) for fm, (_, test) in zip(fold_maps, folds)]
+        masked = [bool(np.isnan(W).any()) for W in fold_concat]
+        # a complete concatenation scores once at full k and is sliced (0.20.0);
+        # with an absent member the least-squares placement depends on k
+        fold_scores = [None if masked[i] else fold_maps[i].scores_from_concat(W)
+                       for i, W in enumerate(fold_concat)]
+        # per-corpus scoring stacks every fold's test scores, so each fold map is
+        # aligned to fold 0's frame on the rows both trained on
+        frames = ([None] + [_fold_frame(fold_maps[i], fold_maps[0], aligned,
+                                        np.intersect1d(folds[0][0], folds[i][0]), k_top)
+                            for i in range(1, len(folds))]) if per_corpus and score else []
+        frame_r2: dict[int, list[float]] = {}
+        n_steps = len(schedule) * (len(folds) + int(per_corpus)) * len(every)
+        step = 0
+
+        def _record(mc: MemberCheck, scope: str) -> bool:
+            row = asdict(mc)
+            row["corpus"] = scope
+            row["role"] = "target" if mc.member in targets else "member"
+            row["passed"] = mc.passes(r2_min, alpha)
+            curve.append(row)
+            if on_row is not None:
+                on_row(row)
+            decides = (scope != "all") if per_corpus else True
+            # an unscoreable row (passed None) neither passes nor blocks k; a
+            # target never does either
+            return not (decides and row["passed"] is False and mc.member not in defer
+                        and mc.member not in targets)
+
+        for k in schedule:
+            all_pass = True
+            S_oof = np.full((n, k), np.nan) if per_corpus else None
+            for fi, (_, test) in enumerate(folds):
+                S = (fold_scores[fi][:, :k] if fold_scores[fi] is not None
+                     else fold_maps[fi].scores_from_concat(fold_concat[fi], k))
+                placed = np.isfinite(S).all(axis=1)
+                gt = g[test] if g is not None else None
+                if per_corpus:
+                    if fi == 0:
+                        S_oof[test], r2f = S, 1.0
+                    else:
+                        S_oof[test], r2f = frames[fi].apply(S, k)
+                    frame_r2.setdefault(k, []).append(r2f)
+                for m in members:
+                    step += 1
+                    if progress:
+                        progress(step, n_steps, f"k={k} fold={fi} {m}")
+                    mc = _check_present(S, aligned[m].X[test], present[m][test], placed, member=m,
+                                        k=k, fold=fi, groups=gt, k_nn=k_nn, n_perm=n_perm,
+                                        eval_n=eval_n, block_size=block_size,
                                         random_state=random_state,
-                                        metric=metric_for_rank(target_whiteners[0][t].rank),
-                                        min_rows_per_k=min_rows_per_k,
-                                        whitener=target_whiteners[0][t], min_spread=min_spread)
-                    mc.fold = OOF_FOLD
-                    _record(mc, c)
-        if all_pass:
-            chosen = k
-            break
+                                        metric=metric_for_rank(fold_maps[fi].whiteners[m].rank))
+                    all_pass &= _record(mc, "all")
+                for t in targets:
+                    step += 1
+                    if progress:
+                        progress(step, n_steps, f"k={k} fold={fi} target {t}")
+                    _record(_check_present(S, aligned[t].X[test], present[t][test], placed, member=t,
+                                           k=k, fold=fi, groups=gt, k_nn=k_nn, n_perm=n_perm,
+                                           eval_n=eval_n, block_size=block_size,
+                                           random_state=random_state,
+                                           metric=metric_for_rank(target_whiteners[fi][t].rank)), "all")
+            if per_corpus:
+                placed = np.isfinite(S_oof).all(axis=1)
+                for m in members:
+                    step += 1
+                    if progress:
+                        progress(step, n_steps, f"k={k} per-corpus {m}")
+                    # rows are in their original (temporal) order, so the block
+                    # null's blocks hold; the metric follows the reference frame
+                    metric = metric_for_rank(fold_maps[0].whiteners[m].rank)
+                    scored_somewhere = False
+                    for c in corpus_names:
+                        sel = corp == c
+                        # fold=0 only seeds the overlap subsample; the row is
+                        # recorded as OOF_FOLD
+                        mc = _check_present(S_oof[sel], aligned[m].X[sel], present[m][sel],
+                                            placed[sel], member=m, k=k, fold=0,
+                                            groups=None if g is None else g[sel], k_nn=k_nn,
+                                            n_perm=n_perm, eval_n=eval_n, block_size=block_size,
+                                            random_state=random_state, metric=metric,
+                                            min_rows_per_k=min_rows_per_k,
+                                            whitener=fold_maps[0].whiteners[m],
+                                            min_spread=min_spread)
+                        mc.fold = OOF_FOLD
+                        all_pass &= _record(mc, c)
+                        scored_somewhere |= not mc.unscoreable
+                    # a member no corpus can score gives k no evidence either way,
+                    # so k cannot pass on its account (the floor only rises with k)
+                    if not scored_somewhere and m not in defer:
+                        all_pass = False
+                for t in targets:
+                    step += 1
+                    if progress:
+                        progress(step, n_steps, f"k={k} per-corpus target {t}")
+                    for c in corpus_names:
+                        sel = corp == c
+                        mc = _check_present(S_oof[sel], aligned[t].X[sel], present[t][sel],
+                                            placed[sel], member=t, k=k, fold=0,
+                                            groups=None if g is None else g[sel], k_nn=k_nn,
+                                            n_perm=n_perm, eval_n=eval_n, block_size=block_size,
+                                            random_state=random_state,
+                                            metric=metric_for_rank(target_whiteners[0][t].rank),
+                                            min_rows_per_k=min_rows_per_k,
+                                            whitener=target_whiteners[0][t], min_spread=min_spread)
+                        mc.fold = OOF_FOLD
+                        _record(mc, c)
+            if all_pass:
+                chosen = k
+                break
     if fixed_k is not None:
         subsumed = (chosen is not None) if score else None
         chosen = int(fixed_k)
@@ -1913,11 +2299,15 @@ def fit_block(
                              {m: (checkpoints or {}).get(m) for m in members},
                              {m: member_source(m)[0] for m in members})
     per_member = {}
+    # the variance-kept record reads the final walk's rows at the walked k
+    vk_rows = ([] if ridge or not k_walks else
+               [r for r in curve if r["walk"] == final_walk and r["k"] == walked])
     for m in members:
-        at_k = [r for r in curve if r["member"] == m and r["k"] == chosen]
-        rows = [r for r in at_k if r["corpus"] == "all"]
-        deciding = [r for r in at_k if r["corpus"] != "all"] if per_corpus else rows
-        scored = [r for r in deciding if r["passed"] is not None]
+        if ridge:
+            at_k = [r for r in curve if r["member"] == m and r["k"] == chosen]
+            rows = [r for r in at_k if r["corpus"] == "all"]
+            deciding = [r for r in at_k if r["corpus"] != "all"] if per_corpus else rows
+            scored = [r for r in deciding if r["passed"] is not None]
         per_member[m] = {
             "participation_ratio": pr[m],
             # share of the member's whitened slice spanned by each fold map's
@@ -1929,7 +2319,6 @@ def fit_block(
             "block_captured_at_k_max": [_captured(fm, m, fm.k_max) for fm in fold_maps],
             "whitened_rank": final.whiteners[m].rank,
             "metric": metric_for_rank(final.whiteners[m].rank),
-            "eval_rows": [r["eval_rows"] for r in rows],
             "dim": aligned[m].dim,
             "dropped_columns": dropped_columns.get(m, []),
             "low_support_columns": low_support.get(m, []),
@@ -1949,6 +2338,12 @@ def fit_block(
             "deselected_columns": lp.deselected.get(m, []),
             "circular_with": circular.get(m, {}),
             "nan_fraction_kept": float(np.isnan(aligned[m].X).mean()),
+        }
+        if not ridge:
+            per_member[m].update(_vk_member_summary(vk_rows, m, var_kept_floor, score, corp is not None))
+            continue
+        per_member[m].update({
+            "eval_rows": [r["eval_rows"] for r in rows],
             "n_rows_per_fold": [r["n_rows"] for r in rows],
             "r2_per_fold": [r["r2"] for r in rows],
             "overlap_per_fold": [r["overlap"] for r in rows],
@@ -1956,7 +2351,7 @@ def fit_block(
             # None: every deciding row was unscoreable, or the criterion was not scored
             "passed_all_folds": (None if not score else all(r["passed"] for r in scored) if scored
                                  else None if deciding else False),
-        }
+        })
         if per_corpus:
             per_member[m]["per_corpus"] = {
                 r["corpus"]: {"n_rows": r["n_rows"], "r2": r["r2"], "overlap": r["overlap"],
@@ -2000,6 +2395,17 @@ def fit_block(
         "block": block,
         "members": members,
         "k": chosen,
+        # rule 5.3 (variance-kept criterion): the members declared for the block,
+        # those kept out of it from the start (`attach`, a source fit's moves) or
+        # moved out by the walk (`auto_attached`: one record per move, with its k
+        # cost), the member that sets k with k with and without it, and each walk
+        "members_declared": members_declared,
+        "attached_given": list(attach),
+        "auto_attached": auto_attached,
+        # moves the walk made after its lowest k, which bought no k: considered, not kept
+        "auto_attach_not_kept": auto_attach_not_kept,
+        "binding": binding,
+        "k_walks": k_walks,
         # never true while a deferred member fails at k: deferring changes
         # which members choose k, not what the block is claimed to cover
         "subsumes_all_members": (None if subsumed is None else
@@ -2043,7 +2449,18 @@ def fit_block(
                           "grouped": {"default": "grouped where the rows carry groups (the first key "
                                                  "column, --groups-from-label)",
                                       "value": g is not None}},
-        "criterion": {"r2_min": r2_min, "alpha": alpha, "k_nn": k_nn, "n_perm": n_perm,
+        "criterion": {"name": "variance_kept", "rule": VARIANCE_KEPT_RULE, "floor": var_kept_floor,
+                      "low_variance_ratio": low_variance, "min_cell_rows": min_cell_rows,
+                      "auto_attach_max_rank": auto_attach_max_rank, "random_state": random_state,
+                      "scope": "pooled_and_per_corpus" if corp is not None else "pooled",
+                      "corpus_rows": ({c: int((corp == c).sum()) for c in corpus_names}
+                                      if corp is not None else None),
+                      "estimator": ("1 - ||T - S_k V_k||^2 / ||T||^2 per member on each fold's held-out rows "
+                                    "where it is present and the row is placed at k; T = its whitened slice "
+                                    "minus the fold map's block mean, at its own scale (alpha 0)"),
+                      "worst": "minimum over folds x scopes of the scored cells",
+                      "weighted": False} if not ridge else
+                     {"name": "ridge", "r2_min": r2_min, "alpha": alpha, "k_nn": k_nn, "n_perm": n_perm,
                       "eval_n": eval_n, "block_size": block_size, "random_state": random_state,
                       "eval_sampling": _eval_sampling(eval_n, block_size),
                       "scope": "per_corpus" if per_corpus else "pooled",

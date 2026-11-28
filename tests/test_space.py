@@ -79,8 +79,10 @@ def _missing():
 
 
 def _fit_kwargs():
-    # small null / subset so the suite stays fast; the criterion is unchanged
-    return dict(n_splits=3, n_perm=150, eval_n=None, k_nn=10, k_schedule=(2, 4, 8, 16))
+    # small null / subset so the suite stays fast; the criterion is unchanged.
+    # These tests pin the 0.2.x ridge criterion (kept to rebuild 0.2.x fits);
+    # the variance-kept default is tests/test_variance_kept.py's
+    return dict(n_splits=3, n_perm=150, eval_n=None, k_nn=10, k_schedule=(2, 4, 8, 16), criterion="ridge")
 
 
 class TestWhitener:
@@ -181,7 +183,7 @@ class TestFit:
     def test_permutation_floor_is_refused(self, members):
         sp, _ = members
         with pytest.raises(Exception, match="cannot beat alpha"):
-            fit_block(sp, ["a"], n_perm=50, alpha=0.01, eval_n=None, n_splits=3)
+            fit_block(sp, ["a"], n_perm=50, alpha=0.01, eval_n=None, n_splits=3, criterion="ridge")
 
 
 class TestNaNPolicy:
@@ -324,7 +326,7 @@ class TestPRBasisAndReporting:
 
         meta = json.loads(manifest.read_text())
         assert sum(meta["member_pr"].values()) == pytest.approx(meta["pr_sum_bound"])
-        assert meta["space_schema_version"] == "1.22"
+        assert meta["space_schema_version"] == "1.23"
 
     def test_compression_numbers_are_reported(self, members):
         sp, _ = members
@@ -713,7 +715,7 @@ class TestMasking:
 
         meta = json.loads(manifest.read_text())
         assert "member_structural_fill" not in meta and meta["block_cov"] == "pairwise"
-        assert meta["space_schema_version"] == "1.22"
+        assert meta["space_schema_version"] == "1.23"
 
 
 

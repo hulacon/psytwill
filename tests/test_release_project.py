@@ -18,7 +18,8 @@ from psytwill.cli import main
 from tests.conftest import write_usage
 
 N_IMG, N_HELD, N_CAP, LATENT = 240, 40, 2, 2
-FIT = ["--k-schedule", "2,4", "--n-splits", "3", "--n-perm", "150", "--k-nn", "10", "--eval-n", "0", "--seed", "0"]
+FIT = ["--k-schedule", "2,4", "--n-splits", "3", "--n-perm", "150", "--k-nn", "10", "--eval-n", "0", "--seed", "0",
+       "--criterion", "ridge"]  # synthetic ext-t- ids name no registered corpus, so no per-corpus read
 
 
 def _long(rows, extractor):

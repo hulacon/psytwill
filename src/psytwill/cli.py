@@ -815,7 +815,11 @@ def _apply_like(args: argparse.Namespace) -> dict:
     the manifest's k), ``--k-schedule`` and ``--no-criterion`` are the
     caller's. A ``--k-schedule`` walks the variant to its OWN k under the
     source's criterion (a variant's k need not be its source's), so k is then
-    not fixed. Returns the provenance recorded in the new manifest.
+    not fixed; so does a ``--criterion`` other than the source's (a manifest
+    before schema 1.23 is a ridge fit). The members are the source's DECLARED
+    members: at a fixed k the members its walk moved to the attached tier are
+    kept out again (``attach``), and a walk re-derives them. Returns the
+    provenance recorded in the new manifest.
     """
     import hashlib
     import json
@@ -830,15 +834,22 @@ def _apply_like(args: argparse.Namespace) -> dict:
         raise SpaceError(f"--like {path.name} sets {', '.join('--' + g.replace('_', '-') for g in given)} "
                          "from the manifest; drop them, or fit without --like")
     crit = m["criterion"]
+    source_criterion = crit.get("name", "ridge")  # schema < 1.23: the ridge criterion
+    if args.per_corpus and (args.criterion or source_criterion) == "variance_kept":
+        raise SpaceError("--per-corpus is the ridge criterion's; variance kept scores per corpus whenever the "
+                         "rows hold two or more corpora")
+    args.criterion = args.criterion or source_criterion
+    switched = args.criterion != source_criterion
     args.features = list(m["inputs"])
     args.block = m["block"]
+    declared = list(m.get("members_declared") or m["members"])
     out = [x.strip() for x in (args.leave_out or "").split(",") if x.strip()]
-    unknown = [x for x in out if x not in m["members"]]
+    unknown = [x for x in out if x not in declared]
     if unknown:
-        raise SpaceError(f"--leave-out {unknown}: not members of {path.name} ({', '.join(m['members'])})")
-    if out and len(out) == len(m["members"]):
+        raise SpaceError(f"--leave-out {unknown}: not members of {path.name} ({', '.join(declared)})")
+    if out and len(out) == len(declared):
         raise SpaceError("--leave-out would leave the block no members")
-    args.members = ",".join(x for x in m["members"] if x not in out)
+    args.members = ",".join(x for x in declared if x not in out)
     args.defer_members = ",".join(x for x in (m.get("deferred_members") or []) if x not in out)
     # a left-out member is scored as an outside target (leave-one-member-out coverage)
     args.targets = ",".join(dict.fromkeys(out + _split(args.targets)))
@@ -850,11 +861,13 @@ def _apply_like(args: argparse.Namespace) -> dict:
     args.groups_from_label = bool(m["grouped"])
     # --per-corpus may ADD per-corpus scoring to a pooled source at a fixed k:
     # it is then a read beside the pooled folds and cannot move k
-    added_per_corpus = bool(args.per_corpus) and crit.get("scope") != "per_corpus"
+    added_per_corpus = (args.criterion == "ridge" and bool(args.per_corpus)
+                        and (switched or crit.get("scope") != "per_corpus"))
     if added_per_corpus and args.k_schedule:
         raise SpaceError("--per-corpus on a pooled --like source scores beside the source's criterion; "
                          "it cannot choose k, so drop --k-schedule")
-    args.per_corpus = crit.get("scope") == "per_corpus" or added_per_corpus
+    args.per_corpus = args.criterion == "ridge" and (
+        (not switched and crit.get("scope") == "per_corpus") or added_per_corpus)
     # the source's weighting unless the caller names one (a diagnostic arm: natural / equal
     # beside a tempered fit, psytwill-space 0.3.0 rule 2.6)
     if args.corpus_weights is None:
@@ -863,15 +876,27 @@ def _apply_like(args: argparse.Namespace) -> dict:
         if args.corpus_weights == "tempered" and getattr(args, "corpus_weight_exponent", None) is None:
             args.corpus_weight_exponent = cw.get("exponent")
     args.corpora_from_label = bool(args.per_corpus or args.corpus_weights not in (None, "natural"))
-    for a, c in (("r2_min", "r2_min"), ("alpha", "alpha"), ("k_nn", "k_nn"), ("n_perm", "n_perm"),
-                 ("eval_n", "eval_n"), ("block_size", "block_size"), ("seed", "random_state")):
-        setattr(args, a, crit[c])
+    if source_criterion == "ridge":
+        for a, c in (("r2_min", "r2_min"), ("alpha", "alpha"), ("k_nn", "k_nn"), ("n_perm", "n_perm"),
+                     ("eval_n", "eval_n"), ("block_size", "block_size"), ("seed", "random_state")):
+            setattr(args, a, crit[c])
+    else:
+        args.seed = crit["random_state"]
+        if args.var_kept_floor is None:
+            args.var_kept_floor = crit["floor"]
     if args.k_schedule and args.fixed_k is not None:
         raise SpaceError("--k-schedule walks to the variant's own k; --fixed-k freezes it: give one")
     if args.k_schedule and args.no_criterion:
         raise SpaceError("--k-schedule needs the criterion to choose k; drop --no-criterion")
-    if args.fixed_k is None and not args.k_schedule:
+    if switched and args.no_criterion and args.fixed_k is None:
+        raise SpaceError(f"--criterion {args.criterion} walks k afresh; drop --no-criterion or give --fixed-k")
+    if args.fixed_k is None and not args.k_schedule and not switched:
         args.fixed_k = int(m["k"])
+    # at a fixed k the variant is the source's block: what its walk moved out
+    # stays out; a walk (--k-schedule, or another criterion) re-derives it
+    moved = list(m.get("attached_given") or []) + [a["member"] for a in m.get("auto_attached") or []]
+    args.attach = ([x for x in moved if x not in out]
+                   if args.fixed_k is not None and not switched and args.criterion == "variance_kept" else [])
     # the label selection is part of what the source fit was (an arm is rebuilt
     # from its manifest); a --select given here replaces it
     source_sel = (m.get("selection") or {}).get("expression")
@@ -880,7 +905,8 @@ def _apply_like(args: argparse.Namespace) -> dict:
         args.select = [source_sel]
     return {"manifest": str(path.resolve()), "manifest_sha256": hashlib.sha256(raw).hexdigest(),
             "block": m["block"], "k": m["k"], "member_scaling": m.get("member_scaling", "pr"),
-            "left_out": out, "added_per_corpus": added_per_corpus, "selection_from": selection_from}
+            "left_out": out, "added_per_corpus": added_per_corpus, "selection_from": selection_from,
+            "criterion": args.criterion, "source_criterion": source_criterion, "attached": list(args.attach)}
 
 
 def _split(arg: str | None) -> list[str]:
@@ -895,9 +921,16 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
     False no partial curve file is made and the walk prints nothing (a caller
     that fits without saving, e.g. `space subspaces`'s half fits).
     """
-    from psytwill.space import DEFAULT_K_SCHEDULE, SPACE_SCHEMA_VERSION
+    from psytwill.space import DEFAULT_CRITERION, SPACE_SCHEMA_VERSION, VAR_KEPT_FLOOR
 
     like = _apply_like(args) if args.like else None
+    args.criterion = getattr(args, "criterion", None) or DEFAULT_CRITERION
+    vk = args.criterion == "variance_kept"
+    if vk and args.per_corpus:
+        raise SpaceError("--per-corpus is the ridge criterion's; variance kept scores per corpus whenever the "
+                         "rows hold two or more corpora")
+    if not vk and getattr(args, "var_kept_floor", None) is not None and not args.like:
+        raise SpaceError("--var-kept-floor sets the variance-kept criterion; drop it or --criterion ridge")
     if getattr(args, "corpus_weights", None) == "natural":  # every row once: no weights
         args.corpus_weights = None
     if getattr(args, "corpus_weight_exponent", None) is not None and args.corpus_weights != "tempered":
@@ -909,6 +942,12 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
     if args.leave_out and not args.like:
         raise SpaceError("--leave-out takes members out of a --like fit; without one, list --members")
     targets = _split(args.targets)
+    if vk and targets and not args.no_criterion:
+        # refused before the tables load, not after
+        raise SpaceError(f"{'--leave-out / ' if args.leave_out else ''}--targets {','.join(targets)}: the "
+                         "variance-kept criterion reads no outside target (a target's coverage is the block "
+                         "without it at its k, psytwill-space 0.3.0 rule 6.4, read by the membership pass). "
+                         "Score it with --criterion ridge (the 0.2.x reading), or fit without it.")
     if args.target_features and not targets:
         raise SpaceError("--target-features holds outside targets: name them with --targets")
     if args.target_rows == "block" and not targets:
@@ -933,8 +972,11 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
     absent, item_record = _item_masks_for_fit(args, spaces, members, rep)
     groups = None
     corpora = None
-    schedule = tuple(int(k) for k in args.k_schedule.split(",")) if args.k_schedule else DEFAULT_K_SCHEDULE
-    if args.groups_from_label or args.corpora_from_label or args.per_corpus or args.corpus_weights:
+    # None: the criterion's own default schedule (space.fit_block)
+    schedule = tuple(int(k) for k in args.k_schedule.split(",")) if args.k_schedule else None
+    # rule 5.1 scores pooled AND per corpus: the corpora come from the row ids
+    vk_corpora = vk and not args.no_criterion
+    if args.groups_from_label or args.corpora_from_label or args.per_corpus or args.corpus_weights or vk_corpora:
         from psytwill.store import align_spaces
 
         # block mode: the rows are the members' alone (targets never narrow them)
@@ -942,12 +984,12 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
         _, labels = align_spaces({m: spaces[m] for m in on_rows})
         if args.groups_from_label:
             groups = [lab.split("|")[0] for lab in labels]
-        if args.corpora_from_label or args.per_corpus or args.corpus_weights:
+        if args.corpora_from_label or args.per_corpus or args.corpus_weights or vk_corpora:
             from psytwill.fitcorpus import is_external, parse_ext_id
 
             ids = [lab.split("|")[0] for lab in labels]
             corpora = [parse_ext_id(i)[0] if is_external(i) else "internal" for i in ids]
-            print(f"  corpora ({'criterion + ' if args.per_corpus else ''}gated-missing warning): "
+            print(f"  corpora ({'criterion + ' if args.per_corpus or vk_corpora else ''}gated-missing warning): "
                   f"{len(set(corpora))} corpora "
                   f"({', '.join(sorted(set(corpora)))})")
 
@@ -986,7 +1028,9 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
               member_scaling=args.member_scaling, fixed_k=args.fixed_k, score=not args.no_criterion,
               targets=targets, column_labels=rep.labels, checkpoints=rep.checkpoints,
               select=args.select, label_sources=rep.label_sources, absent=absent,
-              target_rows=args.target_rows)
+              target_rows=args.target_rows, criterion=args.criterion,
+              var_kept_floor=VAR_KEPT_FLOOR if getattr(args, "var_kept_floor", None) is None else args.var_kept_floor,
+              attach=getattr(args, "attach", None) or ())
     ctx = {"like": like, "windows": windows, "item_record": item_record, "rep": rep, "n_excl": n_excl,
            "partial": partial}
     return spaces, members, kw, ctx
@@ -1065,6 +1109,10 @@ def _run_space_fit(args: argparse.Namespace) -> None:
     print(f"psytwill space fit [{args.block}] -> {manifest}")
     print(f"  k={fit.k} ({verdict}); PR bound {fit.manifest['pr_sum_bound']:.1f}; "
           f"n={fit.manifest['n_rows']} rows, {len(members)} members, excluded {n_excl} ids")
+    if fit.manifest["criterion"].get("name") == "variance_kept":
+        _print_variance_kept(fit)
+        print(f"  weights {npz}\n  curve {curve}")
+        return
     for m in members:
         pm = fit.manifest["per_member"][m]
         print(f"  {m:<18} PR {pm['participation_ratio']:6.1f} rank {pm['whitened_rank']:>4}  "
@@ -1091,6 +1139,44 @@ def _run_space_fit(args: argparse.Namespace) -> None:
             print(f"      {c:<16} R2 {pc['r2']:.3f}  overlap p {pc['overlap_p']:.3f}  "
                   f"n {pc['n_rows']:>6}  {_verdict(pc['passed'])}  (out of fold)")
     print(f"  weights {npz}\n  curve {curve}")
+
+
+def _print_variance_kept(fit) -> None:
+    """Per-member worst-cell variance kept, then the rule 5.3 record (moves, binder)."""
+    man = fit.manifest
+    crit = man["criterion"]
+
+    def f3(v):
+        return "  n/a" if v is None else f"{v:.3f}"
+
+    print(f"  criterion variance kept >= {crit['floor']:.2f} ({crit['scope'].replace('_', ' ')}, "
+          f"worst of {man['n_splits']} folds)")
+    for m in fit.members:
+        pm = man["per_member"][m]
+        cell = pm["var_kept_worst_cell"]
+        where = f"  ({cell['corpus']}, fold {cell['fold']}, n {cell['n_rows']})" if cell else ""
+        print(f"  {m:<18} PR {pm['participation_ratio']:6.1f} rank {pm['whitened_rank']:>4}  "
+              f"kept {f3(pm['var_kept_worst'])}{where}  {_verdict(pm['passed_all_folds'])}"
+              + (f"  [low-variance cells skipped: {', '.join(pm['low_variance_cells'])}]"
+                 if pm["low_variance_cells"] else ""))
+    for a in man["attached_given"]:
+        print(f"  ATTACHED {a} (kept out of the block, as the --like source moved it)")
+    for mv in man["auto_attached"]:
+        print(f"  ATTACHED {mv['member']} (rank {mv['whitened_rank']}, rule 5.3): kept {f3(mv['var_kept'])} at "
+              f"k={mv['k_below']} in {mv['corpus']} fold {mv['fold']}; k {mv['k_with']} with it -> "
+              f"{mv['k_without']} without")
+    for mv in man.get("auto_attach_not_kept") or []:
+        print(f"  considered {mv['member']} (rank {mv['whitened_rank']}): moving it left k at {mv['k_without']} "
+              f"(from {mv['k_with']}), so it stays in the block (rule 5.3: only moves that pay)")
+    b = man["binding"]
+    if b:
+        auto = crit["auto_attach_max_rank"]
+        not_kept = {mv["member"] for mv in man.get("auto_attach_not_kept") or []}
+        note = ("a class-6 decision (rank above the auto-move's)" if auto is None or b["whitened_rank"] > auto
+                else "kept: moving it bought no k" if b["member"] in not_kept
+                else "not moved: the last deciding member")
+        print(f"  binding {b['member']} (rank {b['whitened_rank']}): kept {f3(b['var_kept'])} at k={b['k_below']} "
+              f"in {b['corpus']} fold {b['fold']}; k {b['k_with']} with it, {b['k_without']} without -- {note}")
 
 
 def _verdict(passed: bool | None) -> str:
@@ -2170,7 +2256,18 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--block", help="V | A | L (battery modality) or a custom name with --members (required "
                                    "unless --like)")
     f.add_argument("--members", help="comma-separated member spaces (default: the block's battery members present)")
-    f.add_argument("--k-schedule", help="comma-separated k candidates (default 8,16,...,256 below the PR bound)")
+    f.add_argument("--k-schedule", help="comma-separated k candidates (default: 8,16,...,256 for the ridge "
+                                        "criterion, plus 288,320,384,448 for variance kept; always up to "
+                                        "the concatenation's rank)")
+    f.add_argument("--criterion", choices=("variance_kept", "ridge"),
+                   help="how k is chosen. variance_kept (the default; psytwill-space 0.3.0 rules 5.1-5.3): "
+                        "every non-deferred member keeps >= --var-kept-floor of its variance in the worst "
+                        "fold, pooled and per corpus (corpora read from the row ids), with rank <= 2 binders "
+                        "moved to the attached tier. ridge: the 0.1-0.2.x ridge R2 + neighbour-overlap "
+                        "criterion (--r2-min ... --block-size, --per-corpus). With --like: the source's, and "
+                        "naming the other one walks k afresh under it")
+    f.add_argument("--var-kept-floor", type=float, default=None,
+                   help="variance-kept floor (default .80, rule 5.1; a diagnostic arm otherwise)")
     f.add_argument("--n-splits", type=int, default=5)
     f.add_argument("--targets",
                    help="comma-separated OUTSIDE targets: spaces scored by the block like members at "
