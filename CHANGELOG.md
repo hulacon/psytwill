@@ -3,6 +3,45 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.79.0 — 2026-11-28
+
+Minor: the placement contract by gate class (psytwill-space 0.3.0 rule 5.4).
+Space schema 1.23 → 1.24; battery 0.4 → 0.5 (gates only; no model, pin or
+inventory changes).
+
+### Added
+- **Presence gates in the battery** (`battery.GATES`, `BatteryModel.gates`,
+  `SPLIT_MEMBER_GATES`, `model_gates`). A gate is one detector and threshold
+  behind a producer's `undefined` nulls (`not_silent`, `chroma`, `sone`,
+  `voiced`, `speech`, `words`, `turn`, `motion_energy`, `two_faces`,
+  `two_words`). `implies` names gates that are on wherever a gate is, and a
+  cycle is refused. Rule 5.4 declares gate classes from the members' gates,
+  never from a dataset.
+- **`psytwill.placement`**:
+  - `gate_classes(members)` gives the gate sets closed under `implies`. A
+    class's present members are those whose gates are all on.
+  - `k_prime(bm, present, k)` gives the present members' rank sum,
+    `k_prime_exists` and `k_prime_stable`. The latter is the largest k ≤ the
+    block's k at which cond(V[present, :k]) ≤ `STABLE_COND_MAX` (2.3).
+    cond is non-decreasing in k while the solve exists, so k′ is found by
+    bisection.
+  - `placement_contract(bm, k)` is the data-free contract.
+  - `row_census` and `class_keeps` are the fit-time parts.
+- **`space fit` writes `placement`** in every manifest:
+  - the gates and member gates;
+  - each class's present / absent members, rank sum, both k′ and the conds;
+  - `census`, the fit rows per class, pooled and per corpus, plus every
+    undeclared presence pattern (a `missing` null, an item mask, or a row
+    breaking a declared implication) with its own k′;
+  - under variance kept, `keeps`: what each present member keeps at its
+    class's k′. This is rule 5.1's estimator on each fold's held-out rows of
+    the class, with the class's absent members masked and the row re-placed
+    at k′.
+  - `fit_block(member_gates=, placement_cond_max=)` override the battery's
+    gates and c.
+- **`psytwill space placement --space M [M ...] [-o CSV]`**: the data-free
+  contract of any saved fit, including fits written before 1.24.
+
 ## 0.78.0 — 2026-11-28
 
 Minor: the variance-kept criterion (psytwill-space 0.3.0 rules 5.1–5.3, 5.7)

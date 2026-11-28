@@ -290,7 +290,15 @@ def split_members(models: Sequence[str]) -> list[str]:
 # moves kept, each with its k cost; `auto_attach_not_kept`: later moves that
 # bought no k), `binding` (the member that sets k, k with and without it) and
 # `k_walks` (one per walk, `kept` marking the block's; empty for a ridge fit).
-SPACE_SCHEMA_VERSION = "1.23"
+# 1.24: `placement` (psytwill-space 0.3.0 rule 5.4, :mod:`psytwill.placement`):
+# the gates and each member's gates (battery 0.5, or given), and per gate class
+# its present / absent members, rank sum, `k_prime_exists`, `k_prime_stable`
+# (cond(V[present, :k]) <= `cond_max`) and the conds; under variance kept,
+# `keeps` ({member: worst var kept at the class's k'}). `census`: the fit rows
+# per class, pooled and per corpus, and every undeclared presence pattern with
+# its own k'. Older manifests lack it; `placement_contract(fit.map, fit.k)`
+# recomputes the data-free part.
+SPACE_SCHEMA_VERSION = "1.24"
 TARGET_ROW_MODES = ("narrow", "block")
 WINDOW_SOURCES = ("sidecar", "battery", "undeclared")
 
@@ -1723,8 +1731,17 @@ def fit_block(
     min_cell_rows: int = MIN_CELL_ROWS,
     auto_attach_max_rank: int | None = AUTO_ATTACH_MAX_RANK,
     attach: Sequence[str] = (),
+    member_gates: dict[str, Sequence[str]] | None = None,
+    placement_cond_max: float | None = None,
 ) -> BlockFit:
     """Fit one private block; see the module docstring for the pipeline.
+
+    Every fit writes the placement contract (psytwill-space 0.3.0 rule 5.4,
+    :mod:`psytwill.placement`): per gate class (from the battery's gates, or
+    ``member_gates`` {member: gate names}), ``k_prime_stable`` on the final map
+    at k (cond <= ``placement_cond_max``, default 2.3), the fit rows' census
+    by class, and under the variance-kept criterion what each present member
+    keeps at its class's k'.
 
     ``criterion`` chooses k. ``"variance_kept"`` (the default; psytwill-space
     0.3.0 rules 5.1-5.3, 5.7): k is the smallest schedule k at which every
@@ -2291,6 +2308,20 @@ def fit_block(
             f for f in final.whiteners[m].features if kinds[m].get(f) == "undefinable")
     walked = chosen  # the schedule k the curve rows were scored at
     chosen = min(chosen, final.k_max)  # the concatenation may have fewer directions than k
+    # rule 5.4: the placement contract by gate class, from the final map alone;
+    # what each member keeps at its class's k' needs the kept walk's fold maps
+    from psytwill.placement import STABLE_COND_MAX, class_keeps, placement_contract, row_census
+
+    cond_max = STABLE_COND_MAX if placement_cond_max is None else float(placement_cond_max)
+    placement = placement_contract(final, chosen, gates=member_gates, cond_max=cond_max)
+    placement["gates_source"] = "given" if member_gates is not None else "battery"
+    row_corpora = np.asarray(corpora) if corpora is not None else None
+    placement["census"] = row_census(placement, final, chosen, {m: present[m] for m in members},
+                                     row_corpora, cond_max=cond_max)
+    if not ridge and score:
+        for cls in placement["classes"]:
+            cls["keeps"] = class_keeps(fold_maps, aligned, folds, present, corp, cls,
+                                       low_variance=low_variance, min_rows=min_cell_rows)
     pr = {m: float(final.whiteners[m].participation_ratio) for m in members}
     pr_sum = float(sum(pr.values()))
     lam = np.asarray(final.block_eigenvalues, dtype=float)
@@ -2493,6 +2524,7 @@ def fit_block(
                 "n_corpora": int(len(set(corpora))), "effect": "warning only"},
         },
         "k_schedule": schedule,
+        "placement": placement,
         "block_eigenvalues": [float(v) for v in final.block_eigenvalues],
         "per_member": per_member,
         "outside_targets": targets,

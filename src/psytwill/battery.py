@@ -53,7 +53,9 @@ from psytwill.exceptions import BatteryError
 #: checkpoint string. A fit founded on battery 0.1 saw 314 scene columns.
 #: 0.3 (2026-11-09): caption_vlm admitted (viz2psy 0.18.0), a text-kind
 #: producer like caption; no block basis changes (text never enters V).
-BATTERY_VERSION = "0.4"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
+#: 0.5 (2026-11-28): presence gates (`GATES`, `BatteryModel.gates`) for the
+#: placement contract; no model, pin or inventory changes.
+BATTERY_VERSION = "0.5"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
 BATTERY_CLAMPED_ON = "2026-11-13"
 
 #: Extractor versions the battery was clamped against. Outputs already in
@@ -85,6 +87,64 @@ NESTED_PREFIX_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
 )
 
 KINDS = ("embedding", "profile", "text", "events")
+
+
+@dataclass(frozen=True)
+class Gate:
+    """A presence gate: one detector and threshold that turns members on or off.
+
+    ``implies`` names gates that are on wherever this one is (a declaration,
+    not a measurement: ``space fit``'s row census counts the fit rows whose
+    presence pattern breaks it). A gate class is a set of gates closed under
+    ``implies`` (:func:`psytwill.placement.gate_classes`).
+    """
+
+    name: str
+    detector: str
+    implies: tuple[str, ...] = ()
+    notes: str = ""
+
+
+#: Gates by name (battery 0.5, 2026-11-28; psytwill-space 0.3.0 rule 5.4: gate
+#: classes are declared from the members' gates, never from a dataset). Each
+#: gate is the presence condition behind a producer's `undefined` null
+#: declaration (Contract B 1.1), one per detector and threshold. The
+#: implications follow the scoping effort's A chain (any audio -> loud ->
+#: voiced -> speech); every other pair is left free, so the classes enumerate
+#: it both ways.
+GATES: dict[str, Gate] = {
+    g.name: g
+    for g in (
+        Gate("not_silent", "the 10 s CLAP context window is at or above SILENCE_DBFS (-80 dBFS); "
+                           "below it is digital silence (aud2psy music_emotion, sound_events)"),
+        Gate("chroma", "some chroma frame in the window has smoothed chroma energy >= 1e-6 (aud2psy tonal)"),
+        Gate("sone", "window mean Zwicker loudness >= SHARPNESS_MIN_SONE (0.25 sone) (aud2psy psychoacoustic)",
+             implies=("not_silent", "chroma")),
+        Gate("voiced", "some pYIN frame in the grid window is voiced (aud2psy pitch)", implies=("sone",)),
+        Gate("speech", "the window's speech measure under the run's speech gate (diarized-turn coverage) "
+                       "is >= GATE_MIN_SPEECH (0.25) (aud2psy egemaps, speech_emotion)",
+             implies=("voiced",),
+             notes="egemaps is also undefined where openSMILE finds every frame unvoiced; that "
+                   "detector is folded into this gate through `implies` voiced"),
+        Gate("words", "a transcribed word is active in the grid window (aud2psy speech_rate)",
+             implies=("sone",)),
+        Gate("turn", "a diarized speaker is active in the grid window (aud2psy conversation)",
+             implies=("sone",)),
+        Gate("motion_energy", "mean optical-flow magnitude > COHERENCE_MIN_ENERGY (viz2psy motion)"),
+        Gate("two_faces", "YuNet (score >= 0.8, short side 540) finds at least two faces (viz2psy faces: "
+                          "the centre distance needs one, the mutual distance two)"),
+        Gate("two_words", "at least two words of the chunk have a value (a chunk aggregate's sd, ddof 1; "
+                          "word2psy lexical_norms, wordform, gpt2_surprisal on chunk tables)",
+             notes="a word-level table has no sd aggregate, so there these members are ungated"),
+    )
+}
+
+#: Gates of the members a split model is fitted as (``psytwill.space.MEMBER_SPLITS``):
+#: faces' count and areas are defined on every image, its two distances need two faces.
+SPLIT_MEMBER_GATES: dict[str, tuple[str, ...]] = {
+    "faces_extent": (),
+    "faces_layout": ("two_faces",),
+}
 MODALITIES = ("visual", "audio", "text")
 
 
@@ -109,6 +169,11 @@ class BatteryModel:
     window_sec: float | str | None = None
     notes: str = field(default="")
     attached: bool = False  # pinned, allowed in group tables, never a block member
+    #: the gates (names in :data:`GATES`) that must all be on for the model to
+    #: be present in a row: its declared `undefined` nulls, named once by
+    #: detector (psytwill-space 0.3.0 rule 5.4). () = ungated. A split member's
+    #: own gates are in :data:`SPLIT_MEMBER_GATES`
+    gates: tuple[str, ...] = ()
 
     @property
     def prefixes(self) -> tuple[str, ...]:
@@ -159,11 +224,11 @@ BATTERY: dict[str, BatteryModel] = {
            attached=True, notes="attached: Binder experiential attributes, image probe on CLIP "
                                 "ViT-L-14 (viz2psy >= 0.23.0)"),
         _m("faces", "viz2psy", "visual", "profile", 5,
-           "opencv_zoo/face_detection_yunet_2023mar",
+           "opencv_zoo/face_detection_yunet_2023mar", gates=("two_faces",),
            notes="presence-gated (NaN without a face); real-photo domain"),
         _m("gist", "viz2psy", "visual", "embedding", 512, None),
         _m("llstat", "viz2psy", "visual", "profile", 17, None),
-        _m("motion", "viz2psy", "visual", "profile", 7, None, window_sec="grid",
+        _m("motion", "viz2psy", "visual", "profile", 7, None, window_sec="grid", gates=("motion_energy",),
            notes="video only (frame pairs); absent from image sources"),
         _m("places", "viz2psy", "visual", "profile", 467,
            "wideresnet18_places365", extra_prefixes=("sunattr",),
@@ -179,7 +244,7 @@ BATTERY: dict[str, BatteryModel] = {
            notes="point events on `time`; pooled through --window"),
         _m("clap", "aud2psy", "audio", "embedding", 512, _CLAP,
            window_sec=10.0),
-        _m("conversation", "aud2psy", "audio", "profile", 6, None,
+        _m("conversation", "aud2psy", "audio", "profile", 6, None, gates=("turn",),
            notes="derived from the diarize turn table; presence-gated"),
         _m("diarize", "aud2psy", "audio", "events", None,
            "pyannote/speaker-diarization-community-1",
@@ -189,26 +254,26 @@ BATTERY: dict[str, BatteryModel] = {
            window_sec=2.0,
            notes="store cells extracted at 0.13.1 predate the window_sec "
                  "sidecar key; 2.0 s is the contract value"),
-        _m("egemaps", "aud2psy", "audio", "profile", 25, None, window_sec="grid",
+        _m("egemaps", "aud2psy", "audio", "profile", 25, None, window_sec="grid", gates=("speech",),
            notes="speech-gated"),
         _m("loudness", "aud2psy", "audio", "profile", 2, None, window_sec="grid"),
         _m("music_emotion", "aud2psy", "audio", "profile", 2, _CLAP,
-           window_sec=10.0),
+           window_sec=10.0, gates=("not_silent",)),
         _m("onsets", "aud2psy", "audio", "profile", 3, None),
-        _m("pitch", "aud2psy", "audio", "profile", 2, None, window_sec="grid"),
-        _m("psychoacoustic", "aud2psy", "audio", "profile", 4, None),
+        _m("pitch", "aud2psy", "audio", "profile", 2, None, window_sec="grid", gates=("voiced",)),
+        _m("psychoacoustic", "aud2psy", "audio", "profile", 4, None, gates=("sone",)),
         _m("rhythm", "aud2psy", "audio", "profile", 3, None),
         _m("sound_events", "aud2psy", "audio", "profile", 16, _CLAP,
-           window_sec=10.0),
+           window_sec=10.0, gates=("not_silent",)),
         _m("spectral", "aud2psy", "audio", "profile", 5, None, window_sec="grid"),
         _m("speech", "aud2psy", "audio", "profile", 1, "silero_vad_v6.onnx", window_sec="grid"),
         _m("speech_emotion", "aud2psy", "audio", "profile", 3,
            "audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim",
-           window_sec=4.0, notes="speech-gated"),
-        _m("speech_rate", "aud2psy", "audio", "profile", 3, None,
+           window_sec=4.0, gates=("speech",), notes="speech-gated"),
+        _m("speech_rate", "aud2psy", "audio", "profile", 3, None, gates=("words",),
            notes="speech-gated; derived from transcribe word timings"),
         _m("timbre", "aud2psy", "audio", "profile", 21, None, window_sec="grid"),
-        _m("tonal", "aud2psy", "audio", "profile", 3, None, window_sec=3.0,
+        _m("tonal", "aud2psy", "audio", "profile", 3, None, window_sec=3.0, gates=("chroma",),
            notes="3 s chroma window on every column; aud2psy declares it from 0.22.0"),
         _m("transcribe", "aud2psy", "audio", "text", None, "large-v3",
            notes="Whisper transcript (+ words table); the word2psy "
@@ -221,11 +286,11 @@ BATTERY: dict[str, BatteryModel] = {
         _m("emotion", "word2psy", "text", "profile", 28,
            "SamLowe/roberta-base-go_emotions"),
         _m("fasttext", "word2psy", "text", "embedding", 300, _FASTTEXT),
-        _m("gpt2_surprisal", "word2psy", "text", "profile", 1, "gpt2",
+        _m("gpt2_surprisal", "word2psy", "text", "profile", 1, "gpt2", gates=("two_words",),
            notes="word-level; chunk tables carry the four aggregates"),
         _m("interaction", "word2psy", "text", "profile", 7, None),
         _m("lexical_norms", "word2psy", "text", "profile", 24,
-           f"{_FASTTEXT}+ridge",
+           f"{_FASTTEXT}+ridge", gates=("two_words",),
            notes="unclipped ridge extrapolations anchored to rating scales; "
                  "animacy CV r2 .719"),
         _m("lexical_norms_experiential", "word2psy", "text", "profile", 40, f"{_FASTTEXT}+experiential_v1",
@@ -238,7 +303,7 @@ BATTERY: dict[str, BatteryModel] = {
            "cardiffnlp/twitter-roberta-base-sentiment-latest"),
         _m("word2vec", "word2psy", "text", "embedding", 300,
            "word2vec-google-news-300"),
-        _m("wordform", "word2psy", "text", "profile", 4, None),
+        _m("wordform", "word2psy", "text", "profile", 4, None, gates=("two_words",)),
     )
 }
 
@@ -272,6 +337,15 @@ def _validate(battery: Mapping[str, BatteryModel],
         both = sorted(m for m in models if m in battery and battery[m].extractor == ext)
         if both:
             raise BatteryError(f"{ext} model(s) {both} are both admitted and NOT_ADMITTED")
+    for g in GATES.values():
+        bad = [h for h in g.implies if h not in GATES]
+        if bad:
+            raise BatteryError(f"gate {g.name!r} implies unknown gate(s) {bad}")
+    _gate_order(GATES)  # refuses a cycle
+    for name, gs in [(m.model, m.gates) for m in battery.values()] + list(SPLIT_MEMBER_GATES.items()):
+        bad = [g for g in gs if g not in GATES]
+        if bad:
+            raise BatteryError(f"{name}: unknown gate(s) {bad}")
     owners: dict[str, str] = {}
     for m in battery.values():
         if m.extractor not in EXTRACTOR_VERSIONS:
@@ -290,6 +364,35 @@ def _validate(battery: Mapping[str, BatteryModel],
                         f"prefix {child!r} nests under {parent!r} outside the "
                         "§4.1 exception set"
                     )
+
+
+def _gate_order(gates: Mapping[str, Gate]) -> list[str]:
+    """Gates in an order where each comes after every gate it implies (refuses a cycle)."""
+    out: list[str] = []
+    state: dict[str, int] = {}
+
+    def visit(n: str, path: tuple[str, ...]) -> None:
+        if state.get(n) == 2:
+            return
+        if state.get(n) == 1:
+            raise BatteryError(f"gate implications form a cycle: {' -> '.join(path + (n,))}")
+        state[n] = 1
+        for h in gates[n].implies:
+            visit(h, path + (n,))
+        state[n] = 2
+        out.append(n)
+
+    for n in gates:
+        visit(n, ())
+    return out
+
+
+def model_gates(model: str) -> tuple[str, ...]:
+    """The gates a block member needs on (a split member's own, else its model's; () if unknown)."""
+    if model in SPLIT_MEMBER_GATES:
+        return SPLIT_MEMBER_GATES[model]
+    m = BATTERY.get(model)
+    return () if m is None else m.gates
 
 
 _validate(BATTERY)
@@ -327,6 +430,7 @@ def to_records(battery: Mapping[str, BatteryModel] = BATTERY) -> list[dict[str, 
                 "window_sec": m.window_sec,
                 "notes": m.notes,
                 "attached": m.attached,
+                "gates": list(m.gates),
             }
         )
     return rows
