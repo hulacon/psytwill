@@ -107,6 +107,8 @@ class LoadReport:
     """Space -> its model's checkpoint as the table sidecar(s) record it."""
     label_sources: dict[str, list[str]] = field(default_factory=dict)
     """Space -> the table(s) its labels were read from (named when a refresh is needed)."""
+    row_cache: dict | None = None
+    """The stage-0 row cache's record (`psytwill.rowcache.RowCache.record`); None = not used."""
 
 
 def _read(

@@ -275,7 +275,10 @@ def split_members(models: Sequence[str]) -> list[str]:
 # (each corpus's share of the total row weight); scheme "tempered" (n_c ** 0.3,
 # psytwill-space 0.3.0 rule 2.6). `fold_defaults` declares the inherited fold
 # defaults and whether the fit kept them (rule 10.4).
-SPACE_SCHEMA_VERSION = "1.21"
+# 1.22: `row_cache` (`space fit --row-cache`, rule 10.2): the cache dir, its
+# version and environment key, each input table's content sha256, and the
+# hit / miss / rebuilt tally. None when the fit read its tables directly.
+SPACE_SCHEMA_VERSION = "1.22"
 TARGET_ROW_MODES = ("narrow", "block")
 WINDOW_SOURCES = ("sidecar", "battery", "undeclared")
 
