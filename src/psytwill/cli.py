@@ -679,8 +679,17 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     # labels and checkpoints matter only to a fit (projection uses the fit's columns)
     table_labels = {str(path): group_labels(path) for path in tables} if want_labels else {}
     table_ckpts = {str(path): group_checkpoints(path) for path in tables} if want_labels else {}
+    # the stage-0 row cache (rule 10.2): whole-table reads only; a slice read (chunked
+    # `space project`) is not what an entry holds
+    cache = None
+    if getattr(args, "row_cache", None) and partial_features is None and getattr(args, "include_ids", None) is None:
+        from psytwill.rowcache import RowCache
+
+        cache = RowCache(Path(args.row_cache))
     for path in tables:
-        for m in sorted(distinct_values(path, "model")):
+        models_in = cache.models(path, lambda p: distinct_values(p, "model")) if cache else \
+            distinct_values(path, "model")
+        for m in sorted(models_in):
             where.setdefault(m, []).append(str(path))
     if members is None:
         members = _space_members(args, list(where))
@@ -704,9 +713,12 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         else:
             parts = []
             for path in where[model]:
-                got = load_spaces(path, key=key, models=[model], window=args.window, report=rep,
-                                  stimulus_ids=getattr(args, "include_ids", None),
-                                  keep_all_nan=partial_features is not None)
+                if cache is not None:
+                    got = cache.load(path, model, key=key, window=args.window, report=rep, loader=load_spaces)
+                else:
+                    got = load_spaces(path, key=key, models=[model], window=args.window, report=rep,
+                                      stimulus_ids=getattr(args, "include_ids", None),
+                                      keep_all_nan=partial_features is not None)
                 if model not in got:
                     if partial_features is not None:
                         continue
@@ -782,6 +794,11 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         of = f" (split from {model})" if cols is not None else ""
         if verbose:
             print(f"  loaded {m}: {sm.n} rows x {sm.dim} features{src}{of}", flush=True)
+    if cache is not None:
+        rep.row_cache = cache.record()
+        if verbose:
+            print(f"  row cache {cache.root}: {cache.hits} hit(s), {cache.misses} miss(es)"
+                  + (f", {cache.rebuilt} rebuilt" if cache.rebuilt else ""), flush=True)
     return spaces, members, len(ids), rep
 
 
@@ -1034,6 +1051,7 @@ def _run_space_fit(args: argparse.Namespace) -> None:
     fit.manifest["exclude_ids_file"] = args.exclude_ids
     fit.manifest["exclude_rows_file"] = args.exclude_rows
     fit.manifest["n_excluded_rows"] = dict(rep.excluded_rows)
+    fit.manifest["row_cache"] = rep.row_cache
     fit.manifest["like"] = like
     fit.manifest["declarations"] = [d.strip() for d in (args.declare or []) if d.strip()]
     npz, manifest, curve = save_fit(fit, args.output, stem=args.stem)
@@ -1217,7 +1235,8 @@ def _run_space_subspaces(args: argparse.Namespace) -> None:
 
     # the frozen fit's own inputs and rows, exactly as `space fit --like` reads them
     fit_args = build_parser().parse_args(["space", "fit", "--like", str(like), "--no-criterion",
-                                          "-o", str(args.output), "--stem", f"{stem}_refit"])
+                                          "-o", str(args.output), "--stem", f"{stem}_refit"]
+                                         + (["--row-cache", str(args.row_cache)] if args.row_cache else []))
     spaces, members, kw, _ = _space_fit_setup(fit_args, curve_to_disk=False)
     if kw.get("targets"):
         raise SpaceError(f"{like.name} has outside targets; subspaces read the block's members only")
@@ -2220,6 +2239,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "manifest's `declarations` (repeatable), e.g. a mismatch between the fit side and "
                         "a projection side, or a register declared out of the block's domain. Not copied "
                         "by --like: a variant repeats the declarations that still hold")
+    f.add_argument("--row-cache", metavar="DIR",
+                   help="the stage-0 row cache (psytwill-space 0.3.0 rule 10.2): read each (table, model) "
+                        "pivot from DIR, or write it there on a miss. Keyed on the table's content sha256, "
+                        "the model, --key, --window and the loader + numpy / pandas / pyarrow versions; "
+                        "exclusions, selection and alignment run fresh, so they never miss. Recorded as "
+                        "`row_cache` in the manifest. Not copied by --like")
     f.add_argument("-o", "--output", required=True, help="output directory")
     f.add_argument("--stem", help="file stem (default <block>_v1)")
     f.set_defaults(func=_run_space_fit)
@@ -2236,6 +2261,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "on every other member (default 0.5)")
     sb.add_argument("--max-absent", type=float, default=0.5,
                     help="a member absent from >= this share of the rows gets no unique subspace (default 0.5)")
+    sb.add_argument("--row-cache", metavar="DIR",
+                    help="the stage-0 row cache the refit reads its inputs through (as `space fit --row-cache`)")
     sb.add_argument("--half-seed", type=int, default=0,
                     help="halves = sha256 parity of '<seed>:<stimulus id>' (default 0)")
     sb.add_argument("--n-random", type=int, default=20,

@@ -3,6 +3,38 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.77.0 — 2026-11-28
+
+Minor: the stage-0 row cache (psytwill-space 0.3.0 rule 10.2). Space schema
+1.21 → 1.22.
+
+### Added
+- **`space fit --row-cache DIR`** (`psytwill.rowcache.RowCache`): each
+  (features table, model) pivot that `store.load_spaces` builds is stored once
+  under DIR and reloaded on later fits. An entry is keyed on the table's content
+  sha256, the model, `--key`, `--window`, `rowcache.ROW_CACHE_VERSION`, and the
+  numpy / pandas / pyarrow versions. Each table's model list is cached the same
+  way. Exclusions (`--exclude-ids`, `--exclude-rows`), member splits, stacking
+  across tables, `--select` and alignment run fresh after a reload. A changed
+  exclusion list, a leave-one-member-out or candidate fit, or a
+  leave-one-corpus-out fit therefore still hits. A miss means a table, a member,
+  the key, the window or the environment changed.
+- Entries are float64 `.npz` files that keep the loader's memory layout. They are
+  written to a temporary name and renamed into place, so a SLURM array starting
+  on a cold cache never reads a partial entry. An unreadable entry is rebuilt
+  with a `RuntimeWarning`.
+- **Manifest `row_cache`**: the dir, version, environment key, every input
+  table's content sha256, and the hit / miss / rebuilt counts. None without
+  `--row-cache`. `--like` does not copy it.
+- `space subspaces --row-cache DIR` reads its refit through the cache.
+- A test pins the loader's source to `ROW_CACHE_VERSION`. Editing
+  `load_spaces` or its helpers without bumping the version fails the suite.
+
+### Unchanged
+- A fit through the cache, cold or warm, is the uncached fit bit for bit: every
+  weight array, the curve, and the manifest apart from `row_cache`.
+- Chunked `space project` (`include_ids`) never reads through the cache.
+
 ## 0.76.0 — 2026-11-28
 
 Minor: tempered corpus weights, a gesvd fallback for whitener SVDs, and the
