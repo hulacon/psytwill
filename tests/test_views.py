@@ -441,3 +441,13 @@ def test_an_as_stored_kprime_is_refused_with_an_absent_member(block):
         resolve_view(spec, bm, k_scores=S.shape[1], members_absent=["b"])
     rv = resolve_view(spec, bm, k_scores=S.shape[1], members_absent=[])
     assert apply_view(S, bm, rv).shape[1] == 4
+
+
+@pytest.mark.parametrize("kw", [
+    {"g_rule": "presence", "source": "presence", "alpha": True},
+    {"g_rule": "presence", "source": "presence", "alpha": 0.5, "k": True},
+    {"g_rule": "weights", "source": "declared", "alpha": 0.5, "weights": {"a": True, "b": 1.0}},
+])
+def test_view_spec_refuses_booleans_for_numbers(kw):
+    with pytest.raises(SpaceError):
+        ViewSpec(name="v", **kw)

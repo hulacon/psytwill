@@ -112,6 +112,9 @@ class ViewSpec:
             raise SpaceError(f"view {self.name!r}: g_rule {self.g_rule!r} is not one of {G_RULES}")
         if self.source not in SOURCES:
             raise SpaceError(f"view {self.name!r}: source {self.source!r} is not one of {SOURCES}")
+        for key in ("alpha", "k"):
+            if isinstance(getattr(self, key), bool):
+                raise SpaceError(f"view {self.name!r}: {key} {getattr(self, key)!r} is a boolean, not a number")
         if self.g_rule == "as_stored":
             if self.alpha not in (None, 1, 1.0) or self.weights is not None:
                 raise SpaceError(f"view {self.name!r}: an as_stored view takes no alpha or weights "
@@ -127,7 +130,7 @@ class ViewSpec:
             if not self.weights:
                 raise SpaceError(f"view {self.name!r}: g_rule 'weights' needs per-member weights")
             for m, w in self.weights.items():
-                if not (isinstance(w, (int, float)) and math.isfinite(w) and w >= 0):
+                if not (isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and w >= 0):
                     raise SpaceError(f"view {self.name!r}: weight {w!r} on {m!r} is not a finite value >= 0")
             if self.source not in ("learned", "declared"):
                 raise SpaceError(f"view {self.name!r}: a weights view is 'learned' or 'declared', "
