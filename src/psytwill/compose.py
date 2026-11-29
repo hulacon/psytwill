@@ -18,9 +18,11 @@ table built by ``psytwill features``:
   static image, any static item) are repeated at each grid bin of the
   presentation window ``[onset, onset + duration)``;
 * **gridded** rows (an internal ``time`` axis — word-audio frames, a movie's
-  frame grid) keep their internal grid, shifted so it starts at the bin
-  containing the presentation onset. The store's own stamping convention
-  (bin starts vs bin centers) survives the shift untouched;
+  frame grid) keep their internal grid, shifted so the item's bin 0 lands on
+  the first run bin the presentation covers by ``min_coverage`` — the bin
+  untimed rows start at, so gridded and untimed models of one presentation
+  start together. The store's own stamping convention (bin starts vs bin
+  centers) survives the shift untouched;
 * **chunk-grain** rows (``chunk_idx``, optionally ``word_idx`` and internal
   ``onset``/``offset``) become transcript rows: spans shifted by the
   presentation onset (or set to the presentation window when the item has no
@@ -99,7 +101,9 @@ from psytwill.timelines import REGISTRY_TABLES, Registry, read_events
 
 #: 1.1: bins need majority coverage (``grid.min_coverage``); per-model
 #: ``comparable`` labels from a comparability TSV.
-COMPOSE_SCHEMA_VERSION = "1.1"
+#: 1.2: a gridded item's bin 0 lands on the presentation's first covered bin
+#: (where its untimed rows start), not on the bin containing the onset.
+COMPOSE_SCHEMA_VERSION = "1.2"
 
 #: What a model's composed value is relative to the extractor's readout of a
 #: render of the same run. A consumer pooling composed and real movie tables
@@ -441,6 +445,34 @@ def _keep_covered(cov: pd.Series, key: pd.Series, min_coverage: float) -> np.nda
             ).to_numpy()
 
 
+def _covered_bins(onset: np.ndarray, end: np.ndarray, window: float,
+                  min_coverage: float) -> tuple[np.ndarray, np.ndarray]:
+    """``(presentation index, bin start)`` of every bin a presentation
+    ``[onset, end)`` keeps under :func:`_keep_covered`, ascending in time
+    within each presentation."""
+    first = np.floor(onset / window + 1e-9)
+    counts = np.maximum(0, np.ceil(end / window - 1e-9) - first).astype(int)
+    if not counts.sum():
+        return np.zeros(0, dtype=int), np.zeros(0)
+    rep = np.repeat(np.arange(len(onset)), counts)
+    within = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+    t = (first[rep] + within) * window
+    cov = pd.Series(_bin_coverage(t, onset[rep], end[rep], window))
+    keep = _keep_covered(cov, pd.Series(rep), min_coverage)
+    return rep[keep], t[keep]
+
+
+def _first_covered_bin(onset: np.ndarray, end: np.ndarray, window: float,
+                       min_coverage: float) -> np.ndarray:
+    """Start of the first bin each presentation keeps (where its untimed rows
+    start); the bin containing the onset when it keeps none (zero duration)."""
+    out = np.floor(onset / window + 1e-9) * window
+    rep, t = _covered_bins(onset, end, window, min_coverage)
+    idx, pos = np.unique(rep, return_index=True)
+    out[idx] = t[pos]
+    return out
+
+
 def compose_untimed(pres: pd.DataFrame, store: pd.DataFrame,
                     window: float, stamp: str,
                     min_coverage: float = 0.5) -> pd.DataFrame:
@@ -451,16 +483,11 @@ def compose_untimed(pres: pd.DataFrame, store: pd.DataFrame,
     """
     onset = pres["_onset"].to_numpy(dtype=float)
     end = onset + pres["_dur"].to_numpy(dtype=float)
-    first = np.floor(onset / window + 1e-9)
-    counts = np.maximum(0, np.ceil(end / window - 1e-9) - first).astype(int)
-    if not counts.sum():
+    rep, t = _covered_bins(onset, end, window, min_coverage)
+    if not len(rep):
         return store.iloc[0:0].assign(_slug=None, _sid=None, _t=np.nan)
-    rep = np.repeat(np.arange(len(pres)), counts)
-    within = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
     grid = pres.iloc[rep][["_slug", "_sid", "_voice"]].reset_index(drop=True)
-    grid["_t"] = (first[rep] + within) * window
-    cov = pd.Series(_bin_coverage(grid["_t"].to_numpy(), onset[rep], end[rep], window))
-    grid = grid[_keep_covered(cov, pd.Series(rep), min_coverage)].reset_index(drop=True)
+    grid["_t"] = t
     out = _voice_join(grid, store)
     offset = window / 2 if stamp == "center" else 0.0
     out["time"] = out["_t"] + offset
@@ -469,15 +496,18 @@ def compose_untimed(pres: pd.DataFrame, store: pd.DataFrame,
 
 def compose_gridded(pres: pd.DataFrame, store: pd.DataFrame,
                     window: float, min_coverage: float = 0.5) -> pd.DataFrame:
-    """Shift each item's internal grid to start at the bin containing its
-    onset, keeping only bins the presentation covers by ``min_coverage``.
+    """Shift each item's internal grid so its bin 0 lands on the first bin
+    the presentation covers by ``min_coverage`` (the bin its untimed rows
+    start at), keeping only bins the presentation covers by ``min_coverage``.
 
     A bin is identified by its start whichever way the store stamps it
     (``floor(time / window)``), so the rule is the same for center- and
     start-stamped grids.
     """
     p = pres.copy()
-    p["_shift"] = np.floor(p["_onset"].to_numpy() / window + 1e-9) * window
+    onset = p["_onset"].to_numpy(dtype=float)
+    p["_shift"] = _first_covered_bin(onset, onset + p["_dur"].to_numpy(dtype=float),
+                                     window, min_coverage)
     out = _voice_join(p, store)
     out["time"] = out["time"].astype(float) + out["_shift"]
     if not len(out):

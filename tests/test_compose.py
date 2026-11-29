@@ -697,14 +697,15 @@ def test_an_unreadable_store_sidecar_is_an_error(tmp_path):
 
 def test_gridded_coverage_is_judged_per_model(tmp_path):
     # one store, two gridded models: "long" has a well-covered bin, "short"
-    # only a 20 %-covered one; short's best bin must survive on its own merit
+    # only a frame landing on a 20 %-covered one; short's best bin must
+    # survive on its own merit
     rows = [{"stimulus_id": "A", "time": t, "model": "long", "feature": "long_000",
              "value": 1.0, "modality": "audio", "extractor": "aud2psy"} for t in (0.25, 0.75)]
-    rows.append({"stimulus_id": "A", "time": 0.25, "model": "short", "feature": "short_000",
+    rows.append({"stimulus_id": "A", "time": 0.75, "model": "short", "feature": "short_000",
                  "value": 2.0, "modality": "audio", "extractor": "aud2psy"})
     store = _store(tmp_path / "aud.parquet", rows)
     ev = _events(tmp_path / "sub-01_ses-09_task-T_run-01_events.tsv", [
-        {"onset": 10.4, "duration": 0.45, "stimulus_id": "A"}])
+        {"onset": 10.0, "duration": 0.6, "stimulus_id": "A"}])
     build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
     t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
     assert set(t["model"]) == {"long", "short"}
@@ -772,3 +773,38 @@ def test_a_presentation_in_a_voice_no_store_holds_is_unmatched(tmp_path):
 def test_family_name_with_a_trailing_newline_is_refused(img_events, visual_store, tmp_path):
     with pytest.raises(InputError, match="--family"):
         build_composed([img_events], [visual_store], tmp_path / "x", window=W, family="fam\n")
+
+
+def test_gridded_bin_zero_lands_where_untimed_rows_start(tmp_path):
+    # an off-grid onset: bin 10.0 is only 20 % covered, so the item's first
+    # bin is 10.5, for its gridded frames as for its untimed rows
+    rows = [{"stimulus_id": s, "time": t, "model": "frames", "feature": "frames_000",
+             "value": float(i), "modality": "audio", "extractor": "aud2psy"}
+            for s, n in (("one", 1), ("three", 3)) for i, t in enumerate(0.25 + W * np.arange(n))]
+    aud = _store(tmp_path / "aud.parquet", rows)
+    img = _store(tmp_path / "img.parquet", [
+        {"stimulus_id": s, "model": "static", "feature": "static_000", "value": 1.0,
+         "modality": "audio", "extractor": "aud2psy"} for s in ("one", "three")])
+    ev = _events(tmp_path / "sub-01_ses-11_task-T_run-01_events.tsv", [
+        {"onset": 10.4, "duration": 0.45, "stimulus_id": "one"},
+        {"onset": 20.4, "duration": 1.5, "stimulus_id": "three"}])
+    build_composed([ev], [aud, img], tmp_path / "out", window=W, sparse=True)
+    t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
+    def times(sid, model):
+        return t[(t["source_stimulus_id"] == sid) & (t["model"] == model)]
+    assert times("one", "frames")["time"].tolist() == times("one", "static")["time"].tolist() == [10.75]
+    three = times("three", "frames").sort_values("time")
+    assert three["time"].tolist() == times("three", "static")["time"].tolist() == [20.75, 21.25, 21.75]
+    assert three["value"].tolist() == [0.0, 1.0, 2.0]  # no internal frame is lost
+
+
+def test_an_on_grid_gridded_item_is_not_moved(tmp_path):
+    rows = [{"stimulus_id": "A", "time": t, "model": "m", "feature": "m_000", "value": 1.0,
+             "modality": "audio", "extractor": "aud2psy"} for t in (0.25, 0.75)]
+    store = _store(tmp_path / "aud.parquet", rows)
+    ev = _events(tmp_path / "sub-01_ses-12_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 1.0, "stimulus_id": "A"},
+        {"onset": 13.1, "duration": 0.2, "stimulus_id": "A"}])  # covers no bin by half
+    build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
+    t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
+    assert sorted(t["time"]) == [10.25, 10.75, 13.25]
