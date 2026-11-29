@@ -43,7 +43,8 @@ the run actually held.
 keep one bin (two short items in one bin, or adjacent items each covering
 exactly half). The bin then goes to the presentation that covers it more,
 ties to the later onset (:mod:`psytwill.project`'s latest-starting owner),
-so every composed key is unique; the sidecar's ``grid.contested_bins``
+for every model at once (a model the owner lacks leaves the bin empty), so
+every composed key is unique and no bin mixes two items; the sidecar's ``grid.contested_bins``
 counts the (run, bin) pairs this decided.
 
 Streams and their target stems mirror the movie group tables, so every
@@ -531,12 +532,16 @@ def compose_gridded(pres: pd.DataFrame, store: pd.DataFrame,
 
 
 def _one_owner_per_bin(frame: pd.DataFrame, window: float) -> tuple[pd.DataFrame, int]:
-    """Give each grid bin of each model to one presentation.
+    """Give each grid bin of a run to one presentation.
 
     Where two presentations of a run both kept a bin, the one whose window
     covers it more owns it, ties (to 1e-9 of the bin) to the later onset,
-    then the later presentation; the other's rows at that bin are dropped.
-    Returns the frame and the number of contested (run, bin) pairs.
+    then the later presentation; every row of the other at that bin is
+    dropped, whatever its model. Coverage is the presentation window's, the
+    same for every model, so the owner is chosen per (run, bin), and a model
+    the owner lacks leaves the bin empty for that model rather than taking
+    another item's rows. Returns the frame and the number of contested
+    (run, bin) pairs.
     """
     if not len(frame):
         return frame, 0
@@ -545,14 +550,14 @@ def _one_owner_per_bin(frame: pd.DataFrame, window: float) -> tuple[pd.DataFrame
     cov = _bin_coverage(b * window, onset, onset + frame["_dur"].to_numpy(dtype=float), window)
     claims = pd.DataFrame({
         "slug": frame["_slug"].astype(str).to_numpy(), "bin": b.astype(np.int64),
-        "model": frame["model"].astype(str).to_numpy(), "cov": np.round(cov, 9),
+        "cov": np.round(cov, 9),
         "onset": onset, "ord": frame["_ord"].to_numpy(dtype=np.int64),
     })
-    key = ["slug", "bin", "model"]
+    key = ["slug", "bin"]
     n_claims = claims.groupby(key, sort=False)["ord"].transform("nunique").to_numpy()
     if not (n_claims > 1).any():
         return frame, 0
-    contested = claims.loc[n_claims > 1, ["slug", "bin"]].drop_duplicates()
+    contested = claims.loc[n_claims > 1, key].drop_duplicates()
     owner = (claims.sort_values(["cov", "onset", "ord"], kind="stable")
              .groupby(key, sort=False)["ord"].last().rename("owner"))
     keep = claims.join(owner, on=key)["owner"].to_numpy() == claims["ord"].to_numpy()

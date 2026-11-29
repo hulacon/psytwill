@@ -841,3 +841,31 @@ def test_a_contested_bin_has_one_owner_and_is_counted(tmp_path):
         assert owner[30.0] == "e" and owner[30.5] == "f" and owner[31.0] == "f"
         meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
         assert meta["grid"]["contested_bins"] == 3
+
+
+def test_a_contested_bin_has_one_owner_across_models(tmp_path):
+    # a carries two models and b only one; they tie on bin 10.0, so the later
+    # onset (b) owns the whole bin: no model may keep a's rows there
+    def rows(models, **extra):
+        return [{"stimulus_id": s, "model": m, "feature": f"{m}_000", "value": float(i),
+                 **extra} for i, (s, m) in enumerate(models)]
+    pairs = [("a", "m1"), ("a", "m2"), ("b", "m1")]
+    img = _store(tmp_path / "img.parquet",
+                 rows(pairs, modality="visual", extractor="viz2psy"))
+    aud = _store(tmp_path / "aud.parquet", [
+        {**r, "time": t} for r in rows([(s, "g" + m[1:]) for s, m in pairs],
+                                       modality="audio", extractor="aud2psy")
+        for t in (0.25, 0.75)])
+    ev = _events(tmp_path / "sub-01_ses-13_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 0.1, "stimulus_id": "a"},
+        {"onset": 10.3, "duration": 0.1, "stimulus_id": "b"}])
+    build_composed([ev], [img, aud], tmp_path / "out", window=W, sparse=True)
+    feat = tmp_path / "out" / "features"
+    for stem in ("movies_frames", "movies_audio_frames"):
+        t = pd.read_parquet(feat / f"{stem}_features.parquet")
+        assert not t.duplicated(["stimulus_id", "time", "model", "feature"]).any()
+        per_bin = t.groupby(["stimulus_id", "time"])["source_stimulus_id"].nunique()
+        assert (per_bin == 1).all()
+        assert set(t["source_stimulus_id"]) == {"b"}
+        meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
+        assert meta["grid"]["contested_bins"] == 1
