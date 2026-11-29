@@ -536,3 +536,22 @@ def test_build_page_escapes_injected_title_and_media_root(features_dir, films_di
         script = tmp_path / "page.js"
         script.write_text(re.search(r"<script>(.*)</script>", html, re.S).group(1))
         assert subprocess.run([node, "--check", str(script)]).returncode == 0
+
+
+def test_word_projection_rebases_on_every_model_not_its_own_rows(features_dir, films_dir):
+    # the projection model drops the first token of chunk 100 (OOV) that
+    # the lanes' models keep: the chunk's base must not move with it
+    rows = []
+    for dim in ("ft_000", "ft_001"):
+        rows += _rows("film-a", "ft", dim,
+                      [(None, float(i * (j + 1) % 5)) for j, i in enumerate((1, 2, 4))],
+                      modality="text", chunk_idx=[100, 100, 101], word_idx=[41, 42, 43])
+    path = features_dir / "movies_transcript_words_features.parquet"
+    df = pd.concat([pd.read_parquet(path), pd.DataFrame(rows, columns=COLUMNS)])
+    df.to_parquet(path)
+    media = {"film-a": M.film_media(films_dir / "film-a")}
+    proj = M.compute_projections(features_dir, {"text": "ft"}, media)["film-a"]
+    xy = proj[0]["xy"]
+    # word 41 -> "there" (chunk 0, pos 1); word 42 -> the extra token, no
+    # CSV word; word 43 -> "friend"; "hello" (word 40) has no point
+    assert xy[0] is None and xy[1] is not None and xy[2] is not None

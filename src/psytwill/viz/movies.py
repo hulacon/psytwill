@@ -249,12 +249,19 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
         word_grain = stem == "movies_transcript_words"
         cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
         df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims)])
+        if word_grain:
+            # the chunk/word rebase comes from every model's rows, as the
+            # lanes' does, so tokens this model drops (OOV) cannot move it
+            keys = pd.read_parquet(
+                path, columns=["stimulus_id", "chunk_idx", "word_idx"],
+                filters=[("stimulus_id", "in", list(slug_media))]).dropna()
         for slug, media in slug_media.items():
             sub = df[df["stimulus_id"] == slug]
             if sub.empty:
                 continue
             if word_grain:
-                entry = _project_words(sub, modality, model, media)
+                entry = _project_words(sub, modality, model, media,
+                                       keys[keys["stimulus_id"] == slug])
             else:
                 entry = _project_times(sub, modality, model)
             if entry is not None:
@@ -377,12 +384,16 @@ def _project_times(sub: pd.DataFrame, modality: str, model: str) -> dict | None:
 
 
 def _project_words(sub: pd.DataFrame, modality: str, model: str,
-                   media: dict) -> dict | None:
+                   media: dict, keys: pd.DataFrame | None = None) -> dict | None:
     """Word-grain trajectory, aligned to the payload's words like any
-    word series (same corpus-global chunk/word rebase)."""
-    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int)
-                     - int(sub["chunk_idx"].min()))
-    chunk_base = sub.groupby("chunk_idx")["word_idx"].min().astype(int).to_dict()
+    word series (same corpus-global chunk/word rebase). ``keys`` holds the
+    film's ``chunk_idx``/``word_idx`` over every model of the table — the
+    rebase reference; without it, this model's own rows are."""
+    ref = sub if keys is None or keys.empty else keys
+    chunk0 = int(ref["chunk_idx"].min())
+    ref = ref.assign(chunk_idx=ref["chunk_idx"].astype(int) - chunk0)
+    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int) - chunk0)
+    chunk_base = ref.groupby("chunk_idx")["word_idx"].min().astype(int).to_dict()
     wide = sub.pivot_table(index=["chunk_idx", "word_idx"], columns="feature",
                            values="value", sort=True).dropna()
     if len(wide) < 3:
