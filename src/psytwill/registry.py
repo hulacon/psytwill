@@ -73,7 +73,7 @@ def load_usage(path: str | Path, corpora: Mapping[str, CorpusSpec] = CORPORA) ->
     if unknown_top:
         raise CorpusError(f"{p}: unknown top-level key(s) {sorted(unknown_top)}")
     out, bad = {}, []
-    table = raw.get("corpus") or {}
+    table = raw.get("corpus", {})  # shape-checked before any default: `corpus = []` is not empty
     if not isinstance(table, dict):
         raise CorpusError(f"{p}: `corpus` is a table of [corpus.<key>] entries")
     for key, entry in table.items():
@@ -87,12 +87,13 @@ def load_usage(path: str | Path, corpora: Mapping[str, CorpusSpec] = CORPORA) ->
         if extra:
             bad.append(f"corpus {key}: unknown field(s) {sorted(extra)}")
         overlap = entry.get("consumer_overlap")
-        read_by = entry.get("read_by") or []
+        read_by = entry.get("read_by")
         shapes = [f for f, v in (("consumer_overlap", overlap), ("read_by", read_by))
                   if v is not None and not (isinstance(v, list) and all(isinstance(x, dict) for x in v))]
         if shapes:
             bad.extend(f"corpus {key}: {f} is a list of inline tables ({{...}})" for f in shapes)
             continue
+        read_by = read_by or []
         if overlap is not None:
             for o in overlap:
                 if o.get("grain") not in CONSUMER_GRAINS:

@@ -315,6 +315,9 @@ def test_replace_keeps_specs_frozen():
     '[corpus.nsd]\nconsumer_overlap = ["recording"]\n',
     '[corpus.nsd]\nread_by = ["test"]\n',
     '[corpus.nsd]\nread_by = {split = "test", read = "a gate"}\n',
+    'corpus = []\n',
+    'corpus = ""\n',
+    '[corpus.nsd]\nread_by = {}\n',
 ])
 def test_malformed_usage_shapes_are_refused_not_crashed_on(tmp_path, body):
     with pytest.raises(CorpusError):
