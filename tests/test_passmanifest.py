@@ -141,3 +141,10 @@ def test_plan_reports_cells_with_no_driver_source(tmp_path, monkeypatch, capsys)
     out = capsys.readouterr().out
     assert "coco/image" in out and "NO DRIVER SOURCE" in out
     assert "not in pass (carried if done; new extraction refused): fma/audio" in out and "clap" in out
+
+
+def test_a_datetime_where_a_date_belongs_is_refused(tmp_path):
+    head = HEAD + "frozen = 2026-11-20\n"
+    body = _cell().replace('added = "2026-11-27"', "added = 2026-11-27T10:00:00")
+    with pytest.raises(InputError, match="YYYY-MM-DD"):
+        load_pass(_write(tmp_path, body, head=head))

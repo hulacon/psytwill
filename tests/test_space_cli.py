@@ -576,3 +576,122 @@ def test_target_features_with_like_keep_the_block_rows(two_corpora, tmp_path, ca
     assert main(["space", "fit", "--like", str(out / "P.json"), "--target-features", str(cand),
                  "-o", str(out)]) != 0
     assert "name them with --targets" in capsys.readouterr().err
+
+
+def test_target_features_table_never_feeds_a_member(two_corpora, tmp_path, capsys):
+    """A target table that also carries a member's model (a whole extraction of
+    one corpus) is read for the targets alone: the member keeps its own rows."""
+    members = []
+    for path in two_corpora:
+        df = pd.read_parquet(path)
+        m = tmp_path / f"members_{path.name}"
+        df[df["model"] == "a"].to_parquet(m, index=False)
+        members.append(m)
+    cand = two_corpora[0]  # holds a AND b for the first corpus
+    out = tmp_path / "space"
+    fit_args = [x for x in FIT_ARGS if x not in ("--members", "a,b")]
+    assert main(["space", "fit", "--features", *map(str, members), "--key", "stimulus_id,time",
+                 "--window", "0.5", "--members", "a", "-o", str(out), "--stem", "P", *fit_args]) == 0
+    p = json.loads((out / "P.json").read_text())
+    assert main(["space", "fit", "--like", str(out / "P.json"), "--target-features", str(cand),
+                 "--targets", "b", "--target-rows", "block", "-o", str(out), "--stem", "P_b"]) == 0
+    got = json.loads((out / "P_b.json").read_text())
+    assert got["n_rows"] == p["n_rows"] == 2 * N_STIM * N_BINS
+    assert np.allclose(got["block_eigenvalues"], p["block_eigenvalues"])
+    assert got["per_target"]["b"]["rows_present"] == N_STIM * N_BINS
+
+
+def test_project_meta_names_the_fit_by_an_absolute_path(two_corpora, tmp_path, monkeypatch):
+    """A relative --space is recorded resolved, so `space view apply` run from
+    another directory still finds the fit."""
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "-o", str(out), "--stem", "T_r", *FIT_ARGS]) == 0
+    monkeypatch.chdir(tmp_path)
+    assert main(["space", "project", "--space", "space/T_r.json", "--features", *map(str, two_corpora),
+                 "--key", "stimulus_id,time", "--window", "0.5", "-o", "scores.parquet"]) == 0
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    assert main(["space", "view", "apply", "--scores", str(tmp_path / "scores.parquet"), "--name", "s",
+                 "--as-stored", "-o", "view.parquet"]) == 0
+
+
+def test_project_refuses_a_chunk_size_below_one(two_corpora, tmp_path, capsys):
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "-o", str(out), "--stem", "T_n", *FIT_ARGS]) == 0
+    capsys.readouterr()
+    assert main(["space", "project", "--space", str(out / "T_n.json"), "--features", *map(str, two_corpora),
+                 "--key", "stimulus_id,time", "--window", "0.5", "--chunk-size", "-1",
+                 "-o", str(tmp_path / "s.parquet")]) == 1
+    assert "--chunk-size" in capsys.readouterr().err
+    assert not (tmp_path / "s.parquet").exists()
+
+
+def test_view_apply_from_a_views_file_refuses_inline_view_settings(two_corpora, tmp_path, capsys):
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "-o", str(out), "--stem", "T_v", *FIT_ARGS]) == 0
+    assert main(["space", "project", "--space", str(out / "T_v.json"), "--features", *map(str, two_corpora),
+                 "--key", "stimulus_id,time", "--window", "0.5", "-o", str(tmp_path / "s.parquet")]) == 0
+    assert main(["space", "view", "add", "--space", str(out / "T_v.json"), "--name", "s", "--as-stored"]) == 0
+    views = out / "T_v.views.json"
+    assert views.exists()
+    base = ["space", "view", "apply", "--scores", str(tmp_path / "s.parquet"), "--views", str(views),
+            "--name", "s", "-o", str(tmp_path / "v.parquet")]
+    for extra in (["--k", "1"], ["--flag", "x"], ["--note", "x"], ["--source", "declared"]):
+        capsys.readouterr()
+        assert main([*base, *extra]) == 1, extra
+        assert "--views reads the named view" in capsys.readouterr().err
+    assert main(base) == 0
+
+
+def test_stacked_column_mismatch_names_the_right_tables_on_a_slice(two_corpora, tmp_path):
+    """On a slice read a table with no rows is skipped; the refusal must still
+    name the two tables whose columns disagree."""
+    import argparse
+
+    from psytwill.cli import _space_load
+    from psytwill.exceptions import SpaceError
+
+    df = pd.read_parquet(two_corpora[1])
+    df = df[(df["model"] == "a") & (df["feature"] != "a_05")].copy()
+    df["stimulus_id"] = df["stimulus_id"].str.replace("ext-musopen-", "ext-other-", regex=False)
+    third = tmp_path / "other_audio_frames_features.parquet"
+    df.to_parquet(third, index=False)
+    ids = {f"ext-{c}-{s:03d}" for c in ("musopen", "other") for s in range(N_STIM)}
+    ns = argparse.Namespace(features=[*map(str, two_corpora), str(third)], key="stimulus_id,time", window=0.5,
+                            exclude_ids=None, exclude_rows=None, include_ids=ids)
+    with pytest.raises(SpaceError) as e:
+        _space_load(ns, members=["a"], partial_features={"a": [f"a_{j:02d}" for j in range(6)]}, verbose=False)
+    msg = str(e.value)
+    assert f"5 feature columns in {third}" in msg and f"6 in {two_corpora[1]}" in msg
+
+
+def test_project_takes_no_groups_from_label(two_corpora, tmp_path):
+    """Folds are a fit's; `space project` would ignore the flag, so it does not take it."""
+    with pytest.raises(SystemExit) as e:
+        main(["space", "project", "--space", str(tmp_path / "T.json"), "--features", str(two_corpora[0]),
+              "--groups-from-label", "-o", str(tmp_path / "s.parquet")])
+    assert e.value.code == 2
+
+
+def test_cli_missing_member_refusal_lists_only_member_tables(two_corpora, tmp_path, capsys):
+    """A member found only in a --target-features table is not listed as available."""
+    members = []
+    for path in two_corpora:
+        df = pd.read_parquet(path)
+        m = tmp_path / f"members_{path.name}"
+        df[df["model"] == "a"].to_parquet(m, index=False)
+        members.append(m)
+    cand = pd.read_parquet(two_corpora[0])
+    cand = pd.concat([cand, cand[cand["model"] == "b"].assign(model="c")])
+    cp = tmp_path / "cand.parquet"
+    cand.to_parquet(cp, index=False)
+    fit_args = [x for x in FIT_ARGS if x not in ("--members", "a,b")]
+    assert main(["space", "fit", "--features", *map(str, members), "--target-features", str(cp),
+                 "--targets", "c", "--key", "stimulus_id,time", "--window", "0.5", "--members", "a,b",
+                 "-o", str(tmp_path / "space"), "--stem", "P", *fit_args]) == 1
+    err = capsys.readouterr().err
+    assert "member(s) ['b'] not in the given tables; available ['a']" in err

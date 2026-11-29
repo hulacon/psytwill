@@ -645,7 +645,7 @@ def _assert_tables_framing(paths: list[str]) -> None:
 
 def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                 partial_features: dict[str, list[str]] | None = None, verbose: bool = True,
-                want_labels: bool = False):
+                want_labels: bool = False, targets: list[str] | tuple[str, ...] = ()):
     """Load member spaces one model at a time (a 300 M-row group table does
     not fit in pandas whole), dropping --exclude-ids rows. Returns
     (spaces, members, n_excluded, report).
@@ -664,6 +664,10 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     corpus while reporting seven. Two tables contributing the same row label
     is refused rather than pooled: on a multi-corpus fit a duplicate key
     means the same stimulus was extracted twice, not a replicate.
+
+    ``targets`` names the members that are outside targets (`space fit
+    --targets`): only they are read from ``args.target_features`` tables; every
+    other member is read from ``args.features`` alone.
     """
     import numpy as np
 
@@ -687,20 +691,27 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         from psytwill.rowcache import RowCache
 
         cache = RowCache(Path(args.row_cache))
+    member_tables = {str(path) for path in args.features}
     for path in tables:
         models_in = cache.models(path, lambda p: distinct_values(p, "model")) if cache else \
             distinct_values(path, "model")
         for m in sorted(models_in):
             where.setdefault(m, []).append(str(path))
+    # a --target-features table feeds the targets only, never a member
+    where_members = {model: kept for model, paths in where.items()
+                     if (kept := [p for p in paths if p in member_tables])}
     if members is None:
-        members = _space_members(args, list(where))
+        members = _space_members(args, list(where_members))
     from psytwill.space import member_source, select_features
 
     source = {m: member_source(m) for m in members}
-    missing = [m for m in members if source[m][0] not in where]
+    tables_of = {m: (where if m in targets else where_members).get(source[m][0], []) for m in members}
+    missing = [m for m in members if not tables_of[m]]
     if missing:
-        raise SpaceError(f"member(s) {missing} not in the given tables; available {sorted(where)}")
-    _assert_tables_framing(sorted({p for m in members for p in where[source[m][0]]}))
+        # a non-target is read from --features alone, so list only what those tables offer it
+        avail = sorted(where if all(m in targets for m in missing) else where_members)
+        raise SpaceError(f"member(s) {missing} not in the given tables; available {avail}")
+    _assert_tables_framing(sorted({p for m in members for p in tables_of[m]}))
     ids: set[str] = set()
     if args.exclude_ids:
         ids = {line.strip() for line in Path(args.exclude_ids).read_text().splitlines() if line.strip()}
@@ -709,11 +720,13 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     loaded: dict = {}
     for m in members:
         model, cols = source[m]
-        if model in loaded:
-            parts = loaded[model]
+        tabs = tables_of[m]
+        if (model, tuple(tabs)) in loaded:
+            parts, part_paths = loaded[model, tuple(tabs)]
         else:
-            parts = []
-            for path in where[model]:
+            parts, part_paths = [], []
+            for path in tabs:
+                n_string = len(rep.skipped_string)
                 if cache is not None:
                     got = cache.load(path, model, key=key, window=args.window, report=rep, loader=load_spaces)
                 else:
@@ -721,12 +734,14 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                                       stimulus_ids=getattr(args, "include_ids", None),
                                       keep_all_nan=partial_features is not None)
                 if model not in got:
-                    if partial_features is not None:
+                    # a slice with none of the model's rows adds nothing; a string-valued one is refused
+                    if partial_features is not None and model not in rep.skipped_string[n_string:]:
                         continue
                     raise SpaceError(f"model {model!r} in {path} loaded as none of {sorted(got)} "
                                      "(string-valued or empty?)")
                 parts.append(got[model])
-            loaded[model] = parts
+                part_paths.append(path)
+            loaded[model, tuple(tabs)] = parts, part_paths
         if not parts:
             feats = list(partial_features[m])
             spaces[m] = SpaceMatrix(name=m, labels=[], X=np.empty((0, len(feats))), features=feats)
@@ -739,11 +754,11 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         sm = parts[0]
         if len(parts) > 1:
             feats = parts[0].features
-            for part, path in zip(parts[1:], where[model][1:]):
+            for part, path in zip(parts[1:], part_paths[1:]):
                 if part.features != feats:
                     raise SpaceError(
                         f"model {m!r} has {len(part.features)} feature columns in {path} but "
-                        f"{len(feats)} in {where[model][0]}; a member must carry the same columns "
+                        f"{len(feats)} in {part_paths[0]}; a member must carry the same columns "
                         "in every table it is stacked from")
             labels = [lab for part in parts for lab in part.labels]
             if len(set(labels)) != len(labels):
@@ -768,11 +783,11 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                                  features=sm.features, modality=sm.modality, extractor=sm.extractor,
                                  n_replicates=sm.n_replicates)
         spaces[m] = sm
-        declared = [table_nulls[p].get(model) for p in where[model]]
+        declared = [table_nulls[p].get(model) for p in tabs]
         if any(d != declared[0] for d in declared[1:]):
             raise SpaceError(
                 f"model {model!r} carries different `nulls` declarations across its tables "
-                f"({', '.join(where[model])}); refresh every input so they agree "
+                f"({', '.join(tabs)}); refresh every input so they agree "
                 "(`<extractor> sidecar refresh`, then `psytwill features --refresh-nulls`)")
         nulls = declared[0]
         if cols is not None and nulls is not None:
@@ -781,15 +796,15 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         # Contract B 1.2 labels, stacked across tables by the rule the
         # features aggregation uses (structural disagreement refused)
         held = None
-        for p in (where[model] if want_labels else []):
+        for p in (tabs if want_labels else []):
             got, origin = table_labels[p]
             held = stack_labels(model, held, LabelSource(got.get(model), p,
                                                          (origin.get(model) or {}).get("created_at"),
                                                          frozenset(sm.features)),
                                 what="fit", fix="`psytwill features --refresh-labels` every table")
         rep.labels[m] = held.labels if held is not None else None
-        rep.label_sources[m] = list(where[model])
-        rep.checkpoints[m] = next((table_ckpts[p][model] for p in where[model]
+        rep.label_sources[m] = list(tabs)
+        rep.checkpoints[m] = next((table_ckpts[p][model] for p in tabs
                                    if model in table_ckpts.get(p, {})), None)
         src = f" from {len(parts)} tables" if len(parts) > 1 else ""
         of = f" (split from {model})" if cols is not None else ""
@@ -957,7 +972,7 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
                          "can never be read as a member")
     if targets:
         spaces, loaded, n_excl, rep = _space_load(args, members=_split(args.members) + targets,
-                                                  want_labels=True)
+                                                  want_labels=True, targets=targets)
         members = [m for m in loaded if m not in targets]
     else:
         spaces, members, n_excl, rep = _space_load(args, want_labels=True)
@@ -1082,7 +1097,10 @@ def _run_space_fit(args: argparse.Namespace) -> None:
 
     for m, w in windows.items():
         pm = fit.manifest["per_member"][m]
-        lw = label_windows(pm.get("labels"), w)
+        # the columns the fit kept: one dropped for NaNs or low support sets no window
+        cols = pm.get("labels")
+        kept = set(fit.map.whiteners[m].features)
+        lw = label_windows(None if cols is None else {c: e for c, e in cols.items() if c in kept}, w)
         pm.update(lw if lw is not None else w)
     fit.manifest["inputs"] = [str(p) for p in args.features]
     fit.manifest["target_inputs"] = [str(p) for p in (args.target_features or [])]
@@ -1483,6 +1501,8 @@ def _run_space_project(args: argparse.Namespace) -> None:
     from psytwill.space import load_fit
     from psytwill.store import distinct_values
 
+    if args.chunk_size is not None and args.chunk_size < 1:
+        raise SpaceError(f"--chunk-size {args.chunk_size}: give a positive number of stimulus_ids per chunk")
     fit = load_fit(args.space)
     k = fit.k if args.k is None else args.k
     if not 1 <= k <= fit.k:
@@ -1551,7 +1571,7 @@ def _run_space_project(args: argparse.Namespace) -> None:
     else:
         df.to_csv(out, index=False)
     # `k` is the columns written (relate.read_scores checks it); `fit_k` names the fit's own when it differs
-    meta = {"space": str(args.space), "block": fit.block, "k": k, **({"fit_k": fit.k} if k != fit.k else {}),
+    meta = {"space": str(Path(args.space).resolve()), "block": fit.block, "k": k, **({"fit_k": fit.k} if k != fit.k else {}),
             "inputs": [str(p) for p in args.features],
             "key": args.key, "window": args.window, "rows": int(len(df)), "view": args.view, **chunked,
             "causal": bool(args.causal), "segments_units_per_table": seg_tables, "window_reads": reads}
@@ -1650,8 +1670,10 @@ def _run_space_view_apply(args: argparse.Namespace) -> None:
         views_rec = {"path": str(Path(args.views).resolve()),
                      "sha256": hashlib.sha256(Path(args.views).read_bytes()).hexdigest(),
                      "revision": doc["revision"]}
-        if any(getattr(args, a) for a in ("as_stored", "presence", "weights")) or args.alpha is not None:
-            raise SpaceError("--views reads the named view; drop the inline view flags")
+        if any(getattr(args, a) for a in ("as_stored", "presence", "weights", "source", "flag", "note")) \
+                or args.alpha is not None or args.k is not None:
+            raise SpaceError("--views reads the named view; drop the inline view flags "
+                             "(--as-stored, --presence, --weights, --alpha, --k, --source, --flag, --note)")
     else:
         spec = _view_spec_from_args(args)
     block_view = smeta.get("view", "covariance")
@@ -1992,7 +2014,9 @@ def _run_release_project(args: argparse.Namespace) -> None:
     if stray:
         raise SpaceError(f"--key-map / --skip-member for table(s) {sorted(stray)} that no --grain writes")
     reg = Path(args.registry)
-    registry = pd.read_csv(reg, sep="\t" if reg.suffix in (".tsv", ".tab") else ",")
+    # ids as written: no number parsing (leading zeros) and no NA words ("NA", "null")
+    registry = pd.read_csv(reg, sep="\t" if reg.suffix in (".tsv", ".tab") else ",", dtype=str,
+                           keep_default_na=False, na_values=[""])
     results = []
     for g in grains:
         if g.block not in rel.meta["blocks"]:
@@ -2005,7 +2029,16 @@ def _run_release_project(args: argparse.Namespace) -> None:
                                  partial=args.partial_coverage)
         ns = argparse.Namespace(features=g.features, key=",".join(g.key), window=window,
                                 exclude_ids=None, exclude_rows=None, include_ids=set(id_map))
-        spaces, _, _, _ = _space_load(ns, members=[m for m in entry["members"] if m not in g.skip_members])
+        # a read of the set's slice: a table with none of its rows adds nothing, and a
+        # member all NaN on it (a gate that never opens) stays as NaN rows
+        fit = rel.block(g.block)
+        present = [m for m in entry["members"] if m not in g.skip_members]
+        spaces, _, _, _ = _space_load(ns, members=present, partial_features={
+            m: list(fit.map.whiteners[m].features) for m in present})
+        empty = [m for m in present if spaces[m].n == 0]
+        if empty:
+            raise SpaceError(f"member(s) {empty} of block {g.block} have no rows on the set in "
+                             f"{', '.join(map(str, g.features))}; declare them absent with --skip-member")
         res = project_grain(rel, g, spaces, id_map)
         res.uncovered = uncovered(registry, id_map)
         results.append(res)
@@ -2445,7 +2478,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     spsub = sp.add_subparsers(dest="space_verb", required=True)
 
-    def _space_common(q: argparse.ArgumentParser, features_required: bool = True) -> None:
+    def _space_common(q: argparse.ArgumentParser, features_required: bool = True, groups: bool = True) -> None:
         q.add_argument("--features", nargs="+", required=features_required, help="`psytwill features` table(s)")
         q.add_argument("--key", default="stimulus_id", help="row grain, comma-separated (default stimulus_id)")
         q.add_argument("--window", type=float, help="bin `time` at this width (needs time in --key)")
@@ -2454,8 +2487,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="CSV or parquet with one column per --key column; matching rows are dropped "
                             "(numeric key values compare as numbers, so 3 matches 3.0). With --window, "
                             "give the binned key")
-        q.add_argument("--groups-from-label", action="store_true",
-                       help="grouped folds / block nulls keyed on the first key column (clip id)")
+        if groups:  # folds and nulls are a fit's or a check's; a projection has neither
+            q.add_argument("--groups-from-label", action="store_true",
+                           help="grouped folds / block nulls keyed on the first key column (clip id)")
 
     def _space_criterion(q: argparse.ArgumentParser) -> None:
         q.add_argument("--r2-min", type=float, default=0.5)
@@ -2602,7 +2636,7 @@ def build_parser() -> argparse.ArgumentParser:
     sb.set_defaults(func=_run_space_subspaces)
 
     pr = spsub.add_parser("project", help="apply a frozen block to a features table")
-    _space_common(pr)
+    _space_common(pr, groups=False)
     pr.add_argument("--space", required=True, help="the fit's .json manifest")
     pr.add_argument("--view", choices=["covariance", "whitened"], default="covariance",
                     help="covariance: scores as stored, each component at its own variance (default); "

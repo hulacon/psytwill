@@ -6,6 +6,7 @@ import pytest
 
 from psytwill.battery import (
     BATTERY,
+    BATTERY_CLAMPED_ON,
     BATTERY_VERSION,
     EXTRACTOR_VERSIONS,
     NESTED_PREFIX_EXCEPTIONS,
@@ -129,6 +130,33 @@ class TestCheckSidecar:
         kinds = sorted(line.split()[1] for line in out)
         assert kinds == ["extractor_mismatch", "prefix_mismatch"]
 
+    def test_declared_schema_without_extractor_is_a_violation(self):
+        # a §4.1 sidecar (schema_version declared) must name its extractor
+        sc = _sidecar("clip", "ViT-B-32/laion2b_s34b_b79k")
+        del sc["extractor"]
+        out = check_sidecar(sc, source="x.meta.json")
+        assert out == [
+            "x.meta.json: extractor_missing clip (schema_version '1.0' declared, "
+            "no extractor), pinned to viz2psy"
+        ]
+        sc["extractor"] = None
+        assert [line.split()[1] for line in check_sidecar(sc)] == ["extractor_missing"]
+
+    def test_legacy_input_without_sidecar_stays_exempt(self):
+        # features.py records schema_version/extractor None for a CSV with no
+        # sidecar: the extractor check is skipped, the checkpoint check is not
+        legacy = {"path": "a/clip.csv", "extractor": None, "schema_version": None,
+                  "models": {"clip": {"checkpoint": "ViT-B-32/laion2b_s34b_b79k"}}}
+        group = {"table": "features", "schema_version": "1.2", "inputs": [legacy]}
+        assert check_sidecar(group) == []
+        no_ckpt = {**legacy, "models": {"clip": {"checkpoint": None}}}
+        out = check_sidecar({"table": "features", "inputs": [no_ckpt]})
+        assert [line.split()[1] for line in out] == ["checkpoint_mismatch"]
+        # the same input summarised from a declared sidecar is not exempt
+        declared = {**legacy, "schema_version": "1.0"}
+        out = check_sidecar({"table": "features", "inputs": [declared]})
+        assert [line.split()[1] for line in out] == ["extractor_missing"]
+
     def test_group_sidecar_shape(self):
         group = {
             "table": "features",
@@ -187,6 +215,20 @@ class TestCli:
         rows = json.loads(capsys.readouterr().out)
         assert len(rows) == 52
 
+    def test_extractor_versions_are_those_released_by_the_clamp_date(self, capsys):
+        # the releases current on BATTERY_CLAMPED_ON: the first to ship every
+        # attached model, and none released after the clamp
+        assert BATTERY_CLAMPED_ON == "2026-11-13"
+        assert EXTRACTOR_VERSIONS == {"viz2psy": "0.23.0", "aud2psy": "0.23.0", "word2psy": "0.14.0"}
+        assert main(["battery"]) == 0
+        header = capsys.readouterr().out.splitlines()[0]
+        assert header.endswith("viz2psy 0.23.0, aud2psy 0.23.0, word2psy 0.14.0")
+        assert main(["battery", "--json"]) == 0
+        rows = {r["model"]: r for r in json.loads(capsys.readouterr().out)}
+        assert rows["experiential"]["extractor_version"] == "0.23.0"
+        assert rows["tonal"]["extractor_version"] == "0.23.0"
+        assert rows["lexical_norms_experiential"]["extractor_version"] == "0.14.0"
+
     def test_check_files(self, tmp_path, capsys):
         good = tmp_path / "clip.meta.json"
         good.write_text(json.dumps(_sidecar("clip", "ViT-B-32/laion2b_s34b_b79k")))
@@ -227,3 +269,23 @@ class TestAttached:
         assert _space_members(args, ["clip", "context_affect", "experiential"]) == ["clip"]
         with pytest.raises(SpaceError, match="attached model"):
             _space_members(argparse.Namespace(members="clip,experiential", block="V"), [])
+
+
+class TestCheckSidecarMalformed:
+    def test_non_mapping_entry_is_a_violation(self):
+        sc = {"schema_version": "1.0", "extractor": "viz2psy", "models": {"clip": "ViT-B-32/laion2b_s34b_b79k"}}
+        assert [line.split()[1] for line in check_sidecar(sc)] == ["malformed_entry"]
+
+    def test_prefix_order_does_not_matter(self):
+        assert check_sidecar(_sidecar("places", "wideresnet18_places365", prefixes=["sunattr", "places"])) == []
+
+    def test_bare_string_prefixes_are_named_as_such(self):
+        out = check_sidecar(_sidecar("clip", "ViT-B-32/laion2b_s34b_b79k", prefixes="clip"))
+        assert len(out) == 1 and "prefix_mismatch clip declared 'clip' (not a list)" in out[0]
+
+
+def test_release_checkpoint_refuses_a_trailing_newline():
+    from psytwill.battery import is_release_model
+
+    assert is_release_model("psytwill", {"checkpoint": "sp@0.1.0:V_t"})
+    assert not is_release_model("psytwill", {"checkpoint": "sp@0.1.0:V_t\n"})

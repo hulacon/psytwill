@@ -99,6 +99,8 @@ class TestItemUnits:
             item_units([("Bad Key", [seg(0, "Bad Key", 1.0)])])
         with pytest.raises(ValueError, match="twice"):
             item_units([("a", [seg(0, "a", 1.0)]), ("a", [seg(1, "a", 1.0)])])
+        with pytest.raises(ValueError, match="native id"):  # `$` would let a trailing newline through
+            item_units([("a\n", [seg(0, "a\n", 1.0)])])
 
     def test_group_mismatch_refused_and_empty_skipped(self):
         with pytest.raises(ValueError, match="carries group"):
@@ -110,6 +112,9 @@ class TestTextNormalisation:
     def test_gigaspeech_tokens(self):
         t = "HELLO <COMMA> WORLD <PERIOD> <SIL> REALLY <QUESTIONMARK> YES <EXCLAMATIONPOINT>"
         assert normalize_gigaspeech_text(t) == "hello, world. really? yes!"
+
+    def test_gigaspeech_punctuation_after_a_dropped_tag_attaches(self):
+        assert normalize_gigaspeech_text("SO <NOISE> <COMMA> WELL  <PERIOD>") == "so, well."
 
     def test_librispeech_lowercases_only(self):
         assert normalize_librispeech_text("THE  QUICK BROWN ") == "the quick brown"

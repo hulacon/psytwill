@@ -66,10 +66,17 @@ BATTERY_CLAMPED_ON = "2026-11-13"
 #: pin that matters is the checkpoint, not the package version — except
 #: places, whose columns viz2psy 0.13.0 changed under the same checkpoint
 #: (battery 0.2): viz2psy stores older than 0.13.0 hold the 314-column form.
+#:
+#: 2026-11-29: corrected to the versions released as of BATTERY_CLAMPED_ON
+#: (2026-11-13, the battery 0.4 clamp). Battery 0.4 added the attached models
+#: without updating this map, which still named the battery 0.3 versions,
+#: older than the releases that first ship those models. Battery 0.5 changed
+#: no model, pin or inventory, so the clamp date (and these versions) stand;
+#: a release dated after the clamp (aud2psy 0.24.0) is deliberately not named.
 EXTRACTOR_VERSIONS: dict[str, str] = {
-    "viz2psy": "0.18.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2; 0.18.0 adds caption_vlm
-    "aud2psy": "0.17.0",
-    "word2psy": "0.9.0",
+    "viz2psy": "0.23.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2, 0.18.0 in 0.3 (caption_vlm)
+    "aud2psy": "0.23.0",  # 0.17.0 through battery 0.3
+    "word2psy": "0.14.0",  # 0.9.0 through battery 0.3
 }
 
 #: Prefix nestings Contract B §4.1 documents as intentional and resolvable by
@@ -450,7 +457,7 @@ def _norm_ckpt(value: Any) -> str | None:
 # A space-release coordinate (``space release project``): psytwill's own
 # output, ``checkpoint`` = "<release>@<version>:<manifest stem>". It is derived
 # FROM the battery, so the clamp on extractor inputs does not apply to it.
-RELEASE_CHECKPOINT_RE = re.compile(r"^[^@\s]+@[^:\s]+:\S+$")
+RELEASE_CHECKPOINT_RE = re.compile(r"^[^@\s]+@[^:\s]+:\S+\Z")  # \Z, not $ (trailing newline)
 
 
 def is_release_model(extractor: str | None, entry: Any) -> bool:
@@ -469,12 +476,21 @@ def _check_one(sidecar: Mapping[str, Any], source: str, battery: Mapping[str, Ba
         if pinned is None:
             out.append(f"{source}: unknown_model {name} (not in battery {BATTERY_VERSION})")
             continue
-        if extractor and extractor != pinned.extractor:
+        if not extractor and sidecar.get("schema_version"):
+            # A sidecar that declares a §4.1 schema must name its extractor;
+            # a legacy no-sidecar input (schema_version None) stays exempt.
+            out.append(
+                f"{source}: extractor_missing {name} (schema_version "
+                f"{sidecar['schema_version']!r} declared, no extractor), "
+                f"pinned to {pinned.extractor}"
+            )
+        elif extractor and extractor != pinned.extractor:
             out.append(
                 f"{source}: extractor_mismatch {name} emitted by {extractor}, "
                 f"pinned to {pinned.extractor}"
             )
         if not isinstance(entry, Mapping):
+            out.append(f"{source}: malformed_entry {name} is {type(entry).__name__}, not a mapping")
             continue
         found = _norm_ckpt(entry.get("checkpoint"))
         if found != pinned.checkpoint:
@@ -483,7 +499,11 @@ def _check_one(sidecar: Mapping[str, Any], source: str, battery: Mapping[str, Ba
                 f"pinned {pinned.checkpoint!r}"
             )
         declared = entry.get("prefixes")
-        if declared is not None and tuple(declared) != pinned.prefixes:
+        if isinstance(declared, (str, bytes)) or (declared is not None and not isinstance(declared, Iterable)):
+            out.append(f"{source}: prefix_mismatch {name} declared {declared!r} (not a list), "
+                       f"pinned {list(pinned.prefixes)}")
+        # a set, not a sequence: attribution is longest-prefix-first whatever the order
+        elif declared is not None and sorted(map(str, declared)) != sorted(pinned.prefixes):
             out.append(
                 f"{source}: prefix_mismatch {name} declared {list(declared)}, "
                 f"pinned {list(pinned.prefixes)}"
@@ -502,8 +522,15 @@ def check_sidecar(
     Accepts a §4.1 extractor sidecar (``models`` at the top level) or a
     psytwill group sidecar (``inputs`` list of per-cell summaries, each with
     its own ``extractor`` and ``models``). Each violation is one line naming
-    the source, the kind (``unknown_model`` / ``extractor_mismatch`` /
-    ``checkpoint_mismatch`` / ``prefix_mismatch``), and the model.
+    the source, the kind (``unknown_model`` / ``extractor_missing`` /
+    ``extractor_mismatch`` / ``malformed_entry`` / ``checkpoint_mismatch`` /
+    ``prefix_mismatch``), and the model.
+
+    ``extractor_missing`` fires only on an entry that declares a
+    ``schema_version`` (a §4.1 sidecar, or a group input summarised from
+    one) yet names no ``extractor``. A legacy input with no sidecar records
+    ``schema_version`` and ``extractor`` as null and keeps its exemption
+    from the extractor check; its checkpoint and prefix checks still run.
     """
     if "inputs" in sidecar and isinstance(sidecar["inputs"], list):
         out: list[str] = []

@@ -33,6 +33,27 @@ class TestExtId:
         with pytest.raises(CorpusError, match="non-negative"):
             ext_id("nsd", -1)
 
+    def test_numpy_integer_native_is_an_integer(self):
+        import numpy as np
+
+        assert ext_id("nsd", np.int64(21384)) == "ext-nsd-021384"
+
+    def test_bool_native_refused(self):
+        with pytest.raises(CorpusError, match="bool"):
+            ext_id("nsd", True)
+
+    def test_trailing_newline_refused(self):
+        with pytest.raises(CorpusError, match="normalize upstream"):
+            ext_id("librispeech", "unit-0042\n")
+
+    def test_corpus_key_with_trailing_newline_refused(self):
+        from dataclasses import replace
+
+        from psytwill.fitcorpus import CORPORA, _validate_registry
+
+        with pytest.raises(CorpusError, match="corpus key"):
+            _validate_registry({**CORPORA, "bad\n": replace(CORPORA["nsd"], key="bad\n")})
+
 
 class TestParseExtId:
     def test_round_trip_every_registered_corpus(self):

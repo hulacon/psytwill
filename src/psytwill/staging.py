@@ -161,7 +161,7 @@ def pack_groups(groups: list[tuple[str, list[Segment]]], *, target: float,
     return units
 
 
-_UNIT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_UNIT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")  # \Z, not $: `$` passes a trailing newline
 
 
 def item_units(groups: list[tuple[str, list[Segment]]], *, hop: float = 0.5,
@@ -285,7 +285,8 @@ def normalize_gigaspeech_text(text: str) -> str:
     lower-case prose so text models see in-distribution input."""
     out = _GIGA_DROP.sub(" ", text)
     for tok, ch in _GIGA_PUNCT.items():
-        out = out.replace(" " + tok, ch).replace(tok, ch)
+        # any run of whitespace before the token (a dropped tag leaves one) attaches it
+        out = re.sub(r"\s*" + re.escape(tok), ch, out)
     out = re.sub(r"\s+", " ", out).strip().lower()
     return out
 

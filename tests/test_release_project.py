@@ -296,6 +296,52 @@ def test_a_whitened_relation_is_fed_whitened_block_scores(space, tmp_path):
     np.testing.assert_allclose(ours, got[cols].to_numpy(), rtol=1e-5, atol=1e-5)
 
 
+def test_cli_grain_table_with_no_rows_in_the_set_contributes_nothing(space, family, tmp_path):
+    """A grain read from two tables, one holding only stimuli outside the set:
+    that table adds no rows, as a whole-table read would, instead of failing."""
+    other = pd.read_parquet(space["vp"])
+    other = other[other["stimulus_id"].isin([f"ext-t-{i:04d}" for i in range(N_HELD, 2 * N_HELD)])].copy()
+    other["stimulus_id"] = other["stimulus_id"].str.replace("ext-t-", "ext-u-", regex=False)
+    op = tmp_path / "other_features.parquet"
+    other.to_parquet(op, index=False)
+    argv = _argv(space, tmp_path / "two" / "psytwill_space")
+    at = argv.index(str(space["vp"]))
+    argv[at + 1:at + 1] = [str(op)]
+    assert main(argv) == 0
+    got = pd.read_csv(tmp_path / "two" / "psytwill_space.csv")
+    want = pd.read_csv(family.parent / "psytwill_space.csv")
+    pd.testing.assert_frame_equal(got, want)
+
+
+def test_cli_string_valued_member_table_is_refused_not_skipped(space, tmp_path, capsys):
+    """A second grain table where a member is string-valued: refused by name,
+    not read as a table with no rows on the set."""
+    other = pd.read_parquet(space["vp"])
+    other = other[other["stimulus_id"].isin([f"ext-t-{i:04d}" for i in range(N_HELD)])].copy()
+    other = other[other["model"] == "b"]
+    other["value_str"] = other["value"].astype(str).astype("string")
+    other["value"] = np.nan
+    op = tmp_path / "string_features.parquet"
+    other.to_parquet(op, index=False)
+    argv = _argv(space, tmp_path / "str" / "psytwill_space")
+    at = argv.index(str(space["vp"]))
+    argv[at + 1:at + 1] = [str(op)]
+    assert main(argv) == 1
+    err = capsys.readouterr().err
+    assert "string-valued" in err and str(op) in err
+
+
+def test_cli_registry_ids_are_read_as_written(space, tmp_path):
+    """Numeric-looking registry ids keep their leading zeros (read as text, not numbers)."""
+    reg = tmp_path / "padded.tsv"
+    want = [f"{i + 1:04d}" for i in range(N_HELD)]
+    pd.DataFrame({"stimulus_id": want, "tid": range(N_HELD)}).to_csv(reg, sep="\t", index=False)
+    out = tmp_path / "padded" / "psytwill_space"
+    assert main(_argv(space, out, registry=reg, kmap=False)) == 0
+    img = pd.read_csv(out.parent / "psytwill_space.csv", dtype={"stimulus_id": str})
+    assert list(img["stimulus_id"]) == want
+
+
 def test_packed_units_are_item_masked_as_space_project_masks_them(tmp_path):
     """A time-keyed grain over packed units reads each member through its item masks."""
     from tests.test_windows import FIT as WFIT, N_UNITS, _packed_table

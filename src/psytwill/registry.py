@@ -73,14 +73,27 @@ def load_usage(path: str | Path, corpora: Mapping[str, CorpusSpec] = CORPORA) ->
     if unknown_top:
         raise CorpusError(f"{p}: unknown top-level key(s) {sorted(unknown_top)}")
     out, bad = {}, []
-    for key, entry in (raw.get("corpus") or {}).items():
+    table = raw.get("corpus", {})  # shape-checked before any default: `corpus = []` is not empty
+    if not isinstance(table, dict):
+        raise CorpusError(f"{p}: `corpus` is a table of [corpus.<key>] entries")
+    for key, entry in table.items():
         if key not in corpora:
             bad.append(f"corpus {key!r} is not registered")
+            continue
+        if not isinstance(entry, dict):
+            bad.append(f"corpus {key}: the entry is a table ([corpus.{key}])")
             continue
         extra = set(entry) - {"consumer_overlap", "read_by"}
         if extra:
             bad.append(f"corpus {key}: unknown field(s) {sorted(extra)}")
         overlap = entry.get("consumer_overlap")
+        read_by = entry.get("read_by")
+        shapes = [f for f, v in (("consumer_overlap", overlap), ("read_by", read_by))
+                  if v is not None and not (isinstance(v, list) and all(isinstance(x, dict) for x in v))]
+        if shapes:
+            bad.extend(f"corpus {key}: {f} is a list of inline tables ({{...}})" for f in shapes)
+            continue
+        read_by = read_by or []
         if overlap is not None:
             for o in overlap:
                 if o.get("grain") not in CONSUMER_GRAINS:
@@ -90,7 +103,6 @@ def load_usage(path: str | Path, corpora: Mapping[str, CorpusSpec] = CORPORA) ->
                     bad.append(f"corpus {key}: a {o.get('grain')} overlap names its `detail`")
                 if set(o) - {"grain", "detail"}:
                     bad.append(f"corpus {key}: consumer_overlap fields are grain and detail")
-        read_by = entry.get("read_by") or []
         for r in read_by:
             if not str(r.get("split") or "").strip() or not str(r.get("read") or "").strip():
                 bad.append(f"corpus {key}: each read_by entry names its `split` and its `read`")
