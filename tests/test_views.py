@@ -391,3 +391,35 @@ def test_compare_records_a_viewless_reference_arm():
     assert rec["checked"] is False and rec["a"] and not rec["b"]
     with pytest.raises(BenchError):
         check_views(a, {"view": {"/y": {"g_rule": "presence", "alpha": 1.0, "g": {"a": 1.0}, "k": 3}}})
+
+
+def test_apply_on_a_time_grid_reads_back_through_the_window(tmp_path):
+    """`space project` writes keys as strings; the view table's `time` must be numeric for bench's binning."""
+    pytest.importorskip("pyarrow")
+    from psytwill.bench.core import load_model
+
+    rng = np.random.default_rng(11)
+    rows = []
+    Wa, Wb = rng.normal(size=(2, 5)), rng.normal(size=(2, 3))
+    for s_ in range(20):
+        for b in range(6):
+            z = rng.normal(size=2)
+            for m, W in (("a", Wa), ("b", Wb)):
+                for j, v in enumerate(z @ W + 0.1 * rng.normal(size=W.shape[1])):
+                    rows.append((f"film{s_:02d}", 0.25 + 0.5 * b, m, f"{m}_{j:02d}", float(v)))
+    df = pd.DataFrame(rows, columns=["stimulus_id", "time", "model", "feature", "value"])
+    df["value_str"] = pd.Series([None] * len(df), dtype="string")
+    df["modality"], df["extractor"], df["extractor_version"] = "x", "testx", "0.0"
+    feats = tmp_path / "grid.parquet"
+    df.to_parquet(feats, index=False)
+    out = tmp_path / "space"
+    grid = ["--key", "stimulus_id,time", "--window", "0.5"]
+    assert main(["space", "fit", "--features", str(feats), *grid, "-o", str(out), "--stem", "T_g", *FIT_ARGS]) == 0
+    assert main(["space", "project", "--space", str(out / "T_g.json"), "--features", str(feats), *grid,
+                 "-o", str(tmp_path / "p.parquet")]) == 0
+    assert main(["space", "view", "apply", "--scores", str(tmp_path / "p.parquet"), "--name", "sim", "--presence",
+                 "--alpha", "0", "-o", str(tmp_path / "v.parquet")]) == 0
+    v = pd.read_parquet(tmp_path / "v.parquet")
+    assert pd.api.types.is_float_dtype(v["time"]) and v["stimulus_id"].map(type).eq(str).all()
+    sm = load_model([tmp_path / "v.parquet"], "t_sim", key=("stimulus_id", "time"), window=0.5)
+    assert sm.n == 20 * 6

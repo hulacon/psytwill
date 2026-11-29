@@ -1671,7 +1671,18 @@ def _run_space_view_apply(args: argparse.Namespace) -> None:
         raise SpaceError(f"model name {model!r} would not read back as one embedding (`<model>_<jjj>` columns)")
     n, r = Z.shape
     w = max(3, len(str(r - 1)))
-    long = pd.DataFrame({kc: np.repeat(df[kc].to_numpy(), r) for kc in keys})
+    # `space project` writes keys as split label strings; the store's sub-stimulus keys (time, chunk_idx...)
+    # are numeric, and bench bins `time` arithmetically. stimulus_id stays a string even when it looks numeric.
+    kcols = {}
+    for kc in keys:
+        col = df[kc]
+        if kc != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except (TypeError, ValueError):
+                pass
+        kcols[kc] = np.repeat(col.to_numpy(), r)
+    long = pd.DataFrame(kcols)
     long["model"] = model
     long["feature"] = np.tile(np.array([f"{model}_{j:0{w}d}" for j in range(r)]), n)
     long["value"] = Z.reshape(-1)
