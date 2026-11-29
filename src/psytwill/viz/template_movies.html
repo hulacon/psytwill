@@ -660,6 +660,7 @@ let drag = null;
 // clientX, not offsetX: the pan keeps tracking once the pointer leaves the canvas
 cv.addEventListener("mousedown", ev => { drag = {x: ev.clientX, v0: state.view[0], v1: state.view[1], moved: false}; });
 window.addEventListener("mousemove", ev => {
+  if (!state.payload) return;   // a press before the first film loads
   if (drag) {
     const dx = ev.clientX - drag.x;
     if (Math.abs(dx) > 3) drag.moved = true;

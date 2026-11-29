@@ -522,6 +522,24 @@ def test_auto_follow_keeps_the_view_span_at_playback_end(tmp_path):
     assert out["step"] is not None and out["step"] > 0
 
 
+def test_wheel_zooms_out_of_a_sub_second_view(tmp_path):
+    out = _run_page(tmp_path, """
+        onFilm('film-a'); state.view = [9.5, 10];
+        cv._fire('wheel', {deltaY: 200, offsetX: 400});
+        return state.view;
+    """, films={"film-a": _js_payload(duration=10.0)})
+    assert out[1] - out[0] > 0.5
+
+
+def test_drag_before_a_film_loads_does_not_throw(tmp_path):
+    out = _run_page(tmp_path, """
+        cv._fire('mousedown', {offsetX: 400, clientX: 400});
+        __fireWin('mousemove', {target: {}, offsetX: 3, clientX: 200});
+        return state.payload;
+    """)
+    assert out is None
+
+
 def test_registry_empty_cells_stay_none_on_all_text_rows(tmp_path):
     # a row whose filled cells are all strings: per-row dtype inference
     # must not turn its empty cells back into NaN
