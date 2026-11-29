@@ -1085,3 +1085,22 @@ def test_boundary_drops_a_boundary_with_fewer_than_min_pool_controls():
     r = df.iloc[0]
     assert 0 < r["n_pool"] < MIN_POOL  # two controls, 12.0 and 12.5 s, at the widest caliper
     assert r["dropped"] and np.isnan(r["delta"])
+
+
+def test_cli_boundary_reports_a_subset_with_too_few_films(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(46)
+    sm, bd, _, dur = _films_with_events(rng, n_films=4)
+    cuts = bd[["stimulus_id", "onset"]].rename(columns={"onset": "time"})  # every boundary sits on a cut
+    fp = tmp_path / "grid_frames_features.parquet"
+    _long_grid(sm, "x").to_parquet(fp, index=False)
+    paths = {}
+    for name, df in (("b", bd), ("c", cuts), ("d", dur)):
+        paths[name] = tmp_path / f"{name}.csv"
+        df.to_csv(paths[name], index=False)
+    out = tmp_path / "out"
+    assert main(["bench", "boundary", "--features", str(fp), "--model", "g", "--window", "0.5", "--boundaries",
+                 str(paths["b"]), "--level", "C", "--cuts", str(paths["c"]), "--durations", str(paths["d"]), "-o",
+                 str(out), "--tag", "oncut", "--n-boot", "20", "--n-perm", "50"]) == 0
+    side = json.loads((out / "boundary__oncut.json").read_text())
+    assert side["summary"]["change"]["far_from_cut_film_sd"] == {"n_films": 0}

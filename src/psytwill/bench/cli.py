@@ -345,10 +345,16 @@ def _run_boundary(args) -> None:
             continue
         c = summary[st]
         f, r, far = c["film_sd"], c["raw"], c["far_from_cut_film_sd"]
+        # a film test over fewer than 2 films carries only its film count
+        if "mean" not in f:
+            print(f"  {st}: not tested ({f['n_films']} film(s) with a scored boundary); "
+                  f"{c['n_boundaries']} boundaries, {c['n_dropped']} dropped")
+            continue
+        far_txt = f"{far['mean']:+.4f} film-SD" if "mean" in far else f"not tested ({far['n_films']} film(s))"
         print(f"  {st}: {f['mean']:+.4f} film-SD [{f['lo']:+.4f}, {f['hi']:+.4f}], p {f['p_sign_flip']:.4g} "
               f"({f['n_annotators_positive']}/{f['n_annotators']} annotators > 0); raw {r['mean']:+.5f} "
               f"p {r['p_sign_flip']:.4g}; {c['n_boundaries']} boundaries, {c['n_dropped']} dropped; "
-              f"> {args.tol:g} s from a cut {far['mean']:+.4f} film-SD")
+              f"> {args.tol:g} s from a cut {far_txt}")
 
 
 def _run_ceiling(args) -> None:
