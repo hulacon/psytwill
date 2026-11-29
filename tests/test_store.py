@@ -382,6 +382,15 @@ def test_models_may_be_any_iterable(image_table):
     np.testing.assert_array_equal(as_gen["clip"].X, as_list["clip"].X)
 
 
+def test_distinct_values_ignores_unreferenced_dictionary_entries(tmp_path):
+    # a table written from a pandas categorical keeps categories no row uses
+    df = pd.DataFrame({"model": pd.Categorical(["clip", "clip", None],
+                                               categories=["clip", "gone", "resmem"])})
+    path = tmp_path / "cat.parquet"
+    df.to_parquet(path, index=False)
+    assert distinct_values(path, "model") == {"clip"}
+
+
 @pytest.mark.parametrize("window", [0.0, -0.5, float("nan"), float("inf")])
 def test_a_window_must_be_positive_and_finite(tmp_path, window):
     rows = [{"stimulus_id": "film", "time": t, "model": "m", "feature": f"m_{d:03d}",

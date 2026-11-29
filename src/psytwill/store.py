@@ -185,7 +185,9 @@ def distinct_values(path: str | Path, column: str) -> set[str]:
     for batch in pq.ParquetFile(path).iter_batches(columns=[column], batch_size=1 << 22):
         col = batch.column(0)
         if hasattr(col, "dictionary"):
-            col = col.dictionary
+            # only the entries some row references: a dictionary can hold
+            # values no row uses (a categorical's unused categories)
+            col = col.dictionary.take(pc.unique(col.indices).drop_null())
         out.update(str(v) for v in pc.unique(col).to_pylist() if v is not None)
     return out
 
