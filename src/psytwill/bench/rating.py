@@ -124,6 +124,8 @@ def compare_rating(a: pd.DataFrame, b: pd.DataFrame, *, n_boot: int = 2000, seed
     from .compare import verdict
 
     key = ["stimulus_id", "dimension"]
+    a = a.astype({k: str for k in key})  # the run cast its ids to str; a CSV read may have parsed them as numbers
+    b = b.astype({k: str for k in key})
     m = a[[*key, "rating", "prediction"]].merge(b[[*key, "rating", "prediction"]], on=key, suffixes=("_a", "_b"))
     if len(m) != len(a) or len(m) != len(b):
         raise BenchError(f"only {len(m)} of {len(a)} / {len(b)} rated items are in both runs")

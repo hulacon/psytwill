@@ -1125,3 +1125,48 @@ def test_cli_retrieval_records_both_sides_of_one_concatenated_spec(tmp_path):
                  "-o", str(out), "--tag", "self", "--n-boot", "20"]) == 0
     rec = json.loads((out / "retrieval__self.json").read_text())["summary"]["concatenated"]["a+b"]
     assert rec["query"]["nan_columns_dropped"]["b"] == 0 and rec["target"]["nan_columns_dropped"]["b"] == 1
+
+
+def _rating_runs(rng, ids):
+    from psytwill.bench.rating import rating
+
+    X = rng.normal(size=(len(ids), 4))
+    R = pd.DataFrame([(f"p{p}", s, float(X[k, 0] + rng.normal()), float(rng.normal()))
+                      for p in range(4) for k, s in enumerate(ids)],
+                     columns=["participant", "stimulus_id", "valence", "arousal"])
+    good, _ = rating(_sm("g", ids, X), R, ["valence"], n_boot=20, n_reliability_splits=5)
+    noisy, _ = rating(_sm("n", ids, X + 2 * rng.normal(size=X.shape)), R, ["valence"], n_boot=20,
+                      n_reliability_splits=5)
+    return X, R, good, noisy
+
+
+def test_compare_rating_joins_ids_read_back_as_numbers():
+    from psytwill.bench.rating import compare_rating
+
+    rng = np.random.default_rng(48)
+    ids = [str(k) for k in range(1, 31)]
+    _, _, good, noisy = _rating_runs(rng, ids)
+    back = noisy.assign(stimulus_id=noisy["stimulus_id"].astype(int))  # what a default read_csv gives
+    _, s = compare_rating(good, back, n_boot=50)
+    _, ref = compare_rating(good, noisy, n_boot=50)
+    assert s["valence"]["diff"] == ref["valence"]["diff"]
+
+
+def test_cli_compare_rating_keeps_zero_padded_ids(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(49)
+    ids = [f"{k:03d}" for k in range(1, 31)]
+    X, R, _, _ = _rating_runs(rng, ids)
+    fp = tmp_path / "set_features.parquet"
+    pd.concat([_long(_sm("g", ids, X), "v"), _long(_sm("n", ids, X + 2 * rng.normal(size=X.shape)), "v")]).drop(
+        columns="chunk_idx").to_parquet(fp)
+    rp = tmp_path / "ratings.parquet"
+    R.to_parquet(rp)
+    out = tmp_path / "out"
+    for m in ("g", "n"):
+        assert main(["bench", "rating", "--features", str(fp), "--model", m, "--ratings", str(rp), "--outcomes",
+                     "valence", "-o", str(out), "--tag", m, "--n-boot", "20", "--n-reliability-splits", "5"]) == 0
+    assert main(["bench", "compare", str(out / "rating__g.json"), str(out / "rating__n.json"), "-o", str(out),
+                 "--tag", "g-n", "--n-boot", "20"]) == 0
+    joined = pd.read_csv(out / "compare_rating__g-n.items.csv", dtype={"stimulus_id": str})
+    assert set(joined["stimulus_id"]) == set(ids)

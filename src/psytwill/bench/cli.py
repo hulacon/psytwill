@@ -464,7 +464,10 @@ def _run_compare(args) -> None:
         raise BenchError(f"cannot compare a {task} run with a {sides[1]['task']} run")
     C.check_params(task, sides[0]["params"], sides[1]["params"])
     views = C.check_views(sides[0], sides[1], allow=args.views_differ)
-    items = [pd.read_csv(Path(p).parent / s["items_file"]) for p, s in zip((args.a, args.b), sides)]
+    # a rating run's ids are strings; read them back as written ("007" stays "007", "NA" is not missing)
+    kw = ({"dtype": {"stimulus_id": str, "dimension": str}, "keep_default_na": False, "na_values": [""]}
+          if task == "rating" else {})
+    items = [pd.read_csv(Path(p).parent / s["items_file"], **kw) for p, s in zip((args.a, args.b), sides)]
     if task == "retrieval":
         within = bool(sides[0]["params"].get("within_stimulus"))
         from .core import parse_subsets
