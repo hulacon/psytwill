@@ -95,7 +95,7 @@ import pandas as pd
 
 from psytwill import __version__
 from psytwill.exceptions import InputError
-from psytwill.timelines import Registry, read_events
+from psytwill.timelines import REGISTRY_TABLES, Registry, read_events
 
 #: 1.1: bins need majority coverage (``grid.min_coverage``); per-model
 #: ``comparable`` labels from a comparability TSV.
@@ -143,7 +143,7 @@ STREAM_STAMP = {"movies_frames": "start", "movies_audio_frames": "center"}
 #: there, so its stem says chunks.
 FAMILY_SUFFIXES = {"visual": "frames", "audio": "audio_frames",
                    "text": "transcript_chunks"}
-_FAMILY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_FAMILY_RE = re.compile(r"[a-z][a-z0-9_]*")  # used with fullmatch
 
 #: Rows of a cross-block relation carry this modality; the model composes
 #: on the side its store holds (:func:`classify_store`).
@@ -210,6 +210,12 @@ def read_runs(
             raise InputError(
                 f"{p.name}: {n} stimulus row(s) have no usable {onset_column!r}; "
                 "a presentation without an onset cannot be placed on the grid."
+            )
+        bad_dur = ~np.isfinite(dur[pres.index].to_numpy(dtype=float)) | (dur[pres.index] <= 0).to_numpy()
+        if bad_dur.any():
+            raise InputError(
+                f"{p.name}: {int(bad_dur.sum())} stimulus row(s) have no positive, "
+                "finite duration; a presentation's window is [onset, onset + duration)."
             )
         span = (onset + dur).dropna()
         run_end = float(span.max()) + lead_out if len(span) else lead_out
@@ -358,13 +364,18 @@ def grid_stamp(times: np.ndarray, window: float) -> Optional[str]:
     if not len(t):
         return None
     frac = np.round(np.mod(t / window, 1.0), 6) % 1.0
-    if np.all(np.isclose(frac, 0.0, atol=1e-6) | np.isclose(frac, 1.0, atol=1e-6)):
+    starts = np.isclose(frac, 0.0, atol=1e-6) | np.isclose(frac, 1.0, atol=1e-6)
+    centers = np.isclose(frac, 0.5, atol=1e-6)
+    if np.all(starts):
         return "start"
-    if np.all(np.isclose(frac, 0.5, atol=1e-6)):
+    if np.all(centers):
         return "center"
+    off = t[~starts & ~centers]
+    example = (f"time {off[0]}" if len(off) else
+               f"starts such as {t[starts][0]} beside centers such as {t[centers][0]}")
     raise InputError(
         f"gridded rows sit neither on bin starts nor bin centers of a "
-        f"{window}s grid (e.g. time {t[~np.isclose(frac, 0.0) & ~np.isclose(frac, 0.5)][0]}); "
+        f"{window}s grid (e.g. {example}); "
         "re-aggregate on the grid, or pass the matching --window."
     )
 
@@ -470,7 +481,9 @@ def compose_gridded(pres: pd.DataFrame, store: pd.DataFrame,
     onset = out["_onset"].to_numpy(dtype=float)
     cov = pd.Series(_bin_coverage(bin_start, onset,
                                   onset + out["_dur"].to_numpy(dtype=float), window))
-    key = out["_slug"].astype(str) + "\x00" + out["_ord"].astype(str)
+    # per model: one model's well-covered bin must not drop another's best bin
+    key = (out["_slug"].astype(str) + "\x00" + out["_ord"].astype(str)
+           + "\x00" + out["model"].astype(str))
     return out[_keep_covered(cov, key, min_coverage)].reset_index(drop=True)
 
 
@@ -625,13 +638,18 @@ def _signature(events: Sequence[Path], stores: Sequence[Path],
                registry_dir: Optional[Path], params: dict[str, Any],
                comparability: Optional[Path] = None) -> dict[str, Any]:
     def stat(p: Path) -> dict[str, Any]:
-        return {"path": str(p.resolve()), "size": p.stat().st_size}
+        # mtime as well as size: an edit can keep the byte count
+        st = p.stat()
+        return {"path": str(p.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
     sig = {
         "compose_schema_version": COMPOSE_SCHEMA_VERSION,
         "events": [stat(Path(p)) for p in events],
         "stores": [stat(Path(p)) for p in stores],
-        "registry": None if registry_dir is None else str(Path(registry_dir).resolve()),
+        "registry": None if registry_dir is None else {
+            "path": str(Path(registry_dir).resolve()),
+            "tables": [stat(Path(registry_dir) / f) for f in sorted(REGISTRY_TABLES.values())],
+        },
         "params": params,
     }
     if comparability is not None:
@@ -641,6 +659,10 @@ def _signature(events: Sequence[Path], stores: Sequence[Path],
             "sha256": hashlib.sha256(comparability.read_bytes()).hexdigest(),
         }
     return sig
+
+
+def _voice_key(v: Any) -> Optional[str]:
+    return None if v is None or (pd.api.types.is_scalar(v) and pd.isna(v)) else str(v)
 
 
 def _summary_key(plan: dict[str, Any], plans: Sequence[dict[str, Any]]) -> str:
@@ -715,7 +737,7 @@ def build_composed(
         raise InputError("--window must be positive seconds")
     if not 0 < min_coverage <= 1:
         raise InputError("--min-coverage must be in (0, 1]")
-    if family is not None and not _FAMILY_RE.match(family):
+    if family is not None and not _FAMILY_RE.fullmatch(family):
         raise InputError(
             f"--family {family!r}: use lowercase letters, digits and '_' "
             "(it becomes part of the table stems)")
@@ -830,7 +852,8 @@ def build_composed(
 
     ids = sorted(pres["_sid"].unique())
     stamps = _stream_stamps(plans, window, ids)
-    matched_sids: set[str] = set()
+    # a presentation is (id, voice): a voiced store row matches its voice only
+    matched: set[tuple[str, Optional[str]]] = set()
     # stem -> (partial path, rows, columns): each stream is written as soon as
     # it is built, so only one is held in memory, and published below only
     # once every presentation is known to have composed
@@ -860,7 +883,7 @@ def build_composed(
                 else:
                     part = compose_chunked(pres, sub)
                 if len(part):
-                    matched_sids.update(part["_sid"].unique())
+                    matched.update(zip(part["_sid"], [_voice_key(v) for v in part["_voice"]]))
                     parts.append(part)
         if not parts:
             continue
@@ -880,7 +903,9 @@ def build_composed(
 
     # Refuse before publishing anything: a table and its inputs_signature in
     # place would make the identical re-run report up_to_date instead.
-    unmatched = sorted(set(ids) - matched_sids)
+    presented = set(zip(pres["_sid"], [_voice_key(v) for v in pres["_voice"]]))
+    unmatched = sorted(sid if v is None else f"{sid} (voice {v})"
+                       for sid, v in presented - matched)
     if unmatched:
         for partial, _, _ in built.values():
             partial.unlink(missing_ok=True)

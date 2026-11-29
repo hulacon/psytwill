@@ -693,3 +693,62 @@ def test_an_unreadable_store_sidecar_is_an_error(tmp_path):
     (tmp_path / "s.meta.json").write_text('{"inputs": [')
     with pytest.raises(InputError, match="sidecar"):
         store_checkpoints(p)
+
+
+def test_gridded_coverage_is_judged_per_model(tmp_path):
+    # one store, two gridded models: "long" has a well-covered bin, "short"
+    # only a 20 %-covered one; short's best bin must survive on its own merit
+    rows = [{"stimulus_id": "A", "time": t, "model": "long", "feature": "long_000",
+             "value": 1.0, "modality": "audio", "extractor": "aud2psy"} for t in (0.25, 0.75)]
+    rows.append({"stimulus_id": "A", "time": 0.25, "model": "short", "feature": "short_000",
+                 "value": 2.0, "modality": "audio", "extractor": "aud2psy"})
+    store = _store(tmp_path / "aud.parquet", rows)
+    ev = _events(tmp_path / "sub-01_ses-09_task-T_run-01_events.tsv", [
+        {"onset": 10.4, "duration": 0.45, "stimulus_id": "A"}])
+    build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
+    t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
+    assert set(t["model"]) == {"long", "short"}
+
+
+@pytest.mark.parametrize("dur", ["n/a", "-1.0", "0"])
+def test_a_presentation_without_a_usable_duration_is_refused(visual_store, tmp_path, dur):
+    ev = tmp_path / "sub-01_ses-10_task-T_run-01_events.tsv"
+    ev.write_text(f"onset\tduration\tstimulus_id\n0.0\t1.0\timgA\n2.0\t{dur}\timgB\n")
+    with pytest.raises(InputError, match="duration"):
+        read_runs([ev], None)
+
+
+def test_an_edit_that_keeps_the_size_recomposes(img_events, visual_store, tmp_path):
+    import os
+
+    out = tmp_path / "same_size_root"
+    build_composed([img_events], [visual_store], out, window=W)
+    text = img_events.read_text()
+    edited = text.replace("13.0", "15.0")
+    assert edited != text and len(edited) == len(text)
+    st = img_events.stat()
+    img_events.write_text(edited)
+    os.utime(img_events, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    assert "up_to_date" not in build_composed([img_events], [visual_store], out, window=W)
+
+
+def test_grid_stamp_refuses_a_mix_of_starts_and_centers():
+    from psytwill.compose import grid_stamp
+    with pytest.raises(InputError, match="neither on bin starts"):
+        grid_stamp(np.array([0.0, 0.25]), W)
+
+
+def test_a_presentation_in_a_voice_no_store_holds_is_unmatched(tmp_path):
+    rows = [{"stimulus_id": "cabin", "voice": "nova", "time": 0.25, "model": "loudness",
+             "feature": "loudness_rms", "value": 1.0, "modality": "audio", "extractor": "aud2psy"}]
+    store = _store(tmp_path / "aud.parquet", rows)
+    ev = _events(tmp_path / "sub-01_ses-11_task-T_run-01_events.tsv", [
+        {"onset": 0.0, "duration": 0.5, "stimulus_id": "cabin", "voice": "nova"},
+        {"onset": 2.0, "duration": 0.5, "stimulus_id": "cabin", "voice": "echo"}])
+    with pytest.raises(InputError, match="cabin"):
+        build_composed([ev], [store], tmp_path / "out", window=W)
+
+
+def test_family_name_with_a_trailing_newline_is_refused(img_events, visual_store, tmp_path):
+    with pytest.raises(InputError, match="--family"):
+        build_composed([img_events], [visual_store], tmp_path / "x", window=W, family="fam\n")
