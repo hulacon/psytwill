@@ -18,6 +18,8 @@ And, from two fits of the same block on disjoint halves of the fit corpus:
 
 - **Reliability** ``rho_d``: the correlation of d's scores between the two
   half fits, each aligned to the reference fit (:func:`direction_reliability`).
+  A Procrustes alignment is cross-fitted (rotation fitted on one half of the
+  rows, rho scored on the other), so it does not fit noise into rho.
   A low-eigenvalue direction that one member carries alone may be a noisy
   estimate, and that alone would lower any score read from it.
 
@@ -96,11 +98,22 @@ def universality(energy: np.ndarray) -> np.ndarray:
     return (s ** 2) / q / E.shape[1]
 
 
+def _rotation(S: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Orthogonal R minimising ||S R - ref||: S's k directions rotated onto the reference's."""
+    U, _, Vt = np.linalg.svd(S.T @ ref, full_matrices=False)
+    return U @ Vt
+
+
+def _colwise_corr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    num = np.einsum("ij,ij->j", a, b)
+    den = np.sqrt(np.einsum("ij,ij->j", a, a) * np.einsum("ij,ij->j", b, b))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(den > 0, num / den, np.nan)
+
+
 def _align(S: np.ndarray, ref: np.ndarray, how: str) -> np.ndarray:
     if how == "procrustes":
-        # orthogonal R minimising ||S R - ref||: S's k directions rotated onto the reference's
-        U, _, Vt = np.linalg.svd(S.T @ ref, full_matrices=False)
-        return S @ (U @ Vt)
+        return S @ _rotation(S, ref)
     # sign: direction d stays direction d, flipped to correlate positively with the reference's d
     sgn = np.sign(np.einsum("ij,ij->j", S, ref))
     sgn[sgn == 0] = 1.0
@@ -123,7 +136,14 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
       among near-equal eigenvalues, so ``rho_d`` asks whether the half's
       k-dimensional span reproduces the reference's direction d. It is lenient
       inside the span: a direction is penalised only as far as the halves'
-      spans differ from the reference's around it.
+      spans differ from the reference's around it. The rotation is
+      **cross-fitted**: fitted on the first half of the finite rows (in their
+      given order) and rho scored on the rest, then the roles swapped and the
+      two rhos averaged, each part centred on its own rows. A rotation fitted
+      on the rows it is scored on fits noise once k is a sizeable share of the
+      rows (rho on independent noise is then clearly positive); fitted on
+      other rows it cannot. A contiguous split keeps neighbouring rows (frames
+      of one clip) mostly on one side. It needs 3 finite rows in each part.
     - ``"sign"``: no rotation, each half's direction d flipped to agree with
       the reference's d. Strict: two near-equal eigenvalues that swap order
       between halves score low although the span is stable.
@@ -137,12 +157,21 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
     keep = np.isfinite(R).all(1) & np.isfinite(A).all(1) & np.isfinite(B).all(1)
     if keep.sum() < 3:
         raise SpaceError(f"only {int(keep.sum())} rows are finite in the reference and both halves")
-    R, A, B = (x[keep] - x[keep].mean(0) for x in (R, A, B))
-    a, b = _align(A, R, align), _align(B, R, align)
-    num = np.einsum("ij,ij->j", a, b)
-    den = np.sqrt(np.einsum("ij,ij->j", a, a) * np.einsum("ij,ij->j", b, b))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(den > 0, num / den, np.nan)
+    if align == "sign":
+        R, A, B = (x[keep] - x[keep].mean(0) for x in (R, A, B))
+        return _colwise_corr(_align(A, R, align), _align(B, R, align))
+    R, A, B = (x[keep] for x in (R, A, B))
+    n = R.shape[0]
+    parts = (slice(0, n // 2), slice(n // 2, n))
+    if n // 2 < 3:
+        raise SpaceError(f"a cross-fitted Procrustes alignment needs 3 finite rows in each half; {n} rows are "
+                         "finite in the reference and both halves")
+    rhos = []
+    for fit_rows, score_rows in (parts, parts[::-1]):
+        Rf, Af, Bf = (x[fit_rows] - x[fit_rows].mean(0) for x in (R, A, B))
+        As, Bs = (x[score_rows] - x[score_rows].mean(0) for x in (A, B))
+        rhos.append(_colwise_corr(As @ _rotation(Af, Rf), Bs @ _rotation(Bf, Rf)))
+    return np.mean(rhos, axis=0)
 
 
 def direction_table(block_map, k: int | None = None, rho=None) -> pd.DataFrame:

@@ -151,3 +151,37 @@ def test_k_below_one_is_refused(k):
         member_energy(blk, k)
     with pytest.raises(SpaceError, match="k must be"):
         direction_table(blk, k)
+
+
+def test_procrustes_reliability_is_unbiased_on_independent_noise():
+    """In-sample, a k-dim rotation fitted on n rows fits noise (mean rho ~ .42 at n 500, k 300); cross-fitted, ~0."""
+    rng = np.random.default_rng(5)
+    ref, half_a, half_b = (rng.normal(size=(500, 300)) for _ in range(3))
+    assert abs(direction_reliability(ref, half_a, half_b).mean()) < 0.02
+    assert abs(direction_reliability(ref, half_a, half_b, align="sign").mean()) < 0.02
+
+
+def test_sign_reliability_is_unchanged_and_procrustes_is_cross_fitted():
+    rng = np.random.default_rng(6)
+    R, A, B = (rng.normal(size=(40, 3)) for _ in range(3))
+    c = [x - x.mean(0) for x in (R, A, B)]
+    a, b = (x * np.where(np.einsum("ij,ij->j", x, c[0]) < 0, -1.0, 1.0) for x in c[1:])
+    want = np.einsum("ij,ij->j", a, b) / np.sqrt(np.einsum("ij,ij->j", a, a) * np.einsum("ij,ij->j", b, b))
+    np.testing.assert_array_equal(direction_reliability(R, A, B, align="sign"), want)
+
+    def rot(S, ref):
+        U, _, Vt = np.linalg.svd(S.T @ ref)
+        return U @ Vt
+
+    def corr(x, y):
+        x, y = x - x.mean(0), y - y.mean(0)
+        return (x * y).sum(0) / np.sqrt((x * x).sum(0) * (y * y).sum(0))
+
+    h = [slice(0, 20), slice(20, 40)]
+    by_hand = []
+    for f, s in (h, h[::-1]):
+        Rf, Af, Bf = (x[f] - x[f].mean(0) for x in (R, A, B))
+        by_hand.append(corr(A[s] @ rot(Af, Rf), B[s] @ rot(Bf, Rf)))
+    np.testing.assert_allclose(direction_reliability(R, A, B), np.mean(by_hand, axis=0), rtol=1e-12)
+    with pytest.raises(SpaceError, match="3 finite rows in each half"):
+        direction_reliability(R[:5], A[:5], B[:5])
