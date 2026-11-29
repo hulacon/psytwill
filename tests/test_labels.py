@@ -449,6 +449,18 @@ def test_select_by_window_and_the_member_summary(tmp_path):
     assert manifest["per_member"]["llstat"]["window_sec"] == "grid"
 
 
+def test_cli_member_window_summary_reads_only_the_kept_columns(tmp_path):
+    """A windowed column dropped for low support no longer sets the member's window."""
+    csv = labelled_fixture(tmp_path, models=_windowed_models())
+    df = pd.read_csv(csv)
+    df["llstat_contrast"] = 1.0  # constant: under the minimum support, so dropped
+    df.to_csv(csv, index=False)
+    manifest, _ = _fit(tmp_path, _features(tmp_path, [csv]), "V_drop")
+    ll = manifest["per_member"]["llstat"]
+    assert ll["low_support_columns"] == ["llstat_contrast"]
+    assert ll["window_sec"] == "grid" and ll["window_columns"] == {"grid": 4, "event": 0, "windowed": 0}
+
+
 def test_a_window_selection_refuses_columns_without_window_labels(labelled_table, tmp_path, capsys):
     argv = ["space", "fit", "--features", str(labelled_table), "--block", "V", "--members",
             "clip,aesthetics,llstat", "-o", str(tmp_path / "space"), "--stem", "V_nowin", *FAST,

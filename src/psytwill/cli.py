@@ -1094,7 +1094,10 @@ def _run_space_fit(args: argparse.Namespace) -> None:
 
     for m, w in windows.items():
         pm = fit.manifest["per_member"][m]
-        lw = label_windows(pm.get("labels"), w)
+        # the columns the fit kept: one dropped for NaNs or low support sets no window
+        cols = pm.get("labels")
+        kept = set(fit.map.whiteners[m].features)
+        lw = label_windows(None if cols is None else {c: e for c, e in cols.items() if c in kept}, w)
         pm.update(lw if lw is not None else w)
     fit.manifest["inputs"] = [str(p) for p in args.features]
     fit.manifest["target_inputs"] = [str(p) for p in (args.target_features or [])]
