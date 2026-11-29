@@ -6,6 +6,7 @@ import pytest
 
 from psytwill.battery import (
     BATTERY,
+    BATTERY_CLAMPED_ON,
     BATTERY_VERSION,
     EXTRACTOR_VERSIONS,
     NESTED_PREFIX_EXCEPTIONS,
@@ -213,6 +214,20 @@ class TestCli:
         assert main(["battery", "--json"]) == 0
         rows = json.loads(capsys.readouterr().out)
         assert len(rows) == 52
+
+    def test_extractor_versions_are_those_released_by_the_clamp_date(self, capsys):
+        # the releases current on BATTERY_CLAMPED_ON: the first to ship every
+        # attached model, and none released after the clamp
+        assert BATTERY_CLAMPED_ON == "2026-11-13"
+        assert EXTRACTOR_VERSIONS == {"viz2psy": "0.23.0", "aud2psy": "0.23.0", "word2psy": "0.14.0"}
+        assert main(["battery"]) == 0
+        header = capsys.readouterr().out.splitlines()[0]
+        assert header.endswith("viz2psy 0.23.0, aud2psy 0.23.0, word2psy 0.14.0")
+        assert main(["battery", "--json"]) == 0
+        rows = {r["model"]: r for r in json.loads(capsys.readouterr().out)}
+        assert rows["experiential"]["extractor_version"] == "0.23.0"
+        assert rows["tonal"]["extractor_version"] == "0.23.0"
+        assert rows["lexical_norms_experiential"]["extractor_version"] == "0.14.0"
 
     def test_check_files(self, tmp_path, capsys):
         good = tmp_path / "clip.meta.json"

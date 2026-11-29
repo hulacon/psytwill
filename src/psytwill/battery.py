@@ -66,10 +66,17 @@ BATTERY_CLAMPED_ON = "2026-11-13"
 #: pin that matters is the checkpoint, not the package version — except
 #: places, whose columns viz2psy 0.13.0 changed under the same checkpoint
 #: (battery 0.2): viz2psy stores older than 0.13.0 hold the 314-column form.
+#:
+#: 2026-11-29: corrected to the versions released as of BATTERY_CLAMPED_ON
+#: (2026-11-13, the battery 0.4 clamp). Battery 0.4 added the attached models
+#: without updating this map, which still named the battery 0.3 versions,
+#: older than the releases that first ship those models. Battery 0.5 changed
+#: no model, pin or inventory, so the clamp date (and these versions) stand;
+#: a release dated after the clamp (aud2psy 0.24.0) is deliberately not named.
 EXTRACTOR_VERSIONS: dict[str, str] = {
-    "viz2psy": "0.18.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2; 0.18.0 adds caption_vlm
-    "aud2psy": "0.17.0",
-    "word2psy": "0.9.0",
+    "viz2psy": "0.23.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2, 0.18.0 in 0.3 (caption_vlm)
+    "aud2psy": "0.23.0",  # 0.17.0 through battery 0.3
+    "word2psy": "0.14.0",  # 0.9.0 through battery 0.3
 }
 
 #: Prefix nestings Contract B §4.1 documents as intentional and resolvable by
