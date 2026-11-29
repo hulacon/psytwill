@@ -4,8 +4,9 @@ Two runs of the same task (two models, or one model in two modes) score the
 same items. Comparing their separate CIs answers the wrong question and is
 conservative; the CI that matters is the one on the per-item difference,
 resampled over the task's unit. This module joins the two items files on the
-items they share, refuses a pair whose scoring parameters differ, and
-bootstraps the difference ``a - b``:
+items they share, refuses a pair whose scoring parameters differ or whose
+sidecars carry different ``bench_schema_version`` values (:func:`check_schema`),
+and bootstraps the difference ``a - b``:
 
 - ``retrieval``: per item, the two directions' scores averaged; resampled over
   stimuli when the runs scored within stimulus, else over items. ``top1``'s
@@ -69,6 +70,34 @@ def check_params(task: str, pa: dict, pb: dict) -> None:
     if bad:
         raise BenchError(f"the two {task} runs differ in {bad}: "
                          + "; ".join(f"{k}: {pa.get(k)!r} vs {pb.get(k)!r}" for k in bad))
+
+
+def _schema_key(v) -> tuple:
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return (-1,)
+
+
+def check_schema(sides: dict[str, dict]) -> None:
+    """Refuse runs whose sidecars were written under different bench schemas (or carry none).
+
+    A bench schema bump marks a change that moves the values themselves, so a
+    run written before it and one written after are not scored the same way,
+    even with the same parameters. ``sides`` maps a name for each run (a or b,
+    or a path) to its sidecar. Every bench sidecar has carried
+    ``bench_schema_version``; one without it cannot be dated and is treated as
+    the older side.
+    """
+    vers = {name: sd.get("bench_schema_version") for name, sd in sides.items()}
+    if None not in vers.values() and len(set(map(str, vers.values()))) == 1:
+        return
+    newest = max((v for v in vers.values() if v is not None), key=_schema_key, default=None)
+    older = [n for n, v in vers.items() if v is None or str(v) != str(newest)]
+    raise BenchError("the runs were written under different bench schemas ("
+                     + ", ".join(f"{n}: {v if v is not None else 'none recorded'}" for n, v in vers.items())
+                     + "), and values moved between them; rerun the older side ("
+                     + ", ".join(older) + ") with this psytwill before comparing")
 
 
 def _view_keys(side: dict) -> set:

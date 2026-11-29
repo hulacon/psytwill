@@ -1270,6 +1270,51 @@ def test_cli_compare_and_select_keep_zero_padded_ids(tmp_path):
         assert set(pd.read_csv(out / f, dtype={"stimulus_id": str})["stimulus_id"]) == set(q.labels)
 
 
+
+def test_cli_compare_and_select_refuse_runs_from_different_bench_schemas(tmp_path, capsys):
+    import json
+
+    from psytwill.bench import BENCH_SCHEMA_VERSION
+
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(62)
+    q, t, _ = _pair_sets(rng, n=40)
+    noisy = _sm("qn", q.labels, rng.normal(size=q.X.shape))
+    qp, tp = tmp_path / "q_features.parquet", tmp_path / "t_chunks_features.parquet"
+    pd.concat([_long(q, "viz2psy"), _long(noisy, "viz2psy")]).drop(columns="chunk_idx").to_parquet(qp, index=False)
+    _long(t, "word2psy").to_parquet(tp, index=False)
+    out = tmp_path / "out"
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"m_{m}", "--n-boot", "20"]) == 0
+    a, b = out / "retrieval__m_q.json", out / "retrieval__m_qn.json"
+    assert json.loads(a.read_text())["bench_schema_version"] == BENCH_SCHEMA_VERSION == "0.3"
+    side = json.loads(b.read_text())
+    compare = ["bench", "compare", str(a), str(b), "-o", str(out), "--n-boot", "20"]
+    select = ["bench", "select", str(a), str(b), "--statistic", "pct_beaten", "-o", str(out)]
+    for older in ("0.2", None):  # an older schema, or none recorded
+        b.write_text(json.dumps({k: v for k, v in side.items() if k != "bench_schema_version"}
+                                | ({} if older is None else {"bench_schema_version": older})))
+        capsys.readouterr()
+        assert main([*compare, "--tag", "x"]) == 1
+        err = capsys.readouterr().err
+        assert "different bench schemas" in err and "rerun the older side (b)" in err
+        assert main([*select, "--tag", "x"]) == 1
+        assert f"rerun the older side ({b})" in capsys.readouterr().err
+    assert not list(out.glob("*__x.json"))  # nothing written
+    b.write_text(json.dumps(side))  # the same schema on both sides passes
+    assert main([*compare, "--tag", "y"]) == 0
+    assert main([*select, "--tag", "y"]) == 0
+
+
+def test_check_schema_names_every_older_run():
+    from psytwill.bench.compare import check_schema
+
+    check_schema({"a": {"bench_schema_version": "0.2"}, "b": {"bench_schema_version": "0.2"}})  # agree: fine
+    with pytest.raises(BenchError, match=r"rerun the older side \(r1, r3\)"):
+        check_schema({"r1": {"bench_schema_version": "0.2"}, "r2": {"bench_schema_version": "0.10"},
+                      "r3": {}})
+
 # ------------------------------------------------ boundary windows on the grid
 
 

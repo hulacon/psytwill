@@ -401,6 +401,7 @@ def _run_select(args) -> None:
     from .select import select_best
 
     sides = {p: json.loads(Path(p).read_text()) for p in args.runs}
+    C.check_schema(sides)
     first = next(iter(sides.values()))
     task = first["task"]
     for p, sd in sides.items():
@@ -468,6 +469,7 @@ def _run_compare(args) -> None:
     task = sides[0]["task"]
     if sides[1]["task"] != task:
         raise BenchError(f"cannot compare a {task} run with a {sides[1]['task']} run")
+    C.check_schema({"a": sides[0], "b": sides[1]})
     C.check_params(task, sides[0]["params"], sides[1]["params"])
     views = C.check_views(sides[0], sides[1], allow=args.views_differ)
     items = [_read_items(Path(p).parent / s["items_file"]) for p, s in zip((args.a, args.b), sides)]
