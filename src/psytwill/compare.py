@@ -292,6 +292,12 @@ def group_bootstrap_r2(y, pred, groups, *, n_boot: int = 2000, level: float = 0.
     recomputed with each resample's own column means, as ``r2_score``'s
     variance-weighted form. Rows with a NaN in ``y`` or ``pred`` are dropped;
     an infinite value is refused. Returns ``(lo, hi, draws)``.
+
+    A resample whose total SST is zero (only groups whose targets are one
+    constant were drawn) has no R^2, so the interval is undefined and is
+    refused, naming how many draws were. With the one-pass SST below, zero
+    arrives as rounding noise, not exact zero: an SST within a margin of the
+    draw's rounding error (``1e2 * eps * sqrt(N) * sum y^2``) counts as zero.
     """
     Y = _as_2d(y, "y").astype(float)
     P = _as_2d(pred, "pred").astype(float)
@@ -330,6 +336,13 @@ def group_bootstrap_r2(y, pred, groups, *, n_boot: int = 2000, level: float = 0.
     N = W @ cnt
     SY, SYY, SSE = W @ sy, W @ syy, W @ sse
     sst = (SYY - SY ** 2 / N[:, None]).sum(1)
+    undefined = sst <= 1e2 * np.finfo(float).eps * np.sqrt(N) * SYY.sum(1)
+    if undefined.any():
+        raise SpaceError(
+            f"{int(undefined.sum())} of {n_boot} bootstrap draws have zero target variance (only groups "
+            "with one constant target value were resampled), so their R^2 and the interval are undefined; "
+            "read more groups, or drop n_boot"
+        )
     draws = 1.0 - SSE.sum(1) / sst
     a = (1 - level) / 2
     return float(np.quantile(draws, a)), float(np.quantile(draws, 1 - a)), draws

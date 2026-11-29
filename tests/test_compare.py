@@ -448,6 +448,29 @@ def test_group_bootstrap_r2_resamples_whole_groups():
     assert np.isclose(draws.max(), 1.0) and np.isclose(draws.min(), 0.0)
 
 
+@pytest.mark.parametrize("c", [0.0, 0.3, 1e3])
+def test_group_bootstrap_r2_refuses_draws_with_zero_target_variance(c):
+    from psytwill.compare import group_bootstrap_r2
+
+    # 2 groups, one constant: a resample of only that group has SST = 0 and no R^2
+    rng = np.random.RandomState(0)
+    y = np.r_[rng.randn(20), np.full(20, c)]
+    pred = y + 0.1 * rng.randn(40)
+    g = np.repeat([0, 1], 20)
+    with pytest.raises(SpaceError, match=r"^\d+ of 50 bootstrap draws have zero target variance"):
+        group_bootstrap_r2(y, pred, g, n_boot=50)
+    # a seed whose resamples all draw both groups is defined, and unchanged
+    lo, hi, d = group_bootstrap_r2(y, pred, g, n_boot=1, random_state=_both_groups_seed(2))
+    assert np.isfinite(d).all() and lo <= hi
+
+
+def _both_groups_seed(n_g):
+    for seed in range(100):
+        if len(set(np.random.default_rng(seed).integers(0, n_g, n_g).tolist())) == n_g:
+            return seed
+    raise AssertionError("no seed draws every group")
+
+
 def test_ridge_predictivity_unchanged_by_the_oof_split():
     from psytwill.compare import DEFAULT_ALPHAS, _ridge_fit, ridge_predictivity
 
