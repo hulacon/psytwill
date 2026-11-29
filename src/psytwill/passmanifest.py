@@ -42,7 +42,7 @@ only when its output-parity check fails. The pin governs new extraction.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import hashlib
 from pathlib import Path
 import tomllib
@@ -66,6 +66,8 @@ def _sha256(path: Path) -> str:
 
 
 def _date(value, what: str) -> date:
+    if isinstance(value, datetime):  # a TOML date-time: not the date this field is
+        raise InputError(f"{what}: {value!r} is not a YYYY-MM-DD date")
     if isinstance(value, date):
         return value
     try:
