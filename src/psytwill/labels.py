@@ -44,7 +44,7 @@ import json
 import re
 import warnings
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -285,14 +285,21 @@ def diff_labels(a: Mapping[str, Any], b: Mapping[str, Any], columns: Iterable[st
     return structural, descriptive
 
 
-def _when(ts: str | None) -> tuple[int, str]:
-    """Sort key for a sidecar's ``created_at``: unparseable/missing sorts oldest."""
+def _when(ts: str | None) -> tuple[int, float]:
+    """Sort key for a sidecar's ``created_at``: unparseable/missing sorts oldest.
+
+    Ordered by instant, not by text (``10:00-05:00`` is after ``12:00+00:00``);
+    a stamp without an offset reads as UTC.
+    """
     if not ts:
-        return (0, "")
+        return (0, 0.0)
     try:
-        return (1, datetime.fromisoformat(str(ts).replace("Z", "+00:00")).isoformat())
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
     except ValueError:
-        return (1, str(ts))
+        return (0, 0.0)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (1, dt.timestamp())
 
 
 @dataclass

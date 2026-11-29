@@ -457,3 +457,16 @@ def test_a_window_selection_refuses_columns_without_window_labels(labelled_table
     err = capsys.readouterr().err
     assert "reads window_sec, and these columns declare none" in err and "aud2psy >= 0.22.0" in err
     assert not (tmp_path / "space" / "V_nowin.json").exists()
+
+
+def test_created_at_orders_by_instant_and_unparseable_sorts_oldest():
+    from psytwill.labels import _when
+
+    assert _when("not-a-date") < _when("2026-01-01T00:00:00+00:00")
+    assert _when(None) <= _when("not-a-date")
+    # 10:00 at UTC-5 is 15:00 UTC, later than 12:00 UTC
+    assert _when("2026-01-01T10:00:00-05:00") > _when("2026-01-01T12:00:00+00:00")
+    assert _when("2026-01-01T12:00:00Z") == _when("2026-01-01T12:00:00+00:00")
+    # a naive stamp reads as UTC, so it compares with an aware one
+    assert _when("2026-01-01T13:00:00") > _when("2026-01-01T12:00:00+00:00")
+
