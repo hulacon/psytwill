@@ -674,6 +674,13 @@ def fit_block_map(spaces: dict[str, SpaceMatrix], members: Sequence[str], rows: 
     """Whiteners and block PCA on ``rows``; ``weights`` (one per entry of
     ``rows``) weight both, see :func:`fit_whitener`.
 
+    Weighted, the block covariance is the reliability-weighted unbiased
+    estimator whether or not a cell is absent: a fully present block divides
+    by ``V1 - V2 / V1`` over all N rows (``V1 = sum(w)``, ``V2 = sum(w^2)``),
+    the term :func:`_pairwise_block_pca` applies per co-present pair, and is
+    refused when ``V1^2 / V2 < 2``. At unit weights the term is ``N - 1``;
+    unweighted, the block divides by ``N - 1``.
+
     ``whiteners`` reuses members' whiteners already fitted on the same rows,
     weights and scaling (a member's whitener reads only its own columns, so a
     block refitted without one member keeps the others' exactly)."""
@@ -700,10 +707,15 @@ def fit_block_map(spaces: dict[str, SpaceMatrix], members: Sequence[str], rows: 
         if w is None:
             mean = W.mean(axis=0)
             _, s, vt = thin_svd(W - mean)
+            eig = (s ** 2) / max(W.shape[0] - 1, 1)
         else:
-            mean = (w[:, None] * W).sum(axis=0) / w.sum()
+            v1, v2 = w.sum(), (w ** 2).sum()
+            if v1 ** 2 / v2 < 2:
+                raise SpaceError(f"the block's rows have effective weighted count {v1 ** 2 / v2:.3g} (< 2), "
+                                 "so its covariance is unidentifiable")
+            mean = (w[:, None] * W).sum(axis=0) / v1
             _, s, vt = thin_svd((W - mean) * np.sqrt(w)[:, None])
-        eig = (s ** 2) / max(W.shape[0] - 1, 1)
+            eig = (s ** 2) / (v1 - v2 / v1)  # the pairwise path's term over all N rows
         cov, n_neg = "complete", 0
     else:
         mean, vt, eig, n_neg = _pairwise_block_pca(W, weights=w)

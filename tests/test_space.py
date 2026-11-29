@@ -1110,6 +1110,49 @@ class TestCorpusWeights:
         assert n_neg == 0 and comps.shape[0] == 4
         np.testing.assert_allclose(comps.T @ np.diag(eig) @ comps, want, rtol=1e-10, atol=1e-12)
 
+    def test_weighted_complete_block_uses_the_reliability_weighted_bessel_term(self, members):
+        # a fully present weighted block divides by V1 - V2/V1 over all N rows,
+        # the term the pairwise path uses, so its eigenvalue scale does not jump
+        # when one cell of the concatenation becomes absent
+        sp, _ = members
+        rng = np.random.default_rng(11)
+        w = rng.uniform(0.05, 3.0, size=N)
+        bm = fit_block_map(sp, ["b", "c"], np.arange(N), weights=w)
+        assert bm.block_cov == "complete"
+        W = np.concatenate([bm.whiteners[m].transform(sp[m].X) for m in ("b", "c")], axis=1)
+        wn = w * (N / w.sum())
+        v1, v2 = wn.sum(), (wn ** 2).sum()
+        W0 = W - (wn[:, None] * W).sum(axis=0) / v1
+        want = ((W0 * wn[:, None]).T @ W0) / (v1 - v2 / v1)
+        got = bm.block_components.T @ np.diag(bm.block_eigenvalues) @ bm.block_components
+        np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-12)
+        _, _, e_pw, _ = _pairwise_block_pca(W, weights=wn)
+        np.testing.assert_allclose(bm.block_eigenvalues[: e_pw.size], e_pw, rtol=1e-9)
+
+    def test_weighted_complete_block_with_effective_count_below_two_refuses(self, members):
+        # one row carries nearly all the weight: (sum w)^2 / sum w^2 is ~1, so
+        # V1 - V2/V1 is ~0 and the block covariance is unidentifiable
+        sp, _ = members
+        w = np.ones(N)
+        w[0] = 1e7
+        with pytest.raises(SpaceError, match="effective"):
+            fit_block_map(sp, ["b", "c"], np.arange(N), weights=w)
+
+    def test_unweighted_complete_block_is_unchanged(self, members):
+        # the unweighted complete path divides by N - 1, and unit weights give
+        # V1 - V2/V1 = N - 1 exactly
+        from psytwill.linalg import thin_svd
+        sp, _ = members
+        bm = fit_block_map(sp, ["b", "c"], np.arange(N))
+        W = np.concatenate([bm.whiteners[m].transform(sp[m].X) for m in ("b", "c")], axis=1)
+        mean = W.mean(axis=0)
+        _, s, vt = thin_svd(W - mean)
+        assert np.array_equal(bm.block_mean, mean)
+        assert np.array_equal(bm.block_eigenvalues, (s ** 2) / (N - 1))
+        assert np.array_equal(bm.block_components, vt)
+        u = fit_block_map(sp, ["b", "c"], np.arange(N), weights=np.ones(N))
+        assert np.array_equal(u.block_eigenvalues, bm.block_eigenvalues)
+
     def test_weighted_pair_with_effective_count_below_two_refuses(self):
         # two co-present rows, one of them nearly weightless: n_both is 2 but the
         # effective count (sum w)^2 / sum w^2 is ~1, so the entry is unidentifiable
