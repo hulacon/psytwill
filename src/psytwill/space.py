@@ -2473,7 +2473,11 @@ def fit_block(
     pr_sum = float(sum(pr.values()))
     lam = np.asarray(final.block_eigenvalues, dtype=float)
     block_pr = float(lam.sum() ** 2 / (lam ** 2).sum()) if lam.size and lam.sum() > 0 else 0.0
-    circular = circular_with({m: lp.resolved.get(m) for m in members},
+    # only the columns that entered the fit can make it circular (max_nan_frac
+    # and min_support drop columns after the labels are resolved)
+    circular = circular_with({m: None if lp.resolved.get(m) is None else
+                              {c: e for c, e in lp.resolved[m].items() if c in final.whiteners[m].features}
+                              for m in members},
                              {m: (checkpoints or {}).get(m) for m in members},
                              {m: member_source(m)[0] for m in members})
     per_member = {}

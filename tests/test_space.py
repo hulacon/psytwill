@@ -1603,3 +1603,21 @@ def test_load_fit_keeps_the_pairwise_negative_eigenvalue_count(members, tmp_path
     assert fit.map.block_cov == "pairwise" and fit.map.n_negative_eigenvalues > 0
     _, manifest, _ = save_fit(fit, tmp_path, stem="T")
     assert load_fit(manifest).map.n_negative_eigenvalues == fit.map.n_negative_eigenvalues
+
+
+def test_circular_flag_reads_only_the_columns_that_entered_the_fit(members):
+    # a column derived from another member's checkpoint but dropped before
+    # whitening (here: constant, so no support) cannot make the block circular
+    sp, _ = members
+    sp = dict(sp)
+    X = sp["c"].X.copy()
+    X[:, 0] = 1.0
+    sp["c"] = SpaceMatrix(name="c", labels=sp["c"].labels, X=X, features=sp["c"].features)
+    labels = {"a": {"default": {"interpretability": "opaque", "derivation": "embedding"}},
+              "c": {"default": {"interpretability": "nameable", "derivation": "formula"},
+                    "columns": {"c_000": {"derivation": "probe", "derived_from": "ckpt-a"}}}}
+    fit = fit_block(sp, ["a", "c"], block="T", fixed_k=2, score=False, column_labels=labels,
+                    checkpoints={"a": "ckpt-a", "c": None}, **_fit_kwargs())
+    pm = fit.manifest["per_member"]["c"]
+    assert "c_000" in pm["low_support_columns"]
+    assert pm["circular_with"] == {}
