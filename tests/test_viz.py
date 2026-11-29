@@ -665,3 +665,66 @@ def test_constant_lane_labels_its_real_value(tmp_path):
     """, films={"film-a": p})
     assert "6.00" not in out
     assert out.count("5.00") >= 2
+
+
+def test_late_film_load_does_not_replace_a_newer_selection(tmp_path):
+    out = _run_page(tmp_path, """
+        const a = window.PSYTWILL_VIZ.films['film-a'];
+        delete window.PSYTWILL_VIZ.films['film-a'];
+        loadFilm('film-a');
+        const el = document.head.children[document.head.children.length - 1];
+        loadFilm('film-b');
+        window.PSYTWILL_VIZ.films['film-a'] = a; el.onload();
+        return state.film;
+    """, films={"film-a": _js_payload("film-a"), "film-b": _js_payload("film-b")})
+    assert out == "film-b"
+
+
+def test_switching_to_a_film_without_media_clears_the_last_one(tmp_path):
+    a = _js_payload("film-a", frames=[0.0, 1.0], frames_dir="film-a/frames",
+                    audio="film-a/audio.m4a")
+    out = _run_page(tmp_path, """
+        onFilm('film-a'); const had = $('frameImg').src;
+        onFilm('film-b');
+        return {had, frame: $('frameImg').src, loads: audio._loads, src: audio.src};
+    """, films={"film-a": a, "film-b": _js_payload("film-b")})
+    assert out["had"].endswith("film-a/frames/frame_0.000.jpg")
+    assert out["frame"] == "" and out["src"] == "" and out["loads"] >= 1
+
+
+def test_slugs_are_url_encoded_in_requests(tmp_path):
+    slug = "film #1?"
+    p = _js_payload(slug, frames=[0.0], frames_dir=f"{slug}/frames",
+                    audio=f"{slug}/audio.m4a")
+    out = _run_page(tmp_path, """
+        const p = window.PSYTWILL_VIZ.films['film #1?'];
+        delete window.PSYTWILL_VIZ.films['film #1?'];
+        loadFilm('film #1?');
+        const el = document.head.children[document.head.children.length - 1];
+        window.PSYTWILL_VIZ.films['film #1?'] = p; el.onload();
+        return {script: el.src, audio: audio.src, frame: $('frameImg').src};
+    """, films={slug: p}, media_root="../my films")
+    assert out["script"] == "data/film%20%231%3F.js"
+    assert out["audio"] == "../my%20films/film%20%231%3F/audio.m4a"
+    assert out["frame"] == "../my%20films/film%20%231%3F/frames/frame_0.000.jpg"
+
+
+def test_resize_redraws_the_trajectory_pane(tmp_path):
+    p = _js_payload(proj=[{"m": "visual", "model": "clip", "align": "times",
+                           "t": [0.0, 1.0, 2.0], "xy": [[0, 0], [1, 1], [2, 0]]}])
+    out = _run_page(tmp_path, """
+        onFilm('film-a'); const before = $('projCv').width;
+        $('projCv').clientWidth = 300; __fireWin('resize');
+        return [before, $('projCv').width];
+    """, films={"film-a": p})
+    assert out == [800, 300]
+
+
+def test_drag_keeps_panning_when_the_pointer_leaves_the_canvas(tmp_path):
+    out = _run_page(tmp_path, """
+        onFilm('film-a'); state.view = [2, 6];
+        cv._fire('mousedown', {offsetX: 400, clientX: 400});
+        __fireWin('mousemove', {target: {}, offsetX: 3, clientX: 200});
+        return state.view;
+    """, films={"film-a": _js_payload(duration=10.0)})
+    assert out[0] > 2 and abs((out[1] - out[0]) - 4) < 1e-9

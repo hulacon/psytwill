@@ -195,6 +195,10 @@ const audio = $("audio");
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const fmt = v => v == null ? "–" : (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toPrecision(3));
 const fmtT = t => t.toFixed(1) + " s";
+// file paths -> URL paths: each segment percent-encoded (a slug may hold
+// a space, '#', '?' or '%')
+const encPath = p => p.split("/").map(encodeURIComponent).join("/");
+const mediaUrl = rel => encPath(MEDIA_ROOT) + "/" + encPath(rel);
 
 function seriesKey(s) { return s.model + "/" + s.f; }
 function seriesLabel(s) {
@@ -204,11 +208,14 @@ function seriesLabel(s) {
 
 /* ---------- film loading ---------- */
 function loadFilm(slug) {
+  state.want = slug;   // a slower earlier load must not replace this one
   if (window.PSYTWILL_VIZ.films[slug]) { onFilm(slug); return; }
   const el = document.createElement("script");
-  el.src = "data/" + slug + ".js";
-  el.onload = () => onFilm(slug);
-  el.onerror = () => { $("filmInfo").textContent = "failed to load data/" + slug + ".js"; };
+  el.src = "data/" + encodeURIComponent(slug) + ".js";
+  el.onload = () => { if (state.want === slug) onFilm(slug); };
+  el.onerror = () => {
+    if (state.want === slug) $("filmInfo").textContent = "failed to load data/" + slug + ".js";
+  };
   $("filmInfo").textContent = "loading…";
   document.head.appendChild(el);
 }
@@ -218,12 +225,12 @@ function onFilm(slug) {
   state.film = slug; state.payload = p;
   state.view = [0, p.duration || 1];
   state.cursor = 0; state.playing = false;
-  location.hash = slug;
+  location.hash = encodeURIComponent(slug);
   const info = [p.style, fmtT(p.duration), p.series.length + " series"].filter(Boolean);
   $("filmInfo").textContent = info.join(" · ");
   audio.pause();
-  if (p.media.audio) { audio.src = MEDIA_ROOT + "/" + p.media.audio; audio.hidden = false; }
-  else { audio.removeAttribute("src"); audio.hidden = true; }
+  if (p.media.audio) { audio.src = mediaUrl(p.media.audio); audio.hidden = false; }
+  else { audio.removeAttribute("src"); audio.load(); audio.hidden = true; }   // load() drops the old track
   // carry selection across films where the same model/feature exists
   const byKey = {}; p.series.forEach(s => byKey[seriesKey(s)] = s);
   const keep = state.sel.filter(e => byKey[e.key]);
@@ -473,8 +480,10 @@ function updateDetail() {
     let lo = 0, hi = fr.length - 1;
     while (hi - lo > 1) { const m = (lo + hi) >> 1; (fr[m] <= t ? lo = m : hi = m); }
     const ft = fr[hi] <= t ? fr[hi] : fr[lo];
-    const src = MEDIA_ROOT + "/" + p.media.frames_dir + "/frame_" + ft.toFixed(3) + ".jpg";
+    const src = mediaUrl(p.media.frames_dir + "/frame_" + ft.toFixed(3) + ".jpg");
     if (src !== lastFrameSrc) { $("frameImg").src = src; lastFrameSrc = src; }
+  } else if (lastFrameSrc) {   // a film without frames: not the last film's frame
+    $("frameImg").removeAttribute("src"); lastFrameSrc = "";
   }
   let cap = "—";
   for (const [ct, text] of p.captions) { if (ct <= t) cap = text; else break; }
@@ -648,10 +657,11 @@ function update(full) {
 }
 
 let drag = null;
-cv.addEventListener("mousedown", ev => { drag = {x: ev.offsetX, v0: state.view[0], v1: state.view[1], moved: false}; });
+// clientX, not offsetX: the pan keeps tracking once the pointer leaves the canvas
+cv.addEventListener("mousedown", ev => { drag = {x: ev.clientX, v0: state.view[0], v1: state.view[1], moved: false}; });
 window.addEventListener("mousemove", ev => {
-  if (drag && ev.target === cv) {
-    const dx = ev.offsetX - drag.x;
+  if (drag) {
+    const dx = ev.clientX - drag.x;
     if (Math.abs(dx) > 3) drag.moved = true;
     if (drag.moved) {
       const span = drag.v1 - drag.v0;
@@ -709,7 +719,7 @@ function tick() {
   state.raf = requestAnimationFrame(tick);
 }
 
-window.addEventListener("resize", () => { layout(); draw(); });
+window.addEventListener("resize", () => { layout(); draw(); drawProj(); });
 const mq = window.matchMedia("(prefers-color-scheme: dark)");
 if (mq.addEventListener) mq.addEventListener("change", () => { renderChips(); draw(); drawProj(); });
 
@@ -721,7 +731,10 @@ INDEX.forEach(f => {
   sel.appendChild(o);
 });
 sel.onchange = () => loadFilm(sel.value);
-const start = INDEX.find(f => "#" + f.slug === location.hash) || INDEX[0];
+const hashSlug = (() => {
+  try { return decodeURIComponent(location.hash.slice(1)); } catch (e) { return location.hash.slice(1); }
+})();
+const start = INDEX.find(f => f.slug === hashSlug) || INDEX[0];
 if (start) { sel.value = start.slug; loadFilm(start.slug); }
 else document.body.innerHTML = "<p class='err'>no films in this bundle</p>";
 </script>
