@@ -475,6 +475,7 @@ def _check_one(sidecar: Mapping[str, Any], source: str, battery: Mapping[str, Ba
                 f"pinned to {pinned.extractor}"
             )
         if not isinstance(entry, Mapping):
+            out.append(f"{source}: malformed_entry {name} is {type(entry).__name__}, not a mapping")
             continue
         found = _norm_ckpt(entry.get("checkpoint"))
         if found != pinned.checkpoint:
@@ -483,7 +484,11 @@ def _check_one(sidecar: Mapping[str, Any], source: str, battery: Mapping[str, Ba
                 f"pinned {pinned.checkpoint!r}"
             )
         declared = entry.get("prefixes")
-        if declared is not None and tuple(declared) != pinned.prefixes:
+        if isinstance(declared, (str, bytes)) or (declared is not None and not isinstance(declared, Iterable)):
+            out.append(f"{source}: prefix_mismatch {name} declared {declared!r} (not a list), "
+                       f"pinned {list(pinned.prefixes)}")
+        # a set, not a sequence: attribution is longest-prefix-first whatever the order
+        elif declared is not None and sorted(map(str, declared)) != sorted(pinned.prefixes):
             out.append(
                 f"{source}: prefix_mismatch {name} declared {list(declared)}, "
                 f"pinned {list(pinned.prefixes)}"
@@ -503,7 +508,8 @@ def check_sidecar(
     psytwill group sidecar (``inputs`` list of per-cell summaries, each with
     its own ``extractor`` and ``models``). Each violation is one line naming
     the source, the kind (``unknown_model`` / ``extractor_mismatch`` /
-    ``checkpoint_mismatch`` / ``prefix_mismatch``), and the model.
+    ``malformed_entry`` / ``checkpoint_mismatch`` / ``prefix_mismatch``), and
+    the model.
     """
     if "inputs" in sidecar and isinstance(sidecar["inputs"], list):
         out: list[str] = []

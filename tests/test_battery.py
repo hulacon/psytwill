@@ -227,3 +227,16 @@ class TestAttached:
         assert _space_members(args, ["clip", "context_affect", "experiential"]) == ["clip"]
         with pytest.raises(SpaceError, match="attached model"):
             _space_members(argparse.Namespace(members="clip,experiential", block="V"), [])
+
+
+class TestCheckSidecarMalformed:
+    def test_non_mapping_entry_is_a_violation(self):
+        sc = {"schema_version": "1.0", "extractor": "viz2psy", "models": {"clip": "ViT-B-32/laion2b_s34b_b79k"}}
+        assert [line.split()[1] for line in check_sidecar(sc)] == ["malformed_entry"]
+
+    def test_prefix_order_does_not_matter(self):
+        assert check_sidecar(_sidecar("places", "wideresnet18_places365", prefixes=["sunattr", "places"])) == []
+
+    def test_bare_string_prefixes_are_named_as_such(self):
+        out = check_sidecar(_sidecar("clip", "ViT-B-32/laion2b_s34b_b79k", prefixes="clip"))
+        assert len(out) == 1 and "prefix_mismatch clip declared 'clip' (not a list)" in out[0]
