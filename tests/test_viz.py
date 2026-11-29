@@ -592,6 +592,17 @@ def test_projection_reads_only_the_named_model(features_dir, films_dir):
     assert after == before
 
 
+def test_projection_model_without_rows_warns(features_dir, films_dir):
+    # feature names match the model prefix, but another model carries them
+    path = features_dir / "movies_frames_features.parquet"
+    extra = _rows("film-a", "other", "solo_000", [(i * 0.5, float(i % 3)) for i in range(6)])
+    pd.concat([pd.read_parquet(path), pd.DataFrame(extra, columns=COLUMNS)]).to_parquet(path)
+    media = {"film-a": M.film_media(films_dir / "film-a")}
+    with pytest.warns(UserWarning, match="no rows of model solo"):
+        proj = M.compute_projections(features_dir, {"visual": "solo"}, media)
+    assert proj["film-a"] == []
+
+
 def test_non_finite_values_and_times_never_reach_the_strict_payload(tmp_path):
     feats = tmp_path / "feats"
     feats.mkdir()

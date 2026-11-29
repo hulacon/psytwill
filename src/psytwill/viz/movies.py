@@ -270,6 +270,10 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
         cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
         df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
                                                           ("model", "==", model)])
+        if df.empty:
+            warnings.warn(f"{path.name} has no rows of model {model} carrying "
+                          f"{model}_NNN columns — {modality} projection skipped")
+            continue
         if word_grain:
             # the chunk/word rebase comes from the lanes' rows, so tokens
             # this model drops (OOV) cannot move it
