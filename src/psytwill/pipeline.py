@@ -141,17 +141,18 @@ def build_quilt(
         Cross mode only: also write the aligned-pairs diagonal series
         (requires equal row counts).
     """
+    cross = input_b is not None
+    if diagonal and not cross:
+        raise InputError("--diagonal requires two inputs (cross mode).")
     df_a = read_scores(input_a)
     meta_a = load_sidecar(input_a)
     spaces_a = detect_spaces(df_a.columns)
-    cross = input_b is not None
 
     if cross:
         df_b = read_scores(input_b)
         meta_b = load_sidecar(input_b)
         spaces_b = detect_spaces(df_b.columns)
         pairs = match_spaces(spaces_a, spaces_b)
-        _assert_checkpoints(pairs, meta_a, meta_b)
         if not pairs:
             raise SpaceError(
                 "No shared or compatible spaces between the two inputs. "
@@ -170,6 +171,9 @@ def build_quilt(
 
     available = sorted({pair[0].name for pair in pairs})
     selected = _select_pairs(pairs, spaces, available)
+    if cross:
+        # only the pairs being computed: a clash elsewhere does not bar them
+        _assert_checkpoints([pair for pair, _ in selected], meta_a, meta_b)
 
     results: list[MatrixResult] = []
     for (space_a, space_b), space_metric in selected:
@@ -183,9 +187,6 @@ def build_quilt(
                 distance=distance,
             )
         )
-
-    if diagonal and not cross:
-        raise InputError("--diagonal requires two inputs (cross mode).")
 
     # Series: transitions (self) or optional diagonal (cross)
     series_records: list[dict] = []
