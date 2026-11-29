@@ -176,3 +176,60 @@ def test_loader_edits_bump_the_cache_version():
         f"psytwill.store's loader changed (now {got}). If it can return different matrices, labels or "
         "report entries for the same table, bump rowcache.ROW_CACHE_VERSION; then set LOADER_PIN to the "
         "new pair.")
+
+
+def _space(name, labels, features):
+    from psytwill.store import SpaceMatrix
+
+    return SpaceMatrix(name=name, labels=list(labels), X=np.arange(len(labels) * len(features), dtype=float)
+                       .reshape(len(labels), len(features)), features=list(features))
+
+
+def _table(tmp_path):
+    t = tmp_path / "t.parquet"
+    t.write_bytes(b"table bytes")
+    return t
+
+
+def test_a_feature_name_with_a_newline_is_not_cached(tmp_path):
+    from psytwill.store import LoadReport
+
+    cache, t = rc.RowCache(tmp_path / "cache"), _table(tmp_path)
+    loader = lambda path, **kw: {"m": _space("m", ["s1", "s2"], ["m_a\nb", "m_c"])}
+    for _ in range(2):
+        got = cache.load(t, "m", key=("stimulus_id",), window=None, report=LoadReport(), loader=loader)
+        assert got["m"].features == ["m_a\nb", "m_c"]
+
+
+def test_models_whose_file_names_coincide_do_not_share_an_entry(tmp_path):
+    from psytwill.store import LoadReport
+
+    cache, t = rc.RowCache(tmp_path / "cache"), _table(tmp_path)
+    loader = lambda path, models, **kw: {models[0]: _space(models[0], ["s1"], [models[0] + "_x"])}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)  # an entry read as another model's warns
+        for _ in range(2):
+            for m in ("a/b", "a_b"):
+                got = cache.load(t, m, key=("stimulus_id",), window=None, report=LoadReport(), loader=loader)
+                assert got[m].features == [m + "_x"]
+    assert (cache.hits, cache.misses, cache.rebuilt) == (2, 2, 0)
+
+
+def test_a_failed_model_listing_leaves_no_temporary_file(tmp_path, monkeypatch):
+    cache, t = rc.RowCache(tmp_path / "cache"), _table(tmp_path)
+
+    def bad_dump(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rc.json, "dump", bad_dump)
+    with pytest.raises(OSError):
+        cache.models(t, lambda p: {"m"})
+    assert not [p for p in (tmp_path / "cache").rglob("*") if p.is_file()]
+
+
+def test_a_plain_model_name_keeps_its_entry_file_name(tmp_path):
+    cache = rc.RowCache(tmp_path / "cache")
+    k = cache.key("0" * 64, "clip", ("stimulus_id", "time"), 0.5)
+    old_tag = hashlib.sha256(json.dumps({x: k[x] for x in ("version", "key", "window", "pool", "env")},
+                                        sort_keys=True).encode()).hexdigest()[:16]
+    assert cache._entry(k).name == f"clip__{old_tag}.npz"  # existing caches still hit
