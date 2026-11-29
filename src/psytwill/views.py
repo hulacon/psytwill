@@ -320,10 +320,11 @@ class ResolvedView:
 def resolve_view(spec: ViewSpec, fit, *, k_scores: int, members_absent: Iterable[str]) -> ResolvedView:
     """Fix (α, g, k′) for one read: ``members_absent`` are the members absent from any of its rows."""
     bm, k_fit = _resolve_fit(fit)
-    absent = sorted(set(members_absent), key=bm.members.index) if members_absent else []
+    absent = sorted(set(members_absent or ()))
     unknown = [m for m in absent if m not in bm.members]
     if unknown:
         raise SpaceError(f"absent members {unknown} are not in the block")
+    absent = sorted(absent, key=bm.members.index)
     k = _k(spec.k, k_fit, k_scores)
     if spec.g_rule == "as_stored":
         return ResolvedView(spec, 1.0, {m: 1.0 for m in bm.members}, k, k_scores, absent)

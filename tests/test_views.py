@@ -423,3 +423,11 @@ def test_apply_on_a_time_grid_reads_back_through_the_window(tmp_path):
     assert pd.api.types.is_float_dtype(v["time"]) and v["stimulus_id"].map(type).eq(str).all()
     sm = load_model([tmp_path / "v.parquet"], "t_sim", key=("stimulus_id", "time"), window=0.5)
     assert sm.n == 20 * 6
+
+
+def test_resolve_view_names_an_unknown_absent_member(block):
+    bm, _, S = block
+    spec = ViewSpec(name="p", g_rule="presence", alpha=0.0, source="presence")
+    with pytest.raises(SpaceError, match="not in the block"):
+        resolve_view(spec, bm, k_scores=S.shape[1], members_absent=["zz"])
+
