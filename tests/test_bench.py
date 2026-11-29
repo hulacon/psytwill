@@ -1193,3 +1193,17 @@ def test_select_best_refuses_a_retrieval_statistic_where_higher_is_not_better():
     for stat in ("rank", "n_candidates", "fold"):
         with pytest.raises(BenchError, match="pct_beaten"):
             select_best({"good": good, "bad": bad}, "retrieval", statistic=stat, within_stimulus=True, n_splits=4)
+
+
+def test_next_window_counts_scored_films_and_refuses_when_none_has_a_candidate():
+    rng = np.random.default_rng(52)
+    long_ = _films(rng, n_films=4, T=40)
+    short = _sm("m", [f"short|{t * 0.5}" for t in range(5)], rng.normal(size=(5, 12)))
+    emb = _sm("m", long_.labels + short.labels, np.vstack([long_.X, short.X]))
+    items, s = next_window(emb, horizon=1, gap=4, n_boot=20, window=0.5)
+    assert "short" not in set(items["stimulus_id"])  # 5 bins leave no candidate beyond the gap
+    assert s["n_films"] == 4
+    shorts = _sm("m", short.labels + [lab.replace("short", "other") for lab in short.labels],
+                 np.vstack([short.X, short.X[::-1]]))
+    with pytest.raises(BenchError, match="candidate"):
+        next_window(shorts, horizon=1, gap=4, n_boot=20, window=0.5)

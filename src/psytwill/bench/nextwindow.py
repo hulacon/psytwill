@@ -123,7 +123,10 @@ def next_window(
             rows.append(r)
     items = pd.concat(rows, ignore_index=True)
     items = items[items["n_candidates"] > 1].reset_index(drop=True)
-    summary: dict = {"n_films": len(pairs), "horizon_bins": horizon, "gap_bins": gap, "metric": metric,
+    if items.empty:
+        raise BenchError(f"no source window has a candidate more than {gap} bins from its target; "
+                         "the films are too short for this gap")
+    summary: dict = {"n_films": int(items["stimulus_id"].nunique()), "horizon_bins": horizon, "gap_bins": gap, "metric": metric,
                      "chance_pct_beaten": 0.5}
     for p, d in items.groupby("predictor"):
         summary[p] = {"pct_beaten": bootstrap_mean(d["pct_beaten"], d["stimulus_id"], n_boot=n_boot, seed=seed),
