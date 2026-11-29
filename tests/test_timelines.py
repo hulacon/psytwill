@@ -436,3 +436,99 @@ def test_item_features_pool_replicates_by_mean(tmp_path, suffix):
     wide, _ = load_item_features(p)
     assert list(wide["stimulus_id"]) == ["001"]  # a key, not the number 1
     assert wide["minilm_000"].tolist() == [11.0]
+
+
+# --------------------------------------------------------------------------
+# subjects, NA parsing, index handling
+# --------------------------------------------------------------------------
+
+def test_two_subjects_never_share_lags_or_context(tmp_path, registry_dir, features_table):
+    f = tmp_path / "subs"
+    f.mkdir()
+    a = f / "sub-01_ses-01_task-TBencoding_run-01_events.tsv"
+    b = f / "sub-02_ses-01_task-TBencoding_run-01_events.tsv"
+    _tb_events(a, [(1, "cabin", "nova", 1), (2, "river", "echo", 2)])
+    _tb_events(b, [(2, "river", "echo", 2), (1, "cabin", "nova", 1)])
+    tl = add_lags(read_events([a, b], Registry.from_dir(registry_dir)))
+    # each subject's rows stay together, in that subject's order
+    assert tl["subject"].tolist() == ["01"] * 4 + ["02"] * 4
+    # the other subject's showing of the same item is not a prior presentation
+    assert (tl.loc[tl["is_stimulus"], "n_prior"] == 0).all()
+    assert tl["lag_seconds"].isna().all()
+    wide, cols = load_item_features(features_table)
+    out = add_context_distance(attach_features(tl, wide), "clip", cols["clip"], k=5)
+    first = out[(out["subject"] == "02") & out["trial_type"].eq("image")].iloc[0]
+    assert np.isnan(first["ctx_clip_k5_cosdist"])  # no context from another subject
+
+
+def test_words_that_look_like_missing_values_resolve(tmp_path):
+    p = tmp_path / "sub-01_ses-01_task-words_run-01_events.tsv"
+    p.write_text("onset\tduration\tstimulus_id\tvoice\n0\t1\tnone\tnova\n2\t1\tnan\tn/a\n"
+                 "4\t1\tNA\techo\n6\t1\tn/a\tn/a\n")
+    tl = read_events([p])
+    assert tl["stimulus_id"].tolist()[:3] == ["none", "nan", "NA"]
+    assert tl["is_stimulus"].tolist() == [True, True, True, False]
+    v = tl["voice"].tolist()
+    assert v[0] == "nova" and pd.isna(v[1]) and v[2] == "echo"
+
+
+def test_registry_words_that_look_like_missing_values(tmp_path, registry_dir):
+    pd.DataFrame({"stimulus_id": ["none", "null"], "itmno": [1, 2],
+                  "presented_voice": ["nova", "echo"]}).to_csv(
+        registry_dir / "twp1000.tsv", sep="\t", index=False)
+    p = tmp_path / "sub-01_ses-01_task-TBencoding_run-01_events.tsv"
+    p.write_text("onset\tduration\ttrial_type\tword\tvoice\tmmmId\n"
+                 "0\t1\tword\tnone\tnova\tn/a\n2\t1\tword\tnull\techo\tn/a\n")
+    tl = read_events([p], Registry.from_dir(registry_dir))
+    assert tl["stimulus_id"].tolist() == ["none", "null"]
+
+
+def test_isna_recognises_pandas_na():
+    from psytwill.timelines import _isna
+
+    assert _isna(pd.NA) and _isna(None) and _isna(np.nan) and _isna("n/a") and _isna("")
+    assert not _isna("none") and not _isna("nan")
+
+
+def test_lags_and_context_accept_a_non_range_index(events, registry_dir, features_table):
+    tl = read_events(events, Registry.from_dir(registry_dir))
+    want = add_lags(tl)
+    shuffled = tl.set_axis(np.arange(len(tl))[::-1] + 100)
+    got = add_lags(shuffled)
+    np.testing.assert_array_equal(got["lag_trials"].to_numpy(), want["lag_trials"].to_numpy())
+    np.testing.assert_array_equal(got["lag_seconds"].to_numpy(), want["lag_seconds"].to_numpy())
+    wide, cols = load_item_features(features_table)
+    att = attach_features(want, wide)
+    ref = add_context_distance(att, "clip", cols["clip"], k=2)["ctx_clip_k2_cosdist"].to_numpy()
+    moved = add_context_distance(att.set_axis(att.index + 7), "clip", cols["clip"], k=2)
+    np.testing.assert_array_equal(moved["ctx_clip_k2_cosdist"].to_numpy(), ref)
+
+
+def test_non_numeric_mmm_id_is_a_named_resolution_error(tmp_path, registry_dir):
+    p = tmp_path / "sub-01_ses-01_task-TBencoding_run-01_events.tsv"
+    p.write_text("onset\tduration\ttrial_type\tmmmId\n0\t1\timage\tabc\n")
+    with pytest.raises(InputError, match="mmmId 'abc'"):
+        read_events([p], Registry.from_dir(registry_dir))
+
+
+def test_feature_named_like_a_context_column_is_not_duplicated(tmp_path):
+    ev = tmp_path / "sub-01_ses-01_task-x_run-01_events.tsv"
+    ev.write_text("onset\tduration\tstimulus_id\n0\t1\tA\n2\t1\tB\n")
+    rows = [dict(stimulus_id=s, model="ctx", feature=f"ctx_{j:03d}", value=float(v))
+            for s, vec in (("A", (1, 0)), ("B", (0, 1))) for j, v in enumerate(vec)]
+    feats = tmp_path / "f.csv"
+    pd.DataFrame(rows).to_csv(feats, index=False)
+    out = tmp_path / "tl.csv"
+    build_timeline([ev], None, out, features=feats, context_model="ctx", context_k=1)
+    cols = json.loads(out.with_suffix(".meta.json").read_text())["output"]["columns"]
+    assert len(cols) == len(set(cols))
+    assert cols[-3:] == ["ctx_000", "ctx_001", "ctx_ctx_k1_cosdist"]
+
+
+def test_item_features_csv_keeps_ids_that_look_like_missing_values(tmp_path):
+    rows = [dict(stimulus_id=s, voice="", time="", onset="", offset="", model="m",
+                 feature="m_000", value=v) for s, v in (("NA", 1.0), ("none", 2.0))]
+    p = tmp_path / "feat.csv"
+    pd.DataFrame(rows).to_csv(p, index=False)
+    wide, _ = load_item_features(p)
+    assert sorted(wide["stimulus_id"]) == ["NA", "none"]
