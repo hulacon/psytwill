@@ -2465,7 +2465,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     spsub = sp.add_subparsers(dest="space_verb", required=True)
 
-    def _space_common(q: argparse.ArgumentParser, features_required: bool = True) -> None:
+    def _space_common(q: argparse.ArgumentParser, features_required: bool = True, groups: bool = True) -> None:
         q.add_argument("--features", nargs="+", required=features_required, help="`psytwill features` table(s)")
         q.add_argument("--key", default="stimulus_id", help="row grain, comma-separated (default stimulus_id)")
         q.add_argument("--window", type=float, help="bin `time` at this width (needs time in --key)")
@@ -2474,8 +2474,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="CSV or parquet with one column per --key column; matching rows are dropped "
                             "(numeric key values compare as numbers, so 3 matches 3.0). With --window, "
                             "give the binned key")
-        q.add_argument("--groups-from-label", action="store_true",
-                       help="grouped folds / block nulls keyed on the first key column (clip id)")
+        if groups:  # folds and nulls are a fit's or a check's; a projection has neither
+            q.add_argument("--groups-from-label", action="store_true",
+                           help="grouped folds / block nulls keyed on the first key column (clip id)")
 
     def _space_criterion(q: argparse.ArgumentParser) -> None:
         q.add_argument("--r2-min", type=float, default=0.5)
@@ -2622,7 +2623,7 @@ def build_parser() -> argparse.ArgumentParser:
     sb.set_defaults(func=_run_space_subspaces)
 
     pr = spsub.add_parser("project", help="apply a frozen block to a features table")
-    _space_common(pr)
+    _space_common(pr, groups=False)
     pr.add_argument("--space", required=True, help="the fit's .json manifest")
     pr.add_argument("--view", choices=["covariance", "whitened"], default="covariance",
                     help="covariance: scores as stored, each component at its own variance (default); "

@@ -667,3 +667,11 @@ def test_stacked_column_mismatch_names_the_right_tables_on_a_slice(two_corpora, 
         _space_load(ns, members=["a"], partial_features={"a": [f"a_{j:02d}" for j in range(6)]}, verbose=False)
     msg = str(e.value)
     assert f"5 feature columns in {third}" in msg and f"6 in {two_corpora[1]}" in msg
+
+
+def test_project_takes_no_groups_from_label(two_corpora, tmp_path):
+    """Folds are a fit's; `space project` would ignore the flag, so it does not take it."""
+    with pytest.raises(SystemExit) as e:
+        main(["space", "project", "--space", str(tmp_path / "T.json"), "--features", str(two_corpora[0]),
+              "--groups-from-label", "-o", str(tmp_path / "s.parquet")])
+    assert e.value.code == 2
