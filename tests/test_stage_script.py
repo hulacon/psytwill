@@ -565,3 +565,102 @@ class TestCarry:
         (new / "inputs" / "x-b_transcript.csv").write_text("stimulus_id,text,onset,offset\n")
         with pytest.raises(SystemExit, match="row for row"):
             self._carry()
+
+
+# ---- held-out re-stage, stray entries, shared segment names --------------------------------
+
+def test_restage_into_a_held_out_root_needs_no_split_flag(tmp_path, monkeypatch):
+    for name in ("old", "new"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / stage.HELDOUT_MARKER).write_text("")
+    called = []
+    monkeypatch.setattr(stage, "restage", lambda corpus, args: called.append(corpus) or [])
+    monkeypatch.setattr(sys, "argv", ["stage.py", "librispeech", "--restage-from", str(tmp_path / "old"),
+                                      "--durable-root", str(tmp_path / "new"),
+                                      "--scratch-root", str(tmp_path / "scratch")])
+    assert stage.main() == 0
+    assert called == ["librispeech"]  # restage checks the marker on both roots itself
+
+
+def test_librispeech_skips_stray_entries_in_its_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr(stage, "media_duration", lambda path: 1.0)
+    _librispeech_split(tmp_path, "train-clean-100", speaker="19", chapter="198")
+    root = tmp_path / "scratch" / "librispeech" / "train-clean-100" / "LibriSpeech" / "train-clean-100"
+    (root / ".DS_Store").write_bytes(b"")
+    (root / "19" / ".DS_Store").write_bytes(b"")
+    _, plans, _ = stage.adapt_librispeech(_args(tmp_path))
+    assert [p for p, _ in plans] == ["spk19-"] and [g for g, _ in plans[0][1]] == ["198"]
+
+
+def test_restage_keys_segments_on_group_and_name(tmp_path, monkeypatch):
+    """Two recordings of one packed unit whose files share a name: each keeps only its own row."""
+    pytest.importorskip("soundfile")
+    items = [("a", A_ITEM), ("b", B_ITEM), ("c", C_ITEM)]
+
+    def adapter(args):
+        groups = [(g, [stage.Segment(segment="take-1", group=g, duration=len(y) / ITEM_SR)]) for g, y in items]
+        ys = dict(items)
+        return ITEM_SR, [("x-", groups)], lambda seg, sr: ys[seg.group]
+
+    root = tmp_path / "old"
+    monkeypatch.setitem(stage.ADAPTERS, "fma", adapter)
+    args = _stage_args(root, False)
+    sr, plans, decode = adapter(args)
+    units = pack_groups(plans[0][1], target=3600, hop=stage.HOP, gap=stage.GAP, unit_prefix="x-")
+    stage.write_manifest("fma", [stage.write_unit("fma", u, sr, decode, args) for u in units], args)
+    stage.restage("fma", _restage_args(tmp_path, root))
+    new_in = tmp_path / "new" / "durable" / "fma" / "inputs"
+    for g in ("a", "b", "c"):
+        rows = list(csv.DictReader(open(new_in / f"x-{g}_segments.csv")))
+        assert [(r["group"], r["segment"]) for r in rows] == [(g, "take-1")]
+
+
+# ---- interrupted writes and empty inputs -----------------------------------------------------
+
+def test_an_interrupted_segments_table_is_rewritten_on_rerun(tmp_path, monkeypatch):
+    pytest.importorskip("soundfile")
+    items = [("a", A_ITEM)]
+    monkeypatch.setitem(stage.ADAPTERS, "fma", _item_adapter(items))
+    real = stage.csv.writer
+
+    class Dies:
+        def __init__(self, f):
+            self.w = real(f)
+
+        def writerow(self, row):
+            if row[0] != "stimulus_id":  # the header lands, the first data row does not
+                raise KeyboardInterrupt
+            self.w.writerow(row)
+
+    monkeypatch.setattr(stage.csv, "writer", Dies)
+    with pytest.raises(KeyboardInterrupt):
+        stage.stage_recordings("fma", _stage_args(tmp_path, False))
+    monkeypatch.setattr(stage.csv, "writer", real)
+    stage.stage_recordings("fma", _stage_args(tmp_path, False))
+    seg = tmp_path / "durable" / "fma" / "inputs" / "x-a_segments.csv"
+    assert len(list(csv.DictReader(open(seg)))) == 1
+
+
+def test_a_clip_that_yields_no_frames_writes_an_empty_table(tmp_path, monkeypatch):
+    import types
+
+    fake = types.ModuleType("viz2psy.video")
+    fake.extract_frames = lambda *a, **k: []
+    monkeypatch.setitem(sys.modules, "viz2psy.video", fake)
+    rows = stage._clip_frames(tmp_path / "clip.mp4", tmp_path / "frames" / "123", "avcaps", "123")
+    assert rows == []
+    done = tmp_path / "frames" / "123" / "frames.csv"
+    assert done.read_text().splitlines() == [",".join(stage.FRAME_FIELDS)]
+
+
+def test_captions_all_dropped_still_write_both_tables(tmp_path):
+    root = tmp_path / "scratch" / "avcaps"
+    root.mkdir(parents=True)
+    entry = {"audio_captions": ["  "], "visual_captions": [], "audio_visual_captions": []}
+    for split in stage.AVCAPS_SPLITS:
+        (root / f"{split}_captions.json").write_text(json.dumps({"123": entry} if split == "test" else {}))
+    args = _args(tmp_path)
+    stage.write_captions("avcaps", args)
+    inputs = args.durable_root / "avcaps" / "inputs"
+    assert list(csv.DictReader(open(inputs / "captions.csv", encoding="utf-8"))) == []
+    assert len(list(csv.DictReader(open(inputs / "captions_dropped.csv", encoding="utf-8")))) == 1
