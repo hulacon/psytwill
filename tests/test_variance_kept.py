@@ -138,7 +138,7 @@ class TestWalk:
         fit = fit_block(spaces, ["a", "b", "c", "d"], block="T", **KW)
         man = fit.manifest
         assert man["criterion"]["name"] == DEFAULT_CRITERION == "variance_kept"
-        assert man["space_schema_version"] == SPACE_SCHEMA_VERSION == "1.23"
+        assert man["space_schema_version"] == SPACE_SCHEMA_VERSION == "1.24"
         worst = pd.DataFrame([r for r in fit.curve if r["status"] == "scored"]).groupby(["k", "member"])["var_kept"].min()
         ks = sorted({r["k"] for r in fit.curve})
         assert ks[-1] == fit.k  # the walk stopped at the first pass

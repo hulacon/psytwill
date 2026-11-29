@@ -1111,6 +1111,7 @@ def _run_space_fit(args: argparse.Namespace) -> None:
           f"n={fit.manifest['n_rows']} rows, {len(members)} members, excluded {n_excl} ids")
     if fit.manifest["criterion"].get("name") == "variance_kept":
         _print_variance_kept(fit)
+        _print_placement(fit.manifest["placement"], fit.k)
         print(f"  weights {npz}\n  curve {curve}")
         return
     for m in members:
@@ -1177,6 +1178,51 @@ def _print_variance_kept(fit) -> None:
                 else "not moved: the last deciding member")
         print(f"  binding {b['member']} (rank {b['whitened_rank']}): kept {f3(b['var_kept'])} at k={b['k_below']} "
               f"in {b['corpus']} fold {b['fold']}; k {b['k_with']} with it, {b['k_without']} without -- {note}")
+
+
+def _print_placement(pl: dict, k: int, *, census: bool = True) -> None:
+    """The placement contract (rule 5.4): k' per gate class, then the fit rows' census."""
+    print(f"  placement contract (rule 5.4, cond <= {pl['cond_max']:g}; gates: {pl.get('gates_source', 'battery')}"
+          + (f" {pl['battery_version']}" if pl.get("battery_version") else "") + ")")
+    cen = (pl.get("census") or {}).get("classes", {}) if census else {}
+    for c in pl["classes"]:
+        share = cen.get(c["name"], {}).get("share")
+        keeps = c.get("keeps") or {}
+        low = sorted((v["var_kept_worst"], m) for m, v in keeps.items() if v and v["var_kept_worst"] is not None)
+        cond = c["cond_at_k_prime_stable"]
+        print(f"  {c['name']:<22} k' {c['k_prime_stable']:>4} of {k} (exists {c['k_prime_exists']:>4}, "
+              f"rank sum {c['rank_sum']:>4}, cond {'n/a' if cond is None else f'{cond:.2f}'})"
+              + (f"  {share:6.1%} of fit rows" if share is not None else "")
+              + (f"  least kept {low[0][1]} {low[0][0]:.3f}" if low else "")
+              + (f"  absent: {', '.join(c['absent'])}" if c["absent"] else ""))
+    und = (pl.get("census") or {}).get("undeclared") or [] if census else []
+    for u in und[:10]:
+        print(f"  UNDECLARED pattern (absent {', '.join(u['absent']) or 'none'}): {u['n_rows']} fit rows, "
+              f"k' {u['k_prime_stable']}")
+    if len(und) > 10:
+        print(f"  ... {len(und) - 10} more undeclared patterns (manifest `placement.census.undeclared`)")
+
+
+def _run_space_placement(args: argparse.Namespace) -> None:
+    from psytwill.placement import STABLE_COND_MAX, placement_contract
+    from psytwill.space import load_fit
+
+    rows = []
+    for path in args.space:
+        fit = load_fit(path)
+        pl = placement_contract(fit.map, fit.k, cond_max=args.cond_max or STABLE_COND_MAX)
+        print(f"psytwill space placement [{fit.block}, k={fit.k}] {path}")
+        _print_placement(pl, fit.k, census=False)
+        for c in pl["classes"]:
+            rows.append({"block": fit.block, "manifest": str(path), "k": fit.k, "class": c["name"],
+                         "gates": "+".join(c["gates"]), "absent": ";".join(c["absent"]),
+                         **{f: c[f] for f in ("rank_sum", "k_prime_exists", "k_prime_stable",
+                                               "cond_at_k_prime_stable", "cond_at_k")}})
+    if args.output:
+        import pandas as pd
+
+        pd.DataFrame(rows).to_csv(args.output, index=False)
+        print(f"  {args.output}")
 
 
 def _verdict(passed: bool | None) -> str:
@@ -2412,6 +2458,14 @@ def build_parser() -> argparse.ArgumentParser:
     lb.add_argument("-o", "--output", required=True,
                     help="labels table (.csv); the column dictionary is written beside it as <stem>.columns.json")
     lb.set_defaults(func=_run_space_labels)
+
+    pc = spsub.add_parser("placement", help="the placement contract (rule 5.4) of fitted blocks, from the fit "
+                                            "alone: k' per gate class (battery gates), no data read")
+    pc.add_argument("--space", nargs="+", required=True, help="block .json manifest(s)")
+    pc.add_argument("--cond-max", type=float, default=None,
+                    help="the stability leg's cond bound (default: rule 5.4's 2.3)")
+    pc.add_argument("-o", "--output", help="one row per (block, class), .csv")
+    pc.set_defaults(func=_run_space_placement)
 
     ck = spsub.add_parser("check", help="the subsumption criterion on any table, no refit")
     _space_common(ck)
