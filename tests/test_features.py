@@ -541,3 +541,33 @@ def test_numeric_looking_stimulus_ids_keep_their_spelling(tmp_path):
     t = pd.read_csv(out, dtype={"stimulus_id": str})
     ids = t.dropna(subset=["stimulus_id"]).groupby("model")["stimulus_id"].unique()
     assert set(ids["minilm"]) == {"001", "002"} and set(ids["clip"]) == {"001"}
+
+
+def test_duplicate_key_refused_when_inputs_parse_a_key_with_different_dtypes(tmp_path):
+    # One input's voice column is all-numeric (parses as int), the other's is
+    # mixed (parses as object): the same key must still be caught.
+    a, b = tmp_path / "a.csv", tmp_path / "b.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.1,0.2\n")
+    b.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.3,0.4\ns02,x,0.5,0.6\n")
+    with pytest.raises(InputError, match="duplicate feature key"):
+        build_features([a, b], tmp_path / "f.csv")
+
+
+def test_voice_keeps_its_spelling(tmp_path):
+    a = tmp_path / "a.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,01,0.1,0.2\ns02,02,0.3,0.4\n")
+    build_features([a], tmp_path / "f.csv")
+    t = pd.read_csv(tmp_path / "f.csv", dtype={"voice": str})
+    assert set(t["voice"]) == {"01", "02"}
+
+
+def test_ids_that_look_like_missing_values_keep_their_spelling(tmp_path):
+    a = tmp_path / "a.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\nnull,NA,0.1,0.2\nNone,v1,0.3,0.4\n"
+                 "nan,v1,0.5,0.6\n,v1,0.7,0.8\n")
+    build_features([a], tmp_path / "f.parquet")
+    t = pd.read_parquet(tmp_path / "f.parquet")
+    assert set(t["stimulus_id"].dropna()) == {"null", "None", "nan"}
+    assert t["stimulus_id"].isna().sum() == 2  # the blank cell is a missing id, not the text "nan"
+    assert set(t["voice"].dropna()) == {"NA", "v1"}
+
