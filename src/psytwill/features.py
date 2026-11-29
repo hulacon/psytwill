@@ -339,6 +339,18 @@ def _assert_framing(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None if first is None else dict(first[0])
 
 
+def _table_meta(meta_path: Path) -> dict[str, Any]:
+    """A features table's sidecar, refused when it declares a schema major this
+    psytwill does not write (its fields could mean something else)."""
+    meta = json.loads(meta_path.read_text())
+    version = meta.get("schema_version")
+    major = FEATURES_SCHEMA_VERSION.split(".", 1)[0]
+    if version is not None and str(version).split(".", 1)[0] != major:
+        raise InputError(f"{meta_path} declares features schema_version {version!r}; this psytwill "
+                         f"reads major version {major} only. Upgrade psytwill or rebuild the table.")
+    return meta
+
+
 def group_framing(table: str | Path) -> dict[str, Any] | None | str:
     """The framing rule a features table's video inputs share (``input_framing``).
 
@@ -350,7 +362,7 @@ def group_framing(table: str | Path) -> dict[str, Any] | None | str:
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         return "unknown"
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     if "input_framing" in meta:
         return meta["input_framing"]
     if not any(e.get("extractor") == "viz2psy" for e in meta.get("inputs", [])):
@@ -400,7 +412,7 @@ def group_nulls(table: str | Path) -> dict[str, Any]:
         warnings.warn(f"{table} has no sidecar ({meta_path}); its models declare no `nulls`.",
                       stacklevel=2)
         return {}
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     if "model_nulls" in meta:
         return dict(meta["model_nulls"])
     return {m: None for m in meta.get("models", [])}
@@ -413,7 +425,7 @@ def group_window_sec(table: str | Path) -> dict[str, set[float]]:
     if not meta_path.exists():
         return {}
     out: dict[str, set[float]] = {}
-    for entry in json.loads(meta_path.read_text()).get("inputs", []):
+    for entry in _table_meta(meta_path).get("inputs", []):
         for model, info in (entry.get("models") or {}).items():
             if isinstance(info, dict) and info.get("window_sec") is not None:
                 out.setdefault(model, set()).add(float(info["window_sec"]))
@@ -431,7 +443,7 @@ def group_labels(table: str | Path) -> tuple[dict[str, dict | None], dict[str, d
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         return {}, {}
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     if "model_labels" in meta:
         return dict(meta["model_labels"]), dict(meta.get("model_labels_from") or {})
     return {m: None for m in meta.get("models", [])}, {}
@@ -444,7 +456,7 @@ def group_checkpoints(table: str | Path) -> dict[str, str]:
     if not meta_path.exists():
         return {}
     out: dict[str, str] = {}
-    for entry in json.loads(meta_path.read_text()).get("inputs", []):
+    for entry in _table_meta(meta_path).get("inputs", []):
         for model, info in (entry.get("models") or {}).items():
             if isinstance(info, dict) and info.get("checkpoint"):
                 out.setdefault(model, info["checkpoint"])
@@ -477,7 +489,7 @@ def refresh_group_labels(table: str | Path) -> dict[str, dict | None]:
     model disagree on a structural label.
     """
     meta_path = Path(table).with_suffix(".meta.json")
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     entries = meta.get("inputs", [])
     # per-input fields can change while the kept block does not (an older
     # input's labels), so they are part of what decides a rewrite
@@ -531,7 +543,7 @@ def refresh_group_nulls(table: str | Path) -> dict[str, Any]:
     is gone or two inputs of one model disagree.
     """
     meta_path = Path(table).with_suffix(".meta.json")
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     entries = meta.get("inputs", [])
     for entry in entries:
         side = load_sidecar(entry["path"])
@@ -832,8 +844,7 @@ def build_features(
     }
     meta["model_labels"], meta["model_labels_from"] = _consolidated_labels(held_labels)
     meta_path = output.with_suffix(".meta.json")
-    with open(meta_path, "w") as f:
-        json.dump(meta, f, indent=2)
+    _write_meta(meta_path, meta)
 
     return {
         "output": str(output),

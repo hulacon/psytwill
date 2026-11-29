@@ -613,3 +613,41 @@ def test_a_boolean_column_with_a_gap_stays_numeric(tmp_path):
     assert flag["value_str"].isna().all()
     assert flag.loc["s01", "value"] == 1.0 and flag.loc["s03", "value"] == 0.0
     assert np.isnan(flag.loc["s02", "value"])
+
+
+def test_a_failed_sidecar_write_keeps_the_previous_sidecar_whole(tmp_path, monkeypatch):
+    import psytwill.features as features
+
+    out = tmp_path / "f.csv"
+    build_features([image_fixture(tmp_path)], out)
+    before = out.with_suffix(".meta.json").read_text()
+
+    dump, dumps = json.dump, json.dumps
+
+    def failing(real):
+        def wrapped(obj, *a, **kw):
+            if isinstance(obj, dict) and obj.get("table") == "features":
+                raise OSError("disk full")  # only the table's own sidecar
+            return real(obj, *a, **kw)
+        return wrapped
+
+    monkeypatch.setattr(features.json, "dump", failing(dump))
+    monkeypatch.setattr(features.json, "dumps", failing(dumps))
+    with pytest.raises(OSError):
+        build_features([image_fixture(tmp_path)], out)
+    assert out.with_suffix(".meta.json").read_text() == before
+
+
+@pytest.mark.parametrize("reader", ["group_nulls", "group_labels", "group_checkpoints", "group_window_sec",
+                                    "group_framing", "refresh_group_nulls", "refresh_group_labels"])
+def test_a_table_of_a_newer_schema_major_is_refused(tmp_path, reader):
+    import psytwill.features as features
+
+    out = tmp_path / "f.csv"
+    build_features([image_fixture(tmp_path)], out)
+    side = out.with_suffix(".meta.json")
+    meta = json.loads(side.read_text())
+    meta["schema_version"] = "2.0"
+    side.write_text(json.dumps(meta))
+    with pytest.raises(InputError, match="schema_version"):
+        getattr(features, reader)(out)
