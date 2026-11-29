@@ -48,6 +48,9 @@ from psytwill.store import SpaceMatrix
 
 SEGMENTS_SUFFIX = "_segments.csv"
 SEGMENT_COLUMNS = ("onset", "offset", "group")
+#: unit ids and group names are text: only these spellings are missing, so
+#: a name such as "NA" or "null" stays a name
+_ID_READ = {"dtype": str, "keep_default_na": False, "na_values": ["", "n/a"]}
 
 
 def _sha256(path: Path) -> str:
@@ -67,7 +70,7 @@ def _unit_files(segments_dir: Path) -> dict[str, Path]:
     """``{stimulus_id: file}`` over a directory's ``*_segments.csv`` (each names its unit)."""
     out = {}
     for p in sorted(segments_dir.glob(f"*{SEGMENTS_SUFFIX}")):
-        ids = pd.read_csv(p, usecols=["stimulus_id"], dtype=str)["stimulus_id"].unique()
+        ids = pd.read_csv(p, usecols=["stimulus_id"], **_ID_READ)["stimulus_id"].unique()
         if len(ids) != 1:
             raise InputError(f"{p}: a segments table describes one unit, found stimulus_id {list(ids)[:3]}")
         if ids[0] in out:
@@ -95,6 +98,20 @@ def segments_record(segments_dir: str | Path, stimulus_ids: Iterable[str]) -> di
     return {"dir": str(d), "files": files}
 
 
+def _features_meta(meta_path: Path) -> dict:
+    """A features table's sidecar, refused when it declares a schema major this
+    psytwill does not write (its fields could mean something else)."""
+    from psytwill.features import FEATURES_SCHEMA_VERSION
+
+    meta = json.loads(meta_path.read_text())
+    version = meta.get("schema_version")
+    major = FEATURES_SCHEMA_VERSION.split(".", 1)[0]
+    if version is not None and str(version).split(".", 1)[0] != major:
+        raise InputError(f"{meta_path} declares features schema_version {version!r}; this psytwill "
+                         f"reads major version {major} only. Upgrade psytwill or rebuild the table.")
+    return meta
+
+
 def table_segments(table: str | Path) -> dict[str, pd.DataFrame]:
     """``{stimulus_id: segments}`` recorded by a features table (empty when none).
 
@@ -105,7 +122,7 @@ def table_segments(table: str | Path) -> dict[str, pd.DataFrame]:
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         return {}
-    rec = json.loads(meta_path.read_text()).get("segments")
+    rec = _features_meta(meta_path).get("segments")
     if not rec:
         return {}
     out = {}
@@ -119,6 +136,8 @@ def table_segments(table: str | Path) -> dict[str, pd.DataFrame]:
                              "the unit, or re-record with `psytwill features --refresh-segments` if the "
                              "layout is known to be unchanged.")
         df = pd.read_csv(p, dtype={"group": str})
+        if "group" in df.columns:
+            df["group"] = pd.read_csv(p, usecols=["group"], **_ID_READ)["group"]
         missing = [c for c in SEGMENT_COLUMNS if c not in df.columns]
         if missing:
             raise InputError(f"{p} lacks column(s) {missing}")
@@ -249,8 +268,9 @@ def shift_columns(space: SpaceMatrix, shifts: Mapping[str, dict], hop: float,
     value to show: a shifted column with no source row (the first w/2 of a
     clip) or whose source row was item-masked. The cells there are NaN, and
     the caller makes the member absent on those rows; nothing is filled.
+    A mask on a column the space does not hold makes no row absent.
     """
-    masks = masks or {}
+    masks = {c: m for c, m in (masks or {}).items() if c in set(space.features)}
     if not shifts:
         none = np.zeros(space.n, dtype=bool)
         for m in masks.values():
@@ -267,14 +287,15 @@ def shift_columns(space: SpaceMatrix, shifts: Mapping[str, dict], hop: float,
             continue
         j = col_of[col]
         k = int(round(sh["shift_sec"] / hop))
-        src = np.array([index.get((s, kk - k), -1) for s, kk in zip(sid, step)])
+        src = np.array([index.get((s, kk - k), -1) for s, kk in zip(sid, step)], dtype=np.int64)
         have = src >= 0
         new = np.full(space.n, np.nan)
         new[have] = space.X[src[have], j]
-        X[:, j] = new
         bad = ~have
         if col in masks:
             bad[have] |= masks[col][src[have]]
+        new[bad] = np.nan
+        X[:, j] = new
         absent |= bad
     for col, m in masks.items():
         if col not in shifts:
@@ -290,7 +311,8 @@ def read_absent(space: SpaceMatrix, columns: Mapping[str, Mapping] | None,
     Returns ``(space, absent rows, record)``. ``record`` notes the shifts and
     how many rows each step made the member absent from.
     """
-    windows = numeric_windows(columns)
+    have = set(space.features)
+    windows = {c: w for c, w in numeric_windows(columns).items() if c in have}
     masks = item_masks(space, windows, segments, hop)
     shifts = causal_shifts(windows, hop) if causal else {}
     out, absent = shift_columns(space, shifts, hop, masks)
@@ -323,7 +345,7 @@ def record_table_segments(table: str | Path, segments_dir: str | Path) -> dict:
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         raise InputError(f"{table} has no sidecar ({meta_path}); build it with `psytwill features` first")
-    meta = json.loads(meta_path.read_text())
+    meta = _features_meta(meta_path)
     rec = segments_record(segments_dir, distinct_values(table, "stimulus_id"))
     if meta.get("segments") != rec:
         meta["segments"] = rec

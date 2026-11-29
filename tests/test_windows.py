@@ -182,6 +182,32 @@ def test_segments_are_recorded_and_checked(tmp_path):
         record_table_segments(table, tmp_path)
 
 
+def test_a_table_of_a_newer_schema_major_is_refused(tmp_path):
+    table, inputs = _packed_table(tmp_path)
+    record_table_segments(table, inputs)
+    side = table.with_suffix(".meta.json")
+    side.write_text(json.dumps({**json.loads(side.read_text()), "schema_version": "2.0"}))
+    before = side.read_text()
+    with pytest.raises(InputError, match="schema_version"):
+        table_segments(table)
+    with pytest.raises(InputError, match="schema_version"):
+        record_table_segments(table, inputs)
+    assert side.read_text() == before  # the refresh rewrites nothing
+
+
+def test_segment_ids_and_groups_that_look_like_missing_values_are_kept(tmp_path):
+    from psytwill.windows import segments_record
+
+    table, inputs = _packed_table(tmp_path)
+    (inputs / "unit-003_segments.csv").write_text(
+        "stimulus_id,onset,offset,group\nNA,0,9.5,NA\nNA,10,19.5,null\n")
+    rec = segments_record(inputs, ["NA"])
+    assert list(rec["files"]) == ["NA"]
+    meta = json.loads(table.with_suffix(".meta.json").read_text())
+    table.with_suffix(".meta.json").write_text(json.dumps({**meta, "segments": rec}))
+    assert list(table_segments(table)["NA"]["group"]) == ["NA", "null"]
+
+
 def test_fit_masks_items_and_projection_reads_causally(tmp_path, capsys):
     table, inputs = _packed_table(tmp_path)
     assert main(["features", str(table), "--refresh-segments", str(inputs)]) == 0
@@ -253,3 +279,30 @@ def test_fit_records_declarations(tmp_path):
     assert main(["space", "fit", "--like", str(out / "T.json"), "--no-criterion", "-o", str(out),
                  "--stem", "T2"]) == 0
     assert json.loads((out / "T2.json").read_text())["declarations"] == []  # --like does not carry them
+
+
+def test_shift_columns_on_an_empty_space():
+    sp = SpaceMatrix(name="a", labels=[], X=np.zeros((0, 1)), features=["a_00"])
+    out, absent = shift_columns(sp, causal_shifts({"a_00": (4.0, "centred")}, HOP), HOP)
+    assert out.X.shape == (0, 1) and absent.shape == (0,)
+
+
+def test_a_mask_on_a_column_the_space_lacks_makes_no_row_absent():
+    sp = _space()
+    masks = item_masks(sp.__class__(name="a", labels=sp.labels, X=sp.X, features=["gone"]),
+                       {"gone": (4.0, "centred")}, {"u00": SEG}, HOP)
+    assert masks["gone"].any()
+    for shifts in ({}, causal_shifts({"a_00": (4.0, "centred")}, HOP)):
+        _, absent = shift_columns(sp, shifts, HOP, masks)
+        assert not absent[4:].any()
+    cols = {"gone": {**LAB, "window_sec": 4.0, "window_align": "centred"}}
+    _, absent, rec = read_absent(sp, cols, {"u00": SEG}, HOP)
+    assert not absent.any() and rec["item_masked_rows"] == 0
+
+
+def test_masked_source_cells_are_nan_after_the_shift():
+    sp = _space()
+    cols = {"a_00": {**LAB, "window_sec": 4.0, "window_align": "centred"}}
+    out, absent, _ = read_absent(sp, cols, {"u00": SEG}, HOP, causal=True)
+    assert np.isnan(out.X[absent, 0]).all()
+    assert not np.isnan(out.X[~absent, 0]).any()

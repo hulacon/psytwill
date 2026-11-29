@@ -560,6 +560,31 @@ class TestCarry:
         with pytest.raises(SystemExit, match="restaged_from"):
             self._carry()
 
+    def test_a_transcript_row_at_a_boundary_is_staged_and_carried_once(self, tmp_path, monkeypatch):
+        # a row starting just below the end of the first recording, within the
+        # onset tolerance: stage and carry must agree on which recording (if
+        # any) holds it, or carry's row-for-row check stops
+        old = _packed_root(tmp_path, monkeypatch, self.ITEMS)
+        probe = _restage_args(tmp_path, old, new="probe")
+        stage.write_manifest("fma", stage.restage("fma", probe), probe)
+        m = list(csv.DictReader(open(tmp_path / "probe" / "durable" / "fma" / "inputs" / stage.RECORDING_MAP)))
+        first = next(r for r in m if r["new_unit"] == "x-a")
+        hi = float(first["shift_sec"]) + float(first["duration_sec"])
+        tr = old / "durable" / "fma" / "inputs" / "x-000_transcript.csv"
+        tr.write_text(tr.read_text() + f"ext-fma-x-000,word edge,{hi - 5e-7!r},{hi + 0.2!r}\n")
+        _packed_features(old)
+        args = _restage_args(tmp_path, old)
+        stage.write_manifest("fma", stage.restage("fma", args), args)
+        new = tmp_path / "new" / "durable"
+        monkeypatch.setattr(extract, "ROOTS", argparse.Namespace(durable=new), raising=False)
+        inputs = new / "fma" / "inputs"
+        texts = {u: [r["text"] for r in csv.DictReader(open(inputs / f"{u}_transcript.csv"))]
+                 for u in ("x-a", "x-b")}
+        assert float(first["shift_sec"]) + float(first["duration_sec"]) < float(
+            next(r for r in m if r["new_unit"] == "x-b")["shift_sec"])  # a gap between them
+        assert not any("word edge" in t for t in texts.values())  # no recording holds it, as in carry
+        assert self._carry() == 0
+
     def test_carried_text_must_match_the_restaged_transcript(self, tmp_path, monkeypatch):
         old, new = self._setup(tmp_path, monkeypatch)
         (new / "inputs" / "x-b_transcript.csv").write_text("stimulus_id,text,onset,offset\n")

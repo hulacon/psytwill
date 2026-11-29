@@ -96,6 +96,13 @@ _CONSUMED = {
     "stimulus_id", "stim_file",
 }
 
+#: The missing-value spellings of a BIDS table (BIDS writes ``n/a``). Read
+#: only these as missing in identity columns: pandas' default list would turn
+#: words such as "none", "null" or "NA" into missing references.
+_NA_VALUES = ["", "n/a"]
+#: events columns read as identity strings, with only ``_NA_VALUES`` missing.
+_ID_COLUMNS = ("word", "voice", "movie_name", "stimulus_id", "stim_file")
+
 _ENTITY_RE = re.compile(
     r"sub-(?P<subject>[^_]+)_ses-(?P<session>[^_]+)_task-(?P<task>[^_]+)"
     r"(?:_run-(?P<run>[^_]+))?_events\.tsv$"
@@ -127,13 +134,14 @@ class Registry:
                 "build_stimulus_registry.py; point --registry at that directory."
             )
         reg = cls(path=path)
-        shared = pd.read_csv(path / REGISTRY_TABLES["shared1000"], sep="\t", dtype=str)
+        read = {"sep": "\t", "dtype": str, "keep_default_na": False, "na_values": _NA_VALUES}
+        shared = pd.read_csv(path / REGISTRY_TABLES["shared1000"], **read)
         _require(shared, ["stimulus_id", "mmmId"], REGISTRY_TABLES["shared1000"])
         reg.by_mmm_id = {int(m): s for m, s in zip(shared["mmmId"], shared["stimulus_id"])}
-        twp = pd.read_csv(path / REGISTRY_TABLES["twp1000"], sep="\t", dtype=str)
+        twp = pd.read_csv(path / REGISTRY_TABLES["twp1000"], **read)
         _require(twp, ["stimulus_id"], REGISTRY_TABLES["twp1000"])
         reg.words = set(twp["stimulus_id"])
-        movies = pd.read_csv(path / REGISTRY_TABLES["movies"], sep="\t", dtype=str).fillna("")
+        movies = pd.read_csv(path / REGISTRY_TABLES["movies"], **read).fillna("")
         _require(movies, ["stimulus_id", "movie_name"], REGISTRY_TABLES["movies"])
         for _, row in movies.iterrows():
             names = [row["movie_name"]] + [
@@ -156,7 +164,11 @@ class Registry:
             raw = row.get("mmmId")
             if _isna(raw):
                 raise KeyError("image trial without an mmmId")
-            sid = self.by_mmm_id.get(int(float(raw)))
+            try:
+                mmm = int(float(raw))
+            except (TypeError, ValueError):
+                raise KeyError(f"mmmId {raw!r} is not a number") from None
+            sid = self.by_mmm_id.get(mmm)
             if sid is None:
                 raise KeyError(f"mmmId {int(float(raw))} not in shared1000.tsv")
             return sid, None
@@ -187,11 +199,9 @@ def _require(df: pd.DataFrame, cols: list[str], name: str) -> None:
 
 
 def _isna(v: Any) -> bool:
-    if v is None:
+    if v is None or (pd.api.types.is_scalar(v) and pd.isna(v)):
         return True
-    if isinstance(v, float) and np.isnan(v):
-        return True
-    return str(v).strip().lower() in {"", "n/a", "nan", "none"}
+    return str(v).strip().lower() in {"", "n/a"}
 
 
 # --------------------------------------------------------------------------
@@ -226,7 +236,8 @@ def parse_entities(path: str | Path) -> dict[str, Optional[str]]:
 
 def _stimulus_set_for(row: pd.Series) -> Optional[str]:
     tt = row.get("trial_type")
-    if not _isna(tt):
+    # a trial_type spelled "none" or "nan" names no type (it is not an id)
+    if not _isna(tt) and str(tt).strip().lower() not in {"none", "nan"}:
         return STIMULUS_TRIAL_TYPES.get(str(tt))
     # No trial_type: fall back to which reference the row carries.
     if not _isna(row.get("movie_name")):
@@ -249,8 +260,9 @@ def read_events(
     whose trial type names a registry set is an error without a registry —
     not a silent non-stimulus row.
 
-    Order is (session, run, onset, file row). Session and run sort as
-    integers when they are digits, so ``ses-10`` follows ``ses-09``.
+    Order is (subject, session, run, onset, file row). Subject, session and
+    run sort as integers when they are digits, so ``ses-10`` follows
+    ``ses-09``; each subject's presentations are one block.
 
     Two files that share a session and run number but not a task (TB
     encoding and retrieval are numbered independently) interleave by onset
@@ -275,11 +287,13 @@ def read_events(
                     f"name stem {ents['task']!r}, so they would share one clock; "
                     "rename them apart (or use BIDS names)."
                 )
-        ev = pd.read_csv(
-            p, sep="\t", na_values=["n/a"],
-            dtype={"word": str, "voice": str, "movie_name": str,
-                   "stimulus_id": str, "stim_file": str},
-        )
+        ev = pd.read_csv(p, sep="\t", na_values=["n/a"])
+        ids = [c for c in _ID_COLUMNS if c in ev.columns]
+        if ids:
+            raw = pd.read_csv(p, sep="\t", usecols=ids, dtype=str,
+                              keep_default_na=False, na_values=_NA_VALUES)
+            for c in ids:
+                ev[c] = raw[c].astype(object).where(raw[c].notna(), None)
         for col in ("onset", "duration"):
             if col not in ev.columns:
                 raise InputError(f"{p.name} lacks required BIDS column {col!r}")
@@ -343,10 +357,11 @@ def read_events(
     if not frames:
         raise InputError("no events files given")
     tl = pd.concat(frames, ignore_index=True)
+    tl["_sub_sort"] = tl["subject"].map(_sortable)
     tl["_ses_sort"] = tl["session"].map(_sortable)
     tl["_run_sort"] = tl["run"].map(_sortable)
-    tl = tl.sort_values(["_ses_sort", "_run_sort", "onset", "_file_order"], kind="stable")
-    tl = tl.drop(columns=["_ses_sort", "_run_sort", "_file_order"]).reset_index(drop=True)
+    tl = tl.sort_values(["_sub_sort", "_ses_sort", "_run_sort", "onset", "_file_order"], kind="stable")
+    tl = tl.drop(columns=["_sub_sort", "_ses_sort", "_run_sort", "_file_order"]).reset_index(drop=True)
     tl["row_idx"] = np.arange(len(tl))
     tl["is_stimulus"] = tl["stimulus_id"].notna()
     return tl
@@ -366,14 +381,19 @@ def _sortable(v: Any) -> tuple[int, Any]:
 def add_lags(tl: pd.DataFrame) -> pd.DataFrame:
     """``presentation_idx``, ``n_prior``, ``lag_trials``, ``lag_seconds``, ``prev_*``.
 
-    Identity is ``stimulus_id`` alone: the same word in another voice is the
-    same item. ``lag_trials`` counts stimulus presentations (rows with an id)
-    between the two showings, across everything given. ``lag_seconds`` is the
-    onset difference when the previous showing was in the same scan (same
-    session, task and run), else NaN — onsets in different scans share no
-    clock, and two tasks' ``run-01`` files are two scans.
+    Identity is ``stimulus_id`` alone, within one subject: the same word in
+    another voice is the same item, and another subject's showing is not a
+    prior presentation. ``lag_trials`` counts stimulus presentations (rows
+    with an id) between the two showings, across everything given for that
+    subject. ``lag_seconds`` is the onset difference when the previous showing
+    was in the same scan (same subject, session, task and run), else NaN —
+    onsets in different scans share no clock, and two tasks' ``run-01`` files
+    are two scans.
     """
     tl = tl.copy()
+    sids, subs = tl["stimulus_id"].to_numpy(), tl["subject"].to_numpy()
+    sess, tasks, runs = tl["session"].to_numpy(), tl["task"].to_numpy(), tl["run"].to_numpy()
+    onsets = tl["onset"].to_numpy()
     stim = tl["is_stimulus"].to_numpy()
     pres_idx = np.full(len(tl), np.nan)
     pres_idx[stim] = np.arange(int(stim.sum()))
@@ -385,28 +405,21 @@ def add_lags(tl: pd.DataFrame) -> pd.DataFrame:
     prev_ses: list[Optional[str]] = [None] * len(tl)
     prev_task: list[Optional[str]] = [None] * len(tl)
     prev_run: list[Optional[str]] = [None] * len(tl)
-    last: dict[str, tuple[int, float, str, str, Optional[str], int]] = {}
-    count: dict[str, int] = {}
+    last: dict[tuple, tuple[int, float, str, str, Optional[str], int]] = {}
+    count: dict[tuple, int] = {}
     for i in np.flatnonzero(stim):
-        sid = tl.at[i, "stimulus_id"]
+        sid = (subs[i], sids[i])
         n_prior[i] = count.get(sid, 0)
         if sid in last:
             p_idx, p_onset, p_ses, p_task, p_run, _ = last[sid]
             lag_trials[i] = pres_idx[i] - p_idx
-            same_scan = (
-                p_ses == tl.at[i, "session"]
-                and p_task == tl.at[i, "task"]
-                and p_run == tl.at[i, "run"]
-            )
+            same_scan = p_ses == sess[i] and p_task == tasks[i] and p_run == runs[i]
             if same_scan:
-                lag_seconds[i] = float(tl.at[i, "onset"]) - p_onset
+                lag_seconds[i] = float(onsets[i]) - p_onset
             prev_ses[i] = p_ses
             prev_task[i] = p_task
             prev_run[i] = p_run
-        last[sid] = (
-            pres_idx[i], float(tl.at[i, "onset"]),
-            tl.at[i, "session"], tl.at[i, "task"], tl.at[i, "run"], i,
-        )
+        last[sid] = (pres_idx[i], float(onsets[i]), sess[i], tasks[i], runs[i], i)
         count[sid] = count.get(sid, 0) + 1
     tl["n_prior"] = n_prior
     tl["lag_trials"] = lag_trials
@@ -431,7 +444,15 @@ def load_item_features(
     if p.suffix == ".parquet":
         long = pd.read_parquet(p)
     else:
+        # values and times parse with pandas' defaults ("NaN" is missing);
+        # the id columns are re-read so an id such as "NA" stays a key
         long = pd.read_csv(p, dtype={"stimulus_id": str, "voice": str})
+        ids = [c for c in ("stimulus_id", "voice") if c in long.columns]
+        if ids:
+            raw = pd.read_csv(p, usecols=ids, dtype=str,
+                              keep_default_na=False, na_values=_NA_VALUES)
+            for c in ids:
+                long[c] = raw[c]
     need = {"stimulus_id", "model", "feature", "value"}
     if not need <= set(long.columns):
         raise InputError(
@@ -498,7 +519,7 @@ def add_context_distance(tl: pd.DataFrame, model: str, cols: Sequence[str], k: i
     """Cosine distance from each item to the mean of the preceding *k* items.
 
     Context is the preceding *k* stimulus presentations **in the same scan
-    (session, task and run)** that carry this model's features; the first
+    (subject, session, task and run)** that carry this model's features; the first
     item of a scan has no context and gets NaN. Column: ``ctx_{model}_k{k}_cosdist``.
     """
     if k < 1:
@@ -509,10 +530,12 @@ def add_context_distance(tl: pd.DataFrame, model: str, cols: Sequence[str], k: i
     name = f"ctx_{model}_k{k}_cosdist"
     out = np.full(len(tl), np.nan)
     X = tl[list(cols)].to_numpy(dtype=float)
-    for _, idx in tl.groupby(["session", "task", "run"], sort=False, dropna=False).indices.items():
+    stim = tl["is_stimulus"].to_numpy()
+    scans = tl.groupby(["subject", "session", "task", "run"], sort=False, dropna=False)
+    for idx in scans.indices.values():
         history: list[np.ndarray] = []
         for i in idx:
-            if not tl.at[i, "is_stimulus"]:
+            if not stim[i]:
                 continue
             x = X[i]
             if np.isnan(x).any():
@@ -549,6 +572,7 @@ def build_timeline(
     tl = add_lags(read_events(events, registry))
 
     model_cols: dict[str, list[str]] = {}
+    ctx_cols: list[str] = []
     if features is not None:
         wide, model_cols = load_item_features(features, models)
         tl = attach_features(tl, wide)
@@ -561,15 +585,15 @@ def build_timeline(
                 f"{sorted(model_cols)}"
             )
         tl = add_context_distance(tl, context_model, model_cols[context_model], context_k)
+        ctx_cols = [f"ctx_{context_model}_k{context_k}_cosdist"]
 
     # Fixed columns first, passthrough after, feature columns last.
     passthrough = [
         c for c in tl.columns
         if c not in TIMELINE_COLUMNS and c not in _CONSUMED
-        and not any(c in v for v in model_cols.values()) and not c.startswith("ctx_")
+        and not any(c in v for v in model_cols.values()) and c not in ctx_cols
     ]
     feature_cols = [c for v in model_cols.values() for c in v if c in tl.columns]
-    ctx_cols = [c for c in tl.columns if c.startswith("ctx_")]
     tl = tl[TIMELINE_COLUMNS + passthrough + feature_cols + ctx_cols]
 
     output = Path(output)

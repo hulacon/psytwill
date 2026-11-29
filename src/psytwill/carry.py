@@ -68,12 +68,18 @@ class Piece:
         return self.shift + self.duration
 
     def inside(self, onset: float) -> bool:
-        """Does a row starting at ``onset`` (old seconds) belong to this recording?"""
-        return self.shift - EPS <= onset < self.hi
+        """Does a row starting at ``onset`` (old seconds) belong to this recording?
+
+        The tolerance moves both ends down by ``EPS``, so a row within ``EPS``
+        of a boundary between adjacent recordings belongs to the later one only.
+        """
+        return self.shift - EPS <= onset < self.hi - EPS
 
 
 def fmt_time(x: float) -> str:
     """A re-timed value: shortest repr after rounding away the subtraction's noise."""
+    if -EPS <= x < 0:
+        x = 0.0  # a row inside the onset tolerance starts at the recording's start
     v = round(x, 6)
     return repr(v + 0.0)  # -0.0 -> 0.0
 
@@ -183,7 +189,7 @@ def slice_text(chunks: Sequence[Row], words: Sequence[Row], piece: Piece
     out_w, smap = [], {}
     sentence_chunk: dict[str, str] = {}
     for w in words:
-        s = w.get("sentence_idx")
+        s = w.get("sentence_idx") or None  # an empty cell is no sentence
         if s is not None:
             if sentence_chunk.setdefault(s, w["chunk_idx"]) != w["chunk_idx"]:
                 raise ValueError(f"sentence {s} spans chunks {sentence_chunk[s]} and {w['chunk_idx']}")
@@ -227,8 +233,11 @@ def slice_family(sidecar: Mapping[str, Any], rows: Mapping[str, Sequence[Row]], 
 
 def _rewrite_strings(obj: Any, mapping: Mapping[str, str]) -> Any:
     if isinstance(obj, str):
-        for old, new in mapping.items():
-            if obj == old or obj.startswith(old.rstrip("/") + "/"):
+        # path prefixes without a trailing separator, the longest first
+        pairs = sorted(((o.rstrip("/"), n.rstrip("/")) for o, n in mapping.items() if o.rstrip("/")),
+                       key=lambda p: -len(p[0]))
+        for old, new in pairs:
+            if obj == old or obj.startswith(old + "/"):
                 return new + obj[len(old):]
         return obj
     if isinstance(obj, list):
@@ -287,4 +296,4 @@ def _recount(out: dict, tables: Mapping[str, Sequence[Row]], packed: list[str]) 
         inp["n_words"] = len(tables["words"])
         inp["n_chunks"] = len(tables["chunks"])
         if "n_sentences" in inp:
-            inp["n_sentences"] = len({r.get("sentence_idx") for r in tables["words"]})
+            inp["n_sentences"] = len({r["sentence_idx"] for r in tables["words"] if r.get("sentence_idx")})

@@ -241,7 +241,7 @@ def test_sidecar_carries_contract(composed, visual_store):
     assert meta["schema_version"] == COMPOSE_SCHEMA_VERSION
     assert meta["table"] == "composed"
     assert meta["grid"] == {"window": W, "stamp": "start", "fill": "full",
-                            "min_coverage": 0.5}
+                            "min_coverage": 0.5, "contested_bins": 0}
     assert meta["models"]["clip"]["checkpoint"] == "ViT-test/ckpt"
     assert meta["models"]["clip"]["comparable"] is None
     assert meta["runs"][SLUG]["n_presentations"] == 4
@@ -693,3 +693,209 @@ def test_an_unreadable_store_sidecar_is_an_error(tmp_path):
     (tmp_path / "s.meta.json").write_text('{"inputs": [')
     with pytest.raises(InputError, match="sidecar"):
         store_checkpoints(p)
+
+
+def test_gridded_coverage_is_judged_per_model(tmp_path):
+    # one store, two gridded models: "long" has a well-covered bin, "short"
+    # only a frame landing on a 20 %-covered one; short's best bin must
+    # survive on its own merit
+    rows = [{"stimulus_id": "A", "time": t, "model": "long", "feature": "long_000",
+             "value": 1.0, "modality": "audio", "extractor": "aud2psy"} for t in (0.25, 0.75)]
+    rows.append({"stimulus_id": "A", "time": 0.75, "model": "short", "feature": "short_000",
+                 "value": 2.0, "modality": "audio", "extractor": "aud2psy"})
+    store = _store(tmp_path / "aud.parquet", rows)
+    ev = _events(tmp_path / "sub-01_ses-09_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 0.6, "stimulus_id": "A"}])
+    build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
+    t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
+    assert set(t["model"]) == {"long", "short"}
+
+
+@pytest.mark.parametrize("dur", ["n/a", "-1.0", "inf"])
+def test_a_presentation_without_a_usable_duration_is_refused(visual_store, tmp_path, dur):
+    ev = tmp_path / "sub-01_ses-10_task-T_run-01_events.tsv"
+    ev.write_text(f"onset\tduration\tstimulus_id\n0.0\t1.0\timgA\n2.0\t{dur}\timgB\n")
+    with pytest.raises(InputError, match="duration"):
+        read_runs([ev], None)
+
+
+def test_a_zero_duration_presentation_is_kept_and_counted(tmp_path):
+    # an impulse event (duration 0, legal in BIDS) beside a positive-duration
+    # showing of the same id: read, covering no bin, and counted per run
+    ev = tmp_path / "sub-01_ses-10_task-T_run-01_events.tsv"
+    ev.write_text("onset\tduration\tstimulus_id\n10.0\t0.0\tclip-a\n20.0\t30.0\tclip-a\n")
+    pres, runs = read_runs([ev], None)
+    assert len(pres) == 2
+    (info,) = runs.values()
+    assert info["n_presentations"] == 2 and info["n_zero_duration"] == 1
+    rows = [{"stimulus_id": "clip-a", "time": t, "model": "m", "feature": "m_000",
+             "value": 1.0, "modality": "audio", "extractor": "aud2psy"} for t in (0.25, 0.75)]
+    store = _store(tmp_path / "aud.parquet", rows)
+    build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
+    feat = tmp_path / "out" / "features"
+    t = pd.read_parquet(feat / "movies_audio_frames_features.parquet")
+    assert len(t) and (t["time"] >= 20.0).all()  # the impulse row covers no bin
+    meta = json.loads((feat / "movies_audio_frames_features.meta.json").read_text())
+    assert meta["runs"][next(iter(runs))]["n_zero_duration"] == 1
+
+
+def test_an_edit_that_keeps_the_size_recomposes(img_events, visual_store, tmp_path):
+    import os
+
+    out = tmp_path / "same_size_root"
+    build_composed([img_events], [visual_store], out, window=W)
+    text = img_events.read_text()
+    edited = text.replace("13.0", "15.0")
+    assert edited != text and len(edited) == len(text)
+    st = img_events.stat()
+    img_events.write_text(edited)
+    os.utime(img_events, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    assert "up_to_date" not in build_composed([img_events], [visual_store], out, window=W)
+
+
+def test_grid_stamp_refuses_a_mix_of_starts_and_centers():
+    from psytwill.compose import grid_stamp
+    with pytest.raises(InputError, match="neither on bin starts"):
+        grid_stamp(np.array([0.0, 0.25]), W)
+
+
+def test_a_presentation_in_a_voice_no_store_holds_is_unmatched(tmp_path):
+    rows = [{"stimulus_id": "cabin", "voice": "nova", "time": 0.25, "model": "loudness",
+             "feature": "loudness_rms", "value": 1.0, "modality": "audio", "extractor": "aud2psy"}]
+    store = _store(tmp_path / "aud.parquet", rows)
+    ev = _events(tmp_path / "sub-01_ses-11_task-T_run-01_events.tsv", [
+        {"onset": 0.0, "duration": 0.5, "stimulus_id": "cabin", "voice": "nova"},
+        {"onset": 2.0, "duration": 0.5, "stimulus_id": "cabin", "voice": "echo"}])
+    with pytest.raises(InputError, match="cabin"):
+        build_composed([ev], [store], tmp_path / "out", window=W)
+
+
+def test_family_name_with_a_trailing_newline_is_refused(img_events, visual_store, tmp_path):
+    with pytest.raises(InputError, match="--family"):
+        build_composed([img_events], [visual_store], tmp_path / "x", window=W, family="fam\n")
+
+
+def test_gridded_bin_zero_lands_where_untimed_rows_start(tmp_path):
+    # an off-grid onset: bin 10.0 is only 20 % covered, so the item's first
+    # bin is 10.5, for its gridded frames as for its untimed rows
+    rows = [{"stimulus_id": s, "time": t, "model": "frames", "feature": "frames_000",
+             "value": float(i), "modality": "audio", "extractor": "aud2psy"}
+            for s, n in (("one", 1), ("three", 3)) for i, t in enumerate(0.25 + W * np.arange(n))]
+    aud = _store(tmp_path / "aud.parquet", rows)
+    img = _store(tmp_path / "img.parquet", [
+        {"stimulus_id": s, "model": "static", "feature": "static_000", "value": 1.0,
+         "modality": "audio", "extractor": "aud2psy"} for s in ("one", "three")])
+    ev = _events(tmp_path / "sub-01_ses-11_task-T_run-01_events.tsv", [
+        {"onset": 10.4, "duration": 0.45, "stimulus_id": "one"},
+        {"onset": 20.4, "duration": 1.5, "stimulus_id": "three"}])
+    build_composed([ev], [aud, img], tmp_path / "out", window=W, sparse=True)
+    t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
+    def times(sid, model):
+        return t[(t["source_stimulus_id"] == sid) & (t["model"] == model)]
+    assert times("one", "frames")["time"].tolist() == times("one", "static")["time"].tolist() == [10.75]
+    three = times("three", "frames").sort_values("time")
+    assert three["time"].tolist() == times("three", "static")["time"].tolist() == [20.75, 21.25, 21.75]
+    assert three["value"].tolist() == [0.0, 1.0, 2.0]  # no internal frame is lost
+
+
+def test_an_on_grid_gridded_item_is_not_moved(tmp_path):
+    rows = [{"stimulus_id": "A", "time": t, "model": "m", "feature": "m_000", "value": 1.0,
+             "modality": "audio", "extractor": "aud2psy"} for t in (0.25, 0.75)]
+    store = _store(tmp_path / "aud.parquet", rows)
+    ev = _events(tmp_path / "sub-01_ses-12_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 1.0, "stimulus_id": "A"},
+        {"onset": 13.1, "duration": 0.2, "stimulus_id": "A"}])  # covers no bin by half
+    build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
+    t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
+    assert sorted(t["time"]) == [10.25, 10.75, 13.25]
+
+
+def test_a_contested_bin_has_one_owner_and_is_counted(tmp_path):
+    # run 1: two short items in bin 10.0 (a coverage tie -> the later onset),
+    # and a longer item beside a short one in bin 20.0 (larger coverage wins);
+    # run 2: adjacent items each covering half of bin 30.5 (tie -> later)
+    ids = ("a", "b", "c", "d", "e", "f")
+    img = _store(tmp_path / "img.parquet", [
+        {"stimulus_id": s, "model": "static", "feature": "static_000", "value": float(i),
+         "modality": "visual", "extractor": "viz2psy"} for i, s in enumerate(ids)])
+    aud = _store(tmp_path / "aud.parquet", [
+        {"stimulus_id": s, "time": t, "model": "frames", "feature": "frames_000",
+         "value": float(i), "modality": "audio", "extractor": "aud2psy"}
+        for i, s in enumerate(ids) for t in (0.25, 0.75)])
+    ev1 = _events(tmp_path / "sub-01_ses-13_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 0.1, "stimulus_id": "a"},
+        {"onset": 10.3, "duration": 0.1, "stimulus_id": "b"},
+        {"onset": 20.0, "duration": 0.3, "stimulus_id": "c"},
+        {"onset": 20.3, "duration": 0.1, "stimulus_id": "d"}])
+    ev2 = _events(tmp_path / "sub-01_ses-13_task-T_run-02_events.tsv", [
+        {"onset": 30.0, "duration": 0.75, "stimulus_id": "e"},
+        {"onset": 30.75, "duration": 0.75, "stimulus_id": "f"}])
+    build_composed([ev1, ev2], [img, aud], tmp_path / "out", window=W, sparse=True)
+    feat = tmp_path / "out" / "features"
+    for stem, model, offset in (("movies_frames", "static", 0.0),
+                                ("movies_audio_frames", "frames", W / 2)):
+        t = pd.read_parquet(feat / f"{stem}_features.parquet")
+        assert not t.duplicated(["stimulus_id", "time", "model", "feature"]).any()
+        owner = dict(zip(t["time"] - offset, t["source_stimulus_id"]))
+        assert owner[10.0] == "b" and owner[20.0] == "c"
+        assert owner[30.0] == "e" and owner[30.5] == "f" and owner[31.0] == "f"
+        meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
+        assert meta["grid"]["contested_bins"] == 3
+
+
+def test_a_contested_bin_has_one_owner_across_models(tmp_path):
+    # a carries two models and b only one; they tie on bin 10.0, so the later
+    # onset (b) owns the whole bin: no model may keep a's rows there
+    def rows(models, **extra):
+        return [{"stimulus_id": s, "model": m, "feature": f"{m}_000", "value": float(i),
+                 **extra} for i, (s, m) in enumerate(models)]
+    pairs = [("a", "m1"), ("a", "m2"), ("b", "m1")]
+    img = _store(tmp_path / "img.parquet",
+                 rows(pairs, modality="visual", extractor="viz2psy"))
+    aud = _store(tmp_path / "aud.parquet", [
+        {**r, "time": t} for r in rows([(s, "g" + m[1:]) for s, m in pairs],
+                                       modality="audio", extractor="aud2psy")
+        for t in (0.25, 0.75)])
+    ev = _events(tmp_path / "sub-01_ses-13_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 0.1, "stimulus_id": "a"},
+        {"onset": 10.3, "duration": 0.1, "stimulus_id": "b"}])
+    build_composed([ev], [img, aud], tmp_path / "out", window=W, sparse=True)
+    feat = tmp_path / "out" / "features"
+    for stem in ("movies_frames", "movies_audio_frames"):
+        t = pd.read_parquet(feat / f"{stem}_features.parquet")
+        assert not t.duplicated(["stimulus_id", "time", "model", "feature"]).any()
+        per_bin = t.groupby(["stimulus_id", "time"])["source_stimulus_id"].nunique()
+        assert (per_bin == 1).all()
+        assert set(t["source_stimulus_id"]) == {"b"}
+        meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
+        assert meta["grid"]["contested_bins"] == 1
+
+
+def test_full_grid_keeps_a_model_whose_only_carrier_loses_every_bin(tmp_path):
+    # a carries m1 and m2, b only m1; b owns the one bin a kept, so m2 has no
+    # composed rows left. The filled grid must still write m2 as NaN rows.
+    def rows(models, **extra):
+        return [{"stimulus_id": s, "model": m, "feature": f"{m}_000", "value": float(i),
+                 **extra} for i, (s, m) in enumerate(models)]
+    pairs = [("a", "m1"), ("a", "m2"), ("b", "m1")]
+    img = _store(tmp_path / "img.parquet",
+                 rows(pairs, modality="visual", extractor="viz2psy"))
+    aud = _store(tmp_path / "aud.parquet", [
+        {**r, "time": t} for r in rows([(s, "g" + m[1:]) for s, m in pairs],
+                                       modality="audio", extractor="aud2psy")
+        for t in (0.25, 0.75)])
+    ev = _events(tmp_path / "sub-01_ses-13_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 0.1, "stimulus_id": "a"},
+        {"onset": 10.3, "duration": 0.1, "stimulus_id": "b"}])
+    build_composed([ev], [img, aud], tmp_path / "out", window=W, sparse=False)
+    feat = tmp_path / "out" / "features"
+    for stem, lost in (("movies_frames", "m2"), ("movies_audio_frames", "g2")):
+        t = pd.read_parquet(feat / f"{stem}_features.parquet")
+        meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
+        assert set(t["model"]) == set(meta["models"])
+        assert not t.duplicated(["stimulus_id", "time", "model", "feature"]).any()
+        gone = t[t["model"] == lost]
+        kept = t[t["model"] != lost]
+        assert len(gone) and gone["value"].isna().all()
+        assert gone["source_stimulus_id"].isna().all()
+        assert set(gone["time"]) == set(kept["time"])

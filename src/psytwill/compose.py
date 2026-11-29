@@ -18,9 +18,11 @@ table built by ``psytwill features``:
   static image, any static item) are repeated at each grid bin of the
   presentation window ``[onset, onset + duration)``;
 * **gridded** rows (an internal ``time`` axis — word-audio frames, a movie's
-  frame grid) keep their internal grid, shifted so it starts at the bin
-  containing the presentation onset. The store's own stamping convention
-  (bin starts vs bin centers) survives the shift untouched;
+  frame grid) keep their internal grid, shifted so the item's bin 0 lands on
+  the first run bin the presentation covers by ``min_coverage`` — the bin
+  untimed rows start at, so gridded and untimed models of one presentation
+  start together. The store's own stamping convention (bin starts vs bin
+  centers) survives the shift untouched;
 * **chunk-grain** rows (``chunk_idx``, optionally ``word_idx`` and internal
   ``onset``/``offset``) become transcript rows: spans shifted by the
   presentation onset (or set to the presentation window when the item has no
@@ -36,6 +38,14 @@ word on a 0.5 s grid spills 40 ms into a second bin, and the store's frame
 for that bin describes the file's tail, while a render of the run has 460 ms
 of silence there. Majority coverage leaves such a bin empty, which is what
 the run actually held.
+
+**A bin has one owner.** Two presentations less than a bin apart can both
+keep one bin (two short items in one bin, or adjacent items each covering
+exactly half). The bin then goes to the presentation that covers it more,
+ties to the later onset (:mod:`psytwill.project`'s latest-starting owner),
+for every model at once (a model the owner lacks leaves the bin empty), so
+every composed key is unique and no bin mixes two items; the sidecar's ``grid.contested_bins``
+counts the (run, bin) pairs this decided.
 
 Streams and their target stems mirror the movie group tables, so every
 existing consumer (``store.load_spaces``, ``psytwill viz movies``, mmmview's
@@ -95,11 +105,14 @@ import pandas as pd
 
 from psytwill import __version__
 from psytwill.exceptions import InputError
-from psytwill.timelines import Registry, read_events
+from psytwill.timelines import REGISTRY_TABLES, Registry, read_events
 
 #: 1.1: bins need majority coverage (``grid.min_coverage``); per-model
 #: ``comparable`` labels from a comparability TSV.
-COMPOSE_SCHEMA_VERSION = "1.1"
+#: 1.2: a gridded item's bin 0 lands on the presentation's first covered bin
+#: (where its untimed rows start), not on the bin containing the onset; a
+#: bin two presentations keep has one owner (``grid.contested_bins``).
+COMPOSE_SCHEMA_VERSION = "1.2"
 
 #: What a model's composed value is relative to the extractor's readout of a
 #: render of the same run. A consumer pooling composed and real movie tables
@@ -143,7 +156,7 @@ STREAM_STAMP = {"movies_frames": "start", "movies_audio_frames": "center"}
 #: there, so its stem says chunks.
 FAMILY_SUFFIXES = {"visual": "frames", "audio": "audio_frames",
                    "text": "transcript_chunks"}
-_FAMILY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_FAMILY_RE = re.compile(r"[a-z][a-z0-9_]*")  # used with fullmatch
 
 #: Rows of a cross-block relation carry this modality; the model composes
 #: on the side its store holds (:func:`classify_store`).
@@ -183,7 +196,8 @@ def read_runs(
     at a time so nothing about cross-file ordering matters here. Returns
     ``(presentations, runs)`` where presentations has one row per resolved
     stimulus row with columns ``_slug, _sid, _voice, _onset, _dur, _ord``
-    and runs maps slug -> {events, entities, n_presentations, run_end}.
+    and runs maps slug -> {events, entities, n_presentations, n_zero_duration,
+    run_end}.
     """
     frames = []
     runs: dict[str, dict[str, Any]] = {}
@@ -211,6 +225,14 @@ def read_runs(
                 f"{p.name}: {n} stimulus row(s) have no usable {onset_column!r}; "
                 "a presentation without an onset cannot be placed on the grid."
             )
+        pdur = dur[pres.index].to_numpy(dtype=float)
+        bad_dur = ~np.isfinite(pdur) | (pdur < 0)
+        if bad_dur.any():
+            raise InputError(
+                f"{p.name}: {int(bad_dur.sum())} stimulus row(s) have a missing, "
+                "non-finite or negative duration; a presentation's window is "
+                "[onset, onset + duration)."
+            )
         span = (onset + dur).dropna()
         run_end = float(span.max()) + lead_out if len(span) else lead_out
         frames.append(pd.DataFrame({
@@ -227,6 +249,8 @@ def read_runs(
             "entities": {k: (None if pd.isna(v) else str(v)) for k, v in
                          zip(("subject", "session", "task", "run"), ents)},
             "n_presentations": int(len(pres)),
+            # impulse events (duration 0, legal in BIDS) cover no bin
+            "n_zero_duration": int((pdur == 0).sum()),
             "run_end": run_end,
         }
     if not frames:
@@ -358,13 +382,18 @@ def grid_stamp(times: np.ndarray, window: float) -> Optional[str]:
     if not len(t):
         return None
     frac = np.round(np.mod(t / window, 1.0), 6) % 1.0
-    if np.all(np.isclose(frac, 0.0, atol=1e-6) | np.isclose(frac, 1.0, atol=1e-6)):
+    starts = np.isclose(frac, 0.0, atol=1e-6) | np.isclose(frac, 1.0, atol=1e-6)
+    centers = np.isclose(frac, 0.5, atol=1e-6)
+    if np.all(starts):
         return "start"
-    if np.all(np.isclose(frac, 0.5, atol=1e-6)):
+    if np.all(centers):
         return "center"
+    off = t[~starts & ~centers]
+    example = (f"time {off[0]}" if len(off) else
+               f"starts such as {t[starts][0]} beside centers such as {t[centers][0]}")
     raise InputError(
         f"gridded rows sit neither on bin starts nor bin centers of a "
-        f"{window}s grid (e.g. time {t[~np.isclose(frac, 0.0) & ~np.isclose(frac, 0.5)][0]}); "
+        f"{window}s grid (e.g. {example}); "
         "re-aggregate on the grid, or pass the matching --window."
     )
 
@@ -425,6 +454,34 @@ def _keep_covered(cov: pd.Series, key: pd.Series, min_coverage: float) -> np.nda
             ).to_numpy()
 
 
+def _covered_bins(onset: np.ndarray, end: np.ndarray, window: float,
+                  min_coverage: float) -> tuple[np.ndarray, np.ndarray]:
+    """``(presentation index, bin start)`` of every bin a presentation
+    ``[onset, end)`` keeps under :func:`_keep_covered`, ascending in time
+    within each presentation."""
+    first = np.floor(onset / window + 1e-9)
+    counts = np.maximum(0, np.ceil(end / window - 1e-9) - first).astype(int)
+    if not counts.sum():
+        return np.zeros(0, dtype=int), np.zeros(0)
+    rep = np.repeat(np.arange(len(onset)), counts)
+    within = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+    t = (first[rep] + within) * window
+    cov = pd.Series(_bin_coverage(t, onset[rep], end[rep], window))
+    keep = _keep_covered(cov, pd.Series(rep), min_coverage)
+    return rep[keep], t[keep]
+
+
+def _first_covered_bin(onset: np.ndarray, end: np.ndarray, window: float,
+                       min_coverage: float) -> np.ndarray:
+    """Start of the first bin each presentation keeps (where its untimed rows
+    start); the bin containing the onset when it keeps none (zero duration)."""
+    out = np.floor(onset / window + 1e-9) * window
+    rep, t = _covered_bins(onset, end, window, min_coverage)
+    idx, pos = np.unique(rep, return_index=True)
+    out[idx] = t[pos]
+    return out
+
+
 def compose_untimed(pres: pd.DataFrame, store: pd.DataFrame,
                     window: float, stamp: str,
                     min_coverage: float = 0.5) -> pd.DataFrame:
@@ -435,16 +492,11 @@ def compose_untimed(pres: pd.DataFrame, store: pd.DataFrame,
     """
     onset = pres["_onset"].to_numpy(dtype=float)
     end = onset + pres["_dur"].to_numpy(dtype=float)
-    first = np.floor(onset / window + 1e-9)
-    counts = np.maximum(0, np.ceil(end / window - 1e-9) - first).astype(int)
-    if not counts.sum():
+    rep, t = _covered_bins(onset, end, window, min_coverage)
+    if not len(rep):
         return store.iloc[0:0].assign(_slug=None, _sid=None, _t=np.nan)
-    rep = np.repeat(np.arange(len(pres)), counts)
-    within = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
-    grid = pres.iloc[rep][["_slug", "_sid", "_voice"]].reset_index(drop=True)
-    grid["_t"] = (first[rep] + within) * window
-    cov = pd.Series(_bin_coverage(grid["_t"].to_numpy(), onset[rep], end[rep], window))
-    grid = grid[_keep_covered(cov, pd.Series(rep), min_coverage)].reset_index(drop=True)
+    grid = pres.iloc[rep][["_slug", "_sid", "_voice", "_onset", "_dur", "_ord"]].reset_index(drop=True)
+    grid["_t"] = t
     out = _voice_join(grid, store)
     offset = window / 2 if stamp == "center" else 0.0
     out["time"] = out["_t"] + offset
@@ -453,15 +505,18 @@ def compose_untimed(pres: pd.DataFrame, store: pd.DataFrame,
 
 def compose_gridded(pres: pd.DataFrame, store: pd.DataFrame,
                     window: float, min_coverage: float = 0.5) -> pd.DataFrame:
-    """Shift each item's internal grid to start at the bin containing its
-    onset, keeping only bins the presentation covers by ``min_coverage``.
+    """Shift each item's internal grid so its bin 0 lands on the first bin
+    the presentation covers by ``min_coverage`` (the bin its untimed rows
+    start at), keeping only bins the presentation covers by ``min_coverage``.
 
     A bin is identified by its start whichever way the store stamps it
     (``floor(time / window)``), so the rule is the same for center- and
     start-stamped grids.
     """
     p = pres.copy()
-    p["_shift"] = np.floor(p["_onset"].to_numpy() / window + 1e-9) * window
+    onset = p["_onset"].to_numpy(dtype=float)
+    p["_shift"] = _first_covered_bin(onset, onset + p["_dur"].to_numpy(dtype=float),
+                                     window, min_coverage)
     out = _voice_join(p, store)
     out["time"] = out["time"].astype(float) + out["_shift"]
     if not len(out):
@@ -470,8 +525,43 @@ def compose_gridded(pres: pd.DataFrame, store: pd.DataFrame,
     onset = out["_onset"].to_numpy(dtype=float)
     cov = pd.Series(_bin_coverage(bin_start, onset,
                                   onset + out["_dur"].to_numpy(dtype=float), window))
-    key = out["_slug"].astype(str) + "\x00" + out["_ord"].astype(str)
+    # per model: one model's well-covered bin must not drop another's best bin
+    key = (out["_slug"].astype(str) + "\x00" + out["_ord"].astype(str)
+           + "\x00" + out["model"].astype(str))
     return out[_keep_covered(cov, key, min_coverage)].reset_index(drop=True)
+
+
+def _one_owner_per_bin(frame: pd.DataFrame, window: float) -> tuple[pd.DataFrame, int]:
+    """Give each grid bin of a run to one presentation.
+
+    Where two presentations of a run both kept a bin, the one whose window
+    covers it more owns it, ties (to 1e-9 of the bin) to the later onset,
+    then the later presentation; every row of the other at that bin is
+    dropped, whatever its model. Coverage is the presentation window's, the
+    same for every model, so the owner is chosen per (run, bin), and a model
+    the owner lacks leaves the bin empty for that model rather than taking
+    another item's rows. Returns the frame and the number of contested
+    (run, bin) pairs.
+    """
+    if not len(frame):
+        return frame, 0
+    b = np.floor(frame["time"].to_numpy(dtype=float) / window + 1e-9)
+    onset = frame["_onset"].to_numpy(dtype=float)
+    cov = _bin_coverage(b * window, onset, onset + frame["_dur"].to_numpy(dtype=float), window)
+    claims = pd.DataFrame({
+        "slug": frame["_slug"].astype(str).to_numpy(), "bin": b.astype(np.int64),
+        "cov": np.round(cov, 9),
+        "onset": onset, "ord": frame["_ord"].to_numpy(dtype=np.int64),
+    })
+    key = ["slug", "bin"]
+    n_claims = claims.groupby(key, sort=False)["ord"].transform("nunique").to_numpy()
+    if not (n_claims > 1).any():
+        return frame, 0
+    contested = claims.loc[n_claims > 1, key].drop_duplicates()
+    owner = (claims.sort_values(["cov", "onset", "ord"], kind="stable")
+             .groupby(key, sort=False)["ord"].last().rename("owner"))
+    keep = claims.join(owner, on=key)["owner"].to_numpy() == claims["ord"].to_numpy()
+    return frame[keep].reset_index(drop=True), int(len(contested))
 
 
 def compose_chunked(pres: pd.DataFrame, store: pd.DataFrame) -> pd.DataFrame:
@@ -516,20 +606,32 @@ def _number_chunks(out: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+_FEATURE_META = ["model", "feature", "modality", "extractor", "extractor_version"]
+
+
 def fill_grid(frame: pd.DataFrame, runs: dict[str, dict[str, Any]],
-              window: float, stamp: str) -> pd.DataFrame:
+              window: float, stamp: str,
+              feats: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """Explicit NaN rows for every unoccupied bin of every run.
 
     Every (model, feature) the stream carries gets a row at every bin the
     run spans — mirroring project.py's rule that absence must be a NaN row,
     not a missing label. Meta columns are carried per model so a fill row is
     attributable like any other.
+
+    ``feats`` is the stream's (model, feature, meta) set; it defaults to the
+    set in ``frame``. Pass the set taken before owner selection: a model
+    whose every row lost its bin to an owner lacking it has no rows left in
+    ``frame`` but is still carried by the stream, so it gets NaN rows too.
     """
-    if not len(frame):
+    if feats is None:
+        if not len(frame):
+            return frame
+        feats = frame[_FEATURE_META]
+    feats = feats[_FEATURE_META].drop_duplicates()
+    if not len(feats):
         return frame
     offset = window / 2 if stamp == "center" else 0.0
-    feats = frame[["model", "feature", "modality", "extractor",
-                   "extractor_version"]].drop_duplicates()
     fills = []
     for slug, info in runs.items():
         n_bins = int(np.ceil(info["run_end"] / window - 1e-9))
@@ -625,13 +727,18 @@ def _signature(events: Sequence[Path], stores: Sequence[Path],
                registry_dir: Optional[Path], params: dict[str, Any],
                comparability: Optional[Path] = None) -> dict[str, Any]:
     def stat(p: Path) -> dict[str, Any]:
-        return {"path": str(p.resolve()), "size": p.stat().st_size}
+        # mtime as well as size: an edit can keep the byte count
+        st = p.stat()
+        return {"path": str(p.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
     sig = {
         "compose_schema_version": COMPOSE_SCHEMA_VERSION,
         "events": [stat(Path(p)) for p in events],
         "stores": [stat(Path(p)) for p in stores],
-        "registry": None if registry_dir is None else str(Path(registry_dir).resolve()),
+        "registry": None if registry_dir is None else {
+            "path": str(Path(registry_dir).resolve()),
+            "tables": [stat(Path(registry_dir) / f) for f in sorted(REGISTRY_TABLES.values())],
+        },
         "params": params,
     }
     if comparability is not None:
@@ -641,6 +748,10 @@ def _signature(events: Sequence[Path], stores: Sequence[Path],
             "sha256": hashlib.sha256(comparability.read_bytes()).hexdigest(),
         }
     return sig
+
+
+def _voice_key(v: Any) -> Optional[str]:
+    return None if v is None or (pd.api.types.is_scalar(v) and pd.isna(v)) else str(v)
 
 
 def _summary_key(plan: dict[str, Any], plans: Sequence[dict[str, Any]]) -> str:
@@ -715,7 +826,7 @@ def build_composed(
         raise InputError("--window must be positive seconds")
     if not 0 < min_coverage <= 1:
         raise InputError("--min-coverage must be in (0, 1]")
-    if family is not None and not _FAMILY_RE.match(family):
+    if family is not None and not _FAMILY_RE.fullmatch(family):
         raise InputError(
             f"--family {family!r}: use lowercase letters, digits and '_' "
             "(it becomes part of the table stems)")
@@ -830,7 +941,8 @@ def build_composed(
 
     ids = sorted(pres["_sid"].unique())
     stamps = _stream_stamps(plans, window, ids)
-    matched_sids: set[str] = set()
+    # a presentation is (id, voice): a voiced store row matches its voice only
+    matched: set[tuple[str, Optional[str]]] = set()
     # stem -> (partial path, rows, columns): each stream is written as soon as
     # it is built, so only one is held in memory, and published below only
     # once every presentation is known to have composed
@@ -860,29 +972,37 @@ def build_composed(
                 else:
                     part = compose_chunked(pres, sub)
                 if len(part):
-                    matched_sids.update(part["_sid"].unique())
+                    matched.update(zip(part["_sid"], [_voice_key(v) for v in part["_voice"]]))
                     parts.append(part)
         if not parts:
             continue
         frame = pd.concat(parts, ignore_index=True)
+        n_contested = 0
+        feats = None
+        if stem in stamps:
+            # before owner selection, which can drop a model's every row
+            feats = frame[_FEATURE_META].drop_duplicates()
+            frame, n_contested = _one_owner_per_bin(frame, window)
         if stem not in stamps and "_src_chunk" in frame and frame["_src_chunk"].notna().all():
             # number once over every store of the stream, not per store
             frame = _number_chunks(frame)
         frame = _finalize(frame)
         if stem in stamps and not sparse:
-            frame = fill_grid(frame, runs, window, stamps[stem])
+            frame = fill_grid(frame, runs, window, stamps[stem], feats)
             sort_cols = ["stimulus_id", "time", "model", "feature"]
             frame = frame.sort_values(sort_cols, kind="stable").reset_index(drop=True)
         partial = expected[stem].with_name(expected[stem].name + ".partial")
         frame.to_parquet(partial, index=False)
-        built[stem] = (partial, int(len(frame)), list(frame.columns))
+        built[stem] = (partial, int(len(frame)), list(frame.columns), n_contested)
         del frame, parts
 
     # Refuse before publishing anything: a table and its inputs_signature in
     # place would make the identical re-run report up_to_date instead.
-    unmatched = sorted(set(ids) - matched_sids)
+    presented = set(zip(pres["_sid"], [_voice_key(v) for v in pres["_voice"]]))
+    unmatched = sorted(sid if v is None else f"{sid} (voice {v})"
+                       for sid, v in presented - matched)
     if unmatched:
-        for partial, _, _ in built.values():
+        for partial, *_ in built.values():
             partial.unlink(missing_ok=True)
         shown = ", ".join(unmatched[:10])
         more = "" if len(unmatched) <= 10 else f" (+{len(unmatched) - 10} more)"
@@ -892,7 +1012,7 @@ def build_composed(
             "add the store that covers them, or fix the events/registry."
         )
 
-    for stem, (partial, n_rows, columns) in built.items():
+    for stem, (partial, n_rows, columns, n_contested) in built.items():
         stem_plans = [p for p in plans if p["stream"] == stem]
         out_path = expected[stem]
         partial.replace(out_path)
@@ -917,6 +1037,7 @@ def build_composed(
                 "stamp": stamps[stem],
                 "fill": "sparse" if sparse else "full",
                 "min_coverage": min_coverage,
+                "contested_bins": n_contested,
             },
             "output": {
                 "path": str(out_path.resolve()),

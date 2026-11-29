@@ -100,6 +100,8 @@ def parse_absent(spec: str) -> tuple[list[str], str]:
     blocks = [b.strip() for b in pair.split(",") if b.strip()]
     if not sep or len(blocks) != 2 or not evidence.strip():
         raise SpaceError(f"--absent {spec!r}: write it as 'X,Y: <where the measurement is recorded>'")
+    if blocks[0] == blocks[1]:
+        raise SpaceError(f"--absent {spec!r}: an absence is between two different blocks")
     return blocks, evidence.strip()
 
 
@@ -211,10 +213,21 @@ def resolve_attached(entries: Sequence[dict], *, root: str | Path | None = None,
                 meta = json.loads(p.read_text())
             except (OSError, ValueError):
                 continue
-            if model in (meta.get("models") or {}) and (not e.get("package") or meta.get("extractor") == e["package"]):
+            # producer cells only: psytwill's own tables (feature aggregates, composed
+            # runs, families) and malformed sidecars name models without declaring them
+            if not isinstance(meta, dict) or meta.get("extractor") == "psytwill":
+                continue
+            models = meta.get("models")
+            if not isinstance(models, dict) or not isinstance(models.get(model), dict):
+                continue
+            if not e.get("package") or meta.get("extractor") == e["package"]:
                 sidecars.append((p, meta))
         if not sidecars:
             raise SpaceError(f"attached {name}: no sidecar under {r} records model {model!r}")
+        extractors = sorted({str(meta.get("extractor")) for _, meta in sidecars})
+        if len(extractors) > 1:
+            raise SpaceError(f"attached {name}: sidecars under {r} from different extractors {extractors} record "
+                             f"model {model!r}; give the entry a `package`")
         declared, files, versions, bad = None, {}, set(), []
         for p, meta in sidecars:
             cols = list(((meta["models"][model].get("features") or {}).get("columns")) or [])
@@ -298,12 +311,16 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
         pairs.add(frozenset((sides["a"], sides["b"])))
         metas.append((str(path), meta))
         relation_metas[meta["name"]] = meta
+    absent_pairs: set[frozenset] = set()
     for pair, evidence in absent:
         unknown = [b for b in pair if b not in out["blocks"]]
         if unknown:
             raise SpaceError(f"absent pair {list(pair)}: {unknown} not among this release's blocks")
         if frozenset(pair) in pairs:
             raise SpaceError(f"absent pair {list(pair)} also has a relation in this release")
+        if frozenset(pair) in absent_pairs:
+            raise SpaceError(f"absent pair {list(pair)} given twice")
+        absent_pairs.add(frozenset(pair))
         out["absent"].append({"pair": list(pair), "k": 0, "evidence": evidence})
     out["exclusions"] = _exclusions(metas, data_root)
     out["attached"] = resolve_attached(attached, root=attached_root,
