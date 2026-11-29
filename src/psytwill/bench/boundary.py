@@ -147,9 +147,11 @@ def match(series: dict[str, np.ndarray], bounds: dict[str, np.ndarray], all_boun
         for bt in b:
             wb = _window_at(v, bt, window, tol)
             db = float(nearest(bt, cut)[0])
+            # a film with no cut puts every bin at distance inf; inf - inf is NaN, so match those as equal
+            gap = np.where(np.isinf(dc) & np.isinf(db), 0.0, np.abs(dc - db))
             pool, cal = np.array([], int), None
             for c in CALIPERS:
-                pool, cal = cj[np.abs(dc - db) <= c], c
+                pool, cal = cj[gap <= c], c
                 if len(pool) >= MIN_POOL:
                     break
             drop = len(pool) == 0 or not np.isfinite(wb)

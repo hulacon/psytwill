@@ -971,3 +971,14 @@ def test_drop_ids_leave_a_concatenated_arm_before_its_columns_are_screened_and_s
     assert sm.n == 18 and "s4" not in sm.labels and sm.dim == 5  # b's second column survives
     np.testing.assert_allclose(sm.X.mean(0), 0, atol=1e-12)
     np.testing.assert_allclose(sm.X.std(0), 1, atol=1e-12)
+
+
+def test_boundary_scores_a_film_with_no_cut():
+    from psytwill.bench.boundary import boundary
+
+    rng = np.random.default_rng(44)
+    sm, bd, cuts, dur = _films_with_events(rng)
+    items, _ = boundary(sm, bd, cuts[cuts["stimulus_id"] != "film0"], dur, level="C", window=0.5, n_perm=50,
+                        n_boot=20)
+    f0 = items[items["stimulus_id"] == "film0"]
+    assert len(f0) == 6 and not f0["dropped"].any() and (f0["n_pool"] >= 3).all()
