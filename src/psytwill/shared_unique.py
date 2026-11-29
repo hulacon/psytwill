@@ -366,7 +366,7 @@ def block_subspaces(block_map, W: np.ndarray, *, c: float = DEFAULT_SHARED_C, un
 def _haar(rng: np.random.Generator, p: int, d: int) -> np.ndarray:
     """A uniformly random (p x d) matrix with orthonormal columns."""
     Q, R = np.linalg.qr(rng.normal(size=(p, d)))
-    return Q * np.sign(np.diag(R))
+    return Q * np.where(np.diag(R) >= 0, 1.0, -1.0)  # np.sign gives 0 on an exact 0, zeroing a column
 
 
 def draw_subspaces(objects: dict[str, Subspace], block_map, W: np.ndarray, *, n: int = DEFAULT_N_RANDOM,

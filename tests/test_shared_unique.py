@@ -348,6 +348,17 @@ def test_random_span_msc_is_none_on_a_degenerate_reference(ref):
     assert su.random_span_msc(ref, 2, n=3) is None
 
 
+def test_haar_keeps_columns_orthonormal_when_r_has_an_exact_zero_diagonal():
+    class Stub:  # a draw whose first column is exactly zero, so R[0, 0] == 0
+        def normal(self, size):
+            M = np.random.default_rng(0).normal(size=size)
+            M[:, 0] = 0.0
+            return M
+
+    Q = su._haar(Stub(), 5, 3)
+    np.testing.assert_allclose(Q.T @ Q, np.eye(3), atol=1e-12)
+
+
 def test_span_overlap_reads_constant_columns_as_no_span():
     rng = np.random.default_rng(0)
     const = np.full((50, 2), 3.7) @ rng.normal(size=(2, 3))  # constant per column, centres to rounding noise
