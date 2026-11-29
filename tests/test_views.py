@@ -451,3 +451,17 @@ def test_an_as_stored_kprime_is_refused_with_an_absent_member(block):
 def test_view_spec_refuses_booleans_for_numbers(kw):
     with pytest.raises(SpaceError):
         ViewSpec(name="v", **kw)
+
+
+def test_view_spec_refuses_a_non_integral_k():
+    with pytest.raises(SpaceError, match="whole number"):
+        ViewSpec(name="v", g_rule="presence", source="presence", alpha=0.5, k=2.5)
+    assert ViewSpec(name="v", g_rule="presence", source="presence", alpha=0.5, k=2.0).k == 2.0
+
+
+def test_resolve_view_takes_absent_members_as_an_array(block):
+    bm, _, S = block
+    spec = ViewSpec(name="p", g_rule="presence", alpha=0.0, source="presence")
+    for absent in (np.array(["b"]), np.array([], dtype=str), (m for m in ["b"])):
+        rv = resolve_view(spec, bm, k_scores=S.shape[1], members_absent=absent)
+        assert rv.members_absent == ([] if isinstance(absent, np.ndarray) and not absent.size else ["b"])

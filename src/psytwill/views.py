@@ -139,6 +139,8 @@ class ViewSpec:
             raise SpaceError(f"view {self.name!r}: weights belong to g_rule 'weights' only")
         if self.g_rule == "presence" and self.source != "presence":
             raise SpaceError(f"view {self.name!r}: a presence view has source 'presence'")
+        if self.k is not None and int(self.k) != self.k:
+            raise SpaceError(f"view {self.name!r}: k {self.k!r} is not a whole number")
         if self.k is not None and int(self.k) < 1:
             raise SpaceError(f"view {self.name!r}: k {self.k} must be >= 1")
 
@@ -323,7 +325,7 @@ class ResolvedView:
 def resolve_view(spec: ViewSpec, fit, *, k_scores: int, members_absent: Iterable[str]) -> ResolvedView:
     """Fix (α, g, k′) for one read: ``members_absent`` are the members absent from any of its rows."""
     bm, k_fit = _resolve_fit(fit)
-    absent = sorted(set(members_absent or ()))
+    absent = sorted(set(members_absent) if members_absent is not None else set())
     unknown = [m for m in absent if m not in bm.members]
     if unknown:
         raise SpaceError(f"absent members {unknown} are not in the block")
