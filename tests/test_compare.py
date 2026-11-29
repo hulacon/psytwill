@@ -459,3 +459,32 @@ def test_ridge_predictivity_unchanged_by_the_oof_split():
     f = _ridge_fit(X, Y, groups=g, n_splits=5, alphas=DEFAULT_ALPHAS, random_state=0, scaling="set")
     assert a == f.result
     assert f.oof.shape == Y.shape and np.isfinite(f.oof).all()
+
+
+# --------------------------------------------------------------------------
+# degenerate inputs and numerical edge cases
+# --------------------------------------------------------------------------
+
+
+def test_participation_ratio_survives_a_gesdd_failure(monkeypatch):
+    """The default SVD driver can fail on rank-deficient input; the gesvd fallback must catch it."""
+    import psytwill.linalg
+
+    X = np.random.default_rng(0).normal(size=(40, 5))
+    expected = participation_ratio(X)
+    real = np.linalg.svd
+
+    def flaky(*a, **kw):
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    monkeypatch.setattr(psytwill.linalg.np.linalg, "svd", flaky)
+    with pytest.warns(RuntimeWarning, match="gesvd"):
+        got = participation_ratio(X)
+    monkeypatch.setattr(psytwill.linalg.np.linalg, "svd", real)
+    assert got == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("scale", [1e160, 1e-160])
+def test_participation_ratio_is_scale_free_at_extreme_magnitudes(scale):
+    X = np.random.default_rng(0).normal(size=(40, 5)) * [1, 2, 3, 4, 5]
+    assert participation_ratio(X * scale) == pytest.approx(participation_ratio(X))

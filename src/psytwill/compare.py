@@ -52,6 +52,7 @@ from sklearn.model_selection import GroupKFold, KFold
 from sklearn.preprocessing import StandardScaler
 
 from psytwill.exceptions import SpaceError
+from psytwill.linalg import thin_svd
 from psytwill.metrics import get_metric
 
 DEFAULT_ALPHAS: tuple[float, ...] = tuple(np.logspace(-2, 8, 21))
@@ -138,7 +139,9 @@ def participation_ratio(X) -> float:
     if A.shape[0] < 2:
         raise SpaceError("Participation ratio needs at least 2 rows.")
     A = _column_center(A)
-    s = np.linalg.svd(A, compute_uv=False)
+    s = thin_svd(A, compute_uv=False)
+    if s.size and s[0] > 0:
+        s = s / s[0]  # PR is scale-free; rescaling keeps s**4 clear of overflow and underflow
     lam = s**2
     total = lam.sum()
     if total == 0:
