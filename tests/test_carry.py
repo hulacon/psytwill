@@ -169,3 +169,41 @@ def test_fmt_time():
     assert cr.fmt_time(5.25 - 3.0) == "2.25"
     assert cr.fmt_time(402.219 - 400.0) == "2.219"
     assert cr.fmt_time(3.0 - 3.0) == "0.0" and cr.fmt_time(-0.0) == "0.0"
+
+
+def test_a_row_at_the_boundary_of_adjacent_recordings_goes_to_one_of_them():
+    first, second = cr.Piece(OLD, "a", 0.0, 10.0), cr.Piece(OLD, "b", 10.0, 10.0)
+    chunks = [{"stimulus_id": OLD, "chunk_idx": "0", "onset": "9.9999992", "offset": "11.0"}]
+    words = [{"stimulus_id": OLD, "chunk_idx": "0", "word_idx": "0", "onset": "9.9999992", "offset": "10.5"}]
+    got = [cr.slice_transcribe(chunks, words, p)[0] for p in (first, second)]
+    assert [len(g) for g in got] == [0, 1]
+    assert got[1][0]["onset"] == "0.0"  # not "-1e-06"
+
+
+def test_a_turn_starting_just_before_the_recording_is_not_given_a_negative_onset():
+    turns = [{"stimulus_id": OLD, "turn_idx": "0", "speaker": "S0", "onset": "2.9999992", "offset": "4.0"}]
+    out, clipped = cr.slice_turns(turns, PIECE)
+    assert clipped == 0 and out[0]["onset"] == "0.0"
+
+
+def test_rewrite_strings_keeps_the_separator_and_prefers_the_longest_prefix():
+    assert cr._rewrite_strings("/old/dir/f.csv", {"/old/dir/": "/new"}) == "/new/f.csv"
+    nested = {"/old": "/A", "/old/dir": "/B"}
+    assert cr._rewrite_strings("/old/dir/f.csv", nested) == "/B/f.csv"
+    assert cr._rewrite_strings("/old/g.csv", nested) == "/A/g.csv"
+    assert cr._rewrite_strings("/olden/g.csv", nested) == "/olden/g.csv"
+
+
+def test_an_empty_sentence_idx_is_no_sentence():
+    piece = cr.Piece(OLD, NEW, 0.0, 10.0)
+    chunks = [{"stimulus_id": OLD, "chunk_idx": str(i), "onset": str(on), "offset": str(on + 1)}
+              for i, on in enumerate((1.0, 3.0))]
+    words = [{"stimulus_id": OLD, "chunk_idx": c, "word_idx": str(i), "sentence_idx": "",
+              "onset": str(1.0 + 2 * i), "offset": str(1.5 + 2 * i)} for i, c in enumerate(("0", "1"))]
+    c, w = cr.slice_text(chunks, words, piece)  # was: "sentence  spans chunks 0 and 1"
+    assert [r["sentence_idx"] for r in w] == ["", ""]
+    sc = {"extractor": "word2psy", "input": {"type": "text", "n_words": 2, "n_chunks": 2, "n_sentences": 0},
+          "output": {}, "models": {"minilm": {}}}
+    out = cr.carried_sidecar(sc, piece=piece, paths={}, tables={"words": w, "chunks": c}, old_unit="u",
+                             old_root="/r", old_sha256="ab", unchanged=False)
+    assert out["input"]["n_sentences"] == 0
