@@ -71,6 +71,7 @@ def load_concat(
     *,
     key: Sequence[str] = ("stimulus_id",),
     window: float | None = None,
+    drop_ids=frozenset(),
 ) -> tuple[SpaceMatrix, dict]:
     """Several models side by side on their shared rows: the full-battery arm (B1).
 
@@ -80,8 +81,12 @@ def load_concat(
     be given a value, and no consumer creates one); so is a constant column.
     Both are counted per member in the returned record. Rows a member lacks
     are not invented either: the result keeps the rows every member has.
+    Rows whose stimulus is in ``drop_ids`` are left out first, so an item the
+    caller drops never decides a column's screening or scale.
     """
     parts = {m: load_model(features, m, key=key, window=window) for m in models}
+    if drop_ids:
+        parts = {m: _without(p, set(drop_ids)) for m, p in parts.items()}
     common = set.intersection(*(set(p.labels) for p in parts.values()))
     if not common:
         raise BenchError(f"models {list(models)} share no row label")
@@ -106,6 +111,12 @@ def load_concat(
     sm = SpaceMatrix(name="+".join(models), labels=labels, X=np.hstack(blocks), features=names)
     info["n_columns"] = sm.dim
     return sm, info
+
+
+def _without(sm: SpaceMatrix, drop: set[str]) -> SpaceMatrix:
+    k = [i for i, lab in enumerate(sm.labels) if stimulus_of(lab) not in drop]
+    return SpaceMatrix(name=sm.name, labels=[sm.labels[i] for i in k], X=sm.X[k], features=sm.features,
+                       modality=sm.modality, extractor=sm.extractor, n_replicates=sm.n_replicates)
 
 
 def drop_nan_rows(sm: SpaceMatrix) -> tuple[SpaceMatrix, int]:

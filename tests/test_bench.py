@@ -952,3 +952,22 @@ def test_identify_refuses_a_non_finite_score():
     S = np.array([[1.0, 0.5, np.nan]])
     r = identify(S, np.array([0]), np.array([[True, True, False]])).iloc[0]
     assert r["n_candidates"] == 2 and r["pct_beaten"] == 1.0
+
+
+def test_drop_ids_leave_a_concatenated_arm_before_its_columns_are_screened_and_scaled(tmp_path):
+    pytest.importorskip("pyarrow")
+    from psytwill.bench.cli import _load
+
+    rng = np.random.default_rng(13)
+    ids = [f"s{i}" for i in range(20)]
+    a = _sm("a", ids, rng.normal(size=(20, 3)) * 100)
+    Xb = rng.normal(size=(20, 2))
+    Xb[4, 1] = np.nan  # a null on an item that is dropped
+    Xb[7, 0] = 1e3  # an outlier on another dropped item
+    b = _sm("b", ids, Xb)
+    fp = tmp_path / "x_features.parquet"
+    pd.concat([_long(a, "v").drop(columns="chunk_idx"), _long(b, "v").drop(columns="chunk_idx")]).to_parquet(fp)
+    sm, _ = _load([fp], "a+b", "stimulus_id", drop={"s4", "s7"})
+    assert sm.n == 18 and "s4" not in sm.labels and sm.dim == 5  # b's second column survives
+    np.testing.assert_allclose(sm.X.mean(0), 0, atol=1e-12)
+    np.testing.assert_allclose(sm.X.std(0), 1, atol=1e-12)

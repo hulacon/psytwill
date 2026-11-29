@@ -44,7 +44,8 @@ def _load(features, model, key, window=None, drop=frozenset()):
     from .core import drop_nan_rows, load_concat, load_model
 
     if "+" in model:
-        sm, info = load_concat(features, model.split("+"), key=tuple(key.split(",")), window=window)
+        sm, info = load_concat(features, model.split("+"), key=tuple(key.split(",")), window=window,
+                               drop_ids=set(drop))
         CONCAT_INFO[model] = info
         print(f"  concatenated {len(info['members'])} members: {info['n_columns']} columns "
               f"({sum(info['nan_columns_dropped'].values())} with NaN dropped)", flush=True)
