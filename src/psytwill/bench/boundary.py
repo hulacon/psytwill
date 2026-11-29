@@ -20,12 +20,16 @@ start or a NaN row (a row is placed whole or not at all):
   ``sum_k (s_k,t - rho_k s_k,t-1)^2`` with ``s = W' x``, x centred per film, and
   ``rho = 1 - lam / 2``, the AR(1) a slow-feature kernel implies.
 
-A boundary's value is the mean of its statistic over the bins whose start
-lies within ``tol`` (1 s) of it. Its controls are same-film bins more than
-``exclude`` (2 s) from every boundary at every level, whose window lies
-inside the film and whose distance to the nearest cut is within a caliper of
-the boundary's own (.25 s, widened to .5 s below 3 controls; otherwise the
-boundary is dropped). ``delta = window(boundary) - mean(window(controls))``;
+Every window, a boundary's and a control's, is the same: the mean of the
+statistic over the ``2 * half + 1`` bins centred on one bin, with
+``half = round(tol / window)`` (``tol`` 1 s at .5 s bins: 5 bins). A
+boundary is snapped to its nearest bin, ``round(onset / window)``, so the two
+sides always average the same number of bins; one whose window would leave
+the film (its bin within ``half`` of either end) is dropped and counted. Its
+controls are same-film bins more than ``exclude`` (2 s) from every boundary
+at every level, whose window lies inside the film and whose distance to the
+nearest cut is within a caliper of the boundary's own (.25 s, widened to .5 s
+below 3 controls; otherwise the boundary is dropped). ``delta = window(boundary) - mean(window(controls))``;
 ``delta_std`` divides by the SD of the film's control windows (film-SD units).
 
 Film effect: each film's mean delta. The statistic is the mean of the
@@ -120,12 +124,6 @@ def _window_series(v: np.ndarray, half: int) -> np.ndarray:
         return np.where(c > 0, s / c, np.nan)
 
 
-def _window_at(v: np.ndarray, t: float, window: float, tol: float) -> float:
-    sel = np.abs(np.arange(len(v)) * window - t) <= tol + 1e-9
-    x = v[sel]
-    return float(np.nanmean(x)) if np.isfinite(x).any() else np.nan
-
-
 def match(series: dict[str, np.ndarray], bounds: dict[str, np.ndarray], all_bounds: dict[str, np.ndarray],
           cuts: dict[str, np.ndarray], annotator: dict[str, str], *, window: float, tol: float,
           exclude: float) -> pd.DataFrame:
@@ -145,7 +143,10 @@ def match(series: dict[str, np.ndarray], bounds: dict[str, np.ndarray], all_boun
         dc = nearest(ct, cut)
         sd = float(np.nanstd(win[cj])) if len(cj) > 1 else np.nan
         for bt in b:
-            wb = _window_at(v, bt, window, tol)
+            # the boundary's bin on the grid; its window is the one a control centred there would get
+            bi = int(round(bt / window))
+            edge = not half <= bi < len(v) - half
+            wb = np.nan if edge else float(win[bi])
             db = float(nearest(bt, cut)[0])
             # a film with no cut puts every bin at distance inf; inf - inf is NaN, so match those as equal
             gap = np.where(np.isinf(dc) & np.isinf(db), 0.0, np.abs(dc - db))
@@ -154,7 +155,7 @@ def match(series: dict[str, np.ndarray], bounds: dict[str, np.ndarray], all_boun
                 pool, cal = cj[gap <= c], c
                 if len(pool) >= MIN_POOL:
                     break
-            drop = len(pool) < MIN_POOL or not np.isfinite(wb)
+            drop = edge or len(pool) < MIN_POOL or not np.isfinite(wb)
             delta = np.nan if drop else wb - float(np.mean(win[pool]))
             rows.append({"stimulus_id": s, "annotator": annotator[s], "time": float(bt), "d_cut": db,
                          "n_pool": int(len(pool)), "caliper": cal, "dropped": bool(drop), "window_value": wb,

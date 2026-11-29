@@ -1267,3 +1267,39 @@ def test_cli_compare_and_select_keep_zero_padded_ids(tmp_path):
     assert main(["bench", "select", a, b, "--statistic", "pct_beaten", "-o", str(out), "--tag", "b2"]) == 0
     for f in ("compare_retrieval__q-qn.items.csv", "retrieval__b2.items.csv"):
         assert set(pd.read_csv(out / f, dtype={"stimulus_id": str})["stimulus_id"]) == set(q.labels)
+
+
+# ------------------------------------------------ boundary windows on the grid
+
+
+def test_boundary_window_spans_as_many_bins_as_a_control_window():
+    from psytwill.bench.boundary import match
+
+    # a null: the statistic spikes at every cut bin and nowhere else, and boundaries sit on cuts, off the grid
+    window, tol = 0.5, 1.0
+    v = np.zeros(400)
+    cuts = np.arange(10, 190, 7.0) + 0.23
+    v[np.floor(cuts / window).astype(int)] = 1.0
+    bt = cuts[::3]
+    df = match({"f": v}, {"f": bt}, {"f": bt}, {"f": cuts}, {"f": "a"}, window=window, tol=tol, exclude=2.0)
+    kept = df[~df["dropped"]]
+    assert len(kept) == len(bt)
+    # both windows hold the one spike among 5 bins, so nothing tied to the boundaries is left
+    np.testing.assert_allclose(kept["window_value"], 1 / 5)
+    np.testing.assert_allclose(kept["delta"], 0.0, atol=1e-12)
+
+
+def test_boundary_too_near_a_film_edge_for_a_full_window_is_dropped_and_counted():
+    from psytwill.bench.boundary import boundary, match
+
+    rng = np.random.default_rng(47)
+    v = rng.normal(size=60)  # 30 s at 0.5 s bins; half = 2 bins
+    b = np.array([0.6, 15.0, 29.1])  # bins 1 and 58 are within 2 bins of an end
+    df = match({"f": v}, {"f": b}, {"f": b}, {"f": np.array([])}, {"f": "a"}, window=0.5, tol=1.0, exclude=2.0)
+    assert df["dropped"].tolist() == [True, False, True]
+    assert df.loc[df["dropped"], "delta"].isna().all() and df.loc[df["dropped"], "window_value"].isna().all()
+    sm, bd, cuts, dur = _films_with_events(rng, n_films=4)
+    bd = pd.concat([bd, pd.DataFrame([("film0", "C", 0.5, "a1")], columns=bd.columns)], ignore_index=True)
+    items, s = boundary(sm, bd, cuts, dur, level="C", window=0.5, n_perm=20, n_boot=10)
+    edge = items[(items["stimulus_id"] == "film0") & (items["time"] == 0.5)]
+    assert edge["dropped"].all() and s["change"]["n_dropped"] >= 1

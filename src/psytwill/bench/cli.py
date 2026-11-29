@@ -641,7 +641,8 @@ def register(sub) -> None:
                     help="table with stimulus_id, duration: each film's scored span, from 0")
     bd.add_argument("--sfa-kernel", help="npz holding <prefix>W (d, k) and <prefix>lam (k,): adds pe_sfa")
     bd.add_argument("--sfa-prefix", default="", help="array-name prefix in --sfa-kernel")
-    bd.add_argument("--tol", type=float, default=1.0, help="half-width of a boundary's window, seconds")
+    bd.add_argument("--tol", type=float, default=1.0,
+                    help="half-width of every window (boundary and control), seconds; rounded to whole bins")
     bd.add_argument("--exclude", type=float, default=2.0, help="controls lie further than this from any boundary")
     bd.add_argument("--n-perm", type=int, default=10_000, help="sign-flip draws")
     _common(bd)
