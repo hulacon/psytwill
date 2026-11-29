@@ -173,6 +173,12 @@ def project_onto_intervals(
 
     ``bins`` selects all bins (the measurement), or the odd/even-ranked bins
     within each interval (the two halves of a split-half stability ceiling).
+    The ranks are shared across models: bins are ranked over the distinct
+    time bins any model has in the interval, so every model's odd half (and
+    even half) covers the same clock ticks and the halves compare across
+    models on one clock. A sparse model can therefore fall entirely into one
+    half; in the other it emits NaN rows (and ``_n_pooled`` 0), never a
+    dropped model.
     """
     if not window > 0:
         raise InputError(f"window must be positive seconds, got {window}")

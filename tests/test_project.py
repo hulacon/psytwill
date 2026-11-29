@@ -284,6 +284,22 @@ def test_a_model_with_no_bins_in_one_half_keeps_its_rows(tmp_path, intervals, ha
     assert out.loc[out["feature"] == "o0", "extractor"].notna().all()
 
 
+def test_odd_even_ranks_are_shared_across_models(tmp_path, intervals):
+    # in [1, 3) "dense" has bins 1.0..2.5 (ranks 0..3); "sparse" has only
+    # 1.5 and 2.5, both odd on the shared clock, so its even half is empty
+    rows = [("clipA", t, "dense", "d0", float(t)) for t in np.arange(0, 4, 0.5)]
+    rows += [("clipA", t, "sparse", "s0", float(t)) for t in (1.5, 2.5)]
+    p = tmp_path / "g.parquet"
+    long_form(rows).to_parquet(p, index=False)
+    odd, _ = project_onto_intervals(p, intervals, window=0.5, bins="odd")
+    even, _ = project_onto_intervals(p, intervals, window=0.5, bins="even")
+    assert cell(odd, "clipA", 1, "dense", "d0") == pytest.approx(2.0)  # 1.5, 2.5
+    assert cell(odd, "clipA", 1, "sparse", "s0") == pytest.approx(2.0)  # the same ticks
+    assert cell(even, "clipA", 1, "dense", "d0") == pytest.approx(1.5)  # 1.0, 2.0
+    assert np.isnan(cell(even, "clipA", 1, "sparse", "s0"))
+    assert cell(even, "clipA", 1, "sparse", "sparse_n_pooled") == 0.0
+
+
 @pytest.mark.parametrize("window", [0.0, -0.5])
 def test_window_must_be_positive(gridded, intervals, window):
     with pytest.raises(InputError, match="window"):
