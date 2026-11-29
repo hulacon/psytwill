@@ -479,6 +479,9 @@ def refresh_group_labels(table: str | Path) -> dict[str, dict | None]:
     meta_path = Path(table).with_suffix(".meta.json")
     meta = json.loads(meta_path.read_text())
     entries = meta.get("inputs", [])
+    # per-input fields can change while the kept block does not (an older
+    # input's labels), so they are part of what decides a rewrite
+    inputs_before = json.dumps(entries, sort_keys=True)
     held: dict[str, LabelSource] = {}
     for entry in entries:
         side = load_sidecar(entry["path"])
@@ -497,12 +500,13 @@ def refresh_group_labels(table: str | Path) -> dict[str, dict | None]:
     before = (meta.get("schema_version"), meta.get("model_labels"), meta.get("model_labels_from"))
     meta["model_labels"], meta["model_labels_from"] = labels, origin
     meta["schema_version"] = _schema_max(meta.get("schema_version"), "1.2")
-    if before != (meta["schema_version"], labels, origin):
+    if (before != (meta["schema_version"], labels, origin)
+            or json.dumps(entries, sort_keys=True) != inputs_before):
         meta.setdefault("refreshed", []).append({
             "by": f"psytwill {__version__}",
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "fields": ["schema_version", "inputs.*.models.*.labels_sha256", "model_labels",
-                       "model_labels_from"],
+            "fields": ["schema_version", "inputs.*.models.*.labels_sha256", "inputs.*.sidecar_created_at",
+                       "model_labels", "model_labels_from"],
             "from_schema_version": before[0],
         })
         _write_meta(meta_path, meta)

@@ -490,3 +490,24 @@ def test_write_labels_writes_nothing_when_the_column_dictionary_refuses(tmp_path
     with pytest.raises(SpaceError):
         write_labels([man("a", "probe"), man("b", "formula")], csv)
     assert not csv.exists()
+
+
+def test_refresh_labels_records_an_input_change_the_kept_block_hides(tmp_path):
+    # the older input's labels change, but the newer input's block is still the
+    # one kept: the table's model_labels do not move, its input digests must
+    old = labelled_fixture(tmp_path, name="a.csv", created_at="2026-01-01T00:00:00+00:00")
+    new = labelled_fixture(tmp_path, name="b.csv", created_at="2026-03-01T00:00:00+00:00",
+                           ids=[f"other{i:03d}" for i in range(60)])
+    table = _features(tmp_path, [old, new])
+    meta0 = json.loads(table.with_suffix(".meta.json").read_text())
+    side = old.with_suffix(".meta.json")
+    m = json.loads(side.read_text())
+    m["models"]["clip"]["labels"]["default"]["Description"] = "a reworded description"
+    side.write_text(json.dumps(m))
+    with pytest.warns(UserWarning, match="descriptive labels differ"):
+        assert main(["features", "--refresh-labels", str(table)]) == 0
+    meta1 = json.loads(table.with_suffix(".meta.json").read_text())
+    assert meta1["model_labels"] == meta0["model_labels"]
+    sha = lambda m: m["inputs"][0]["models"]["clip"]["labels_sha256"]
+    assert sha(meta1) != sha(meta0)
+    assert meta1["refreshed"]
