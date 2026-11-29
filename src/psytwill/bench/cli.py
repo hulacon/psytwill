@@ -27,13 +27,9 @@ def _ids(path) -> set[str]:
 
 
 def _keep(sm, drop: set[str]):
-    from psytwill.store import SpaceMatrix
+    from .core import _without
 
-    if not drop:
-        return sm
-    k = [i for i, lab in enumerate(sm.labels) if lab.split("|")[0] not in drop]
-    return SpaceMatrix(name=sm.name, labels=[sm.labels[i] for i in k], X=sm.X[k], features=sm.features,
-                       modality=sm.modality, extractor=sm.extractor, n_replicates=sm.n_replicates)
+    return _without(sm, drop) if drop else sm
 
 
 #: arms built by `_load` from a `a+b+c` model spec, keyed by spec; read back into each run's sidecar

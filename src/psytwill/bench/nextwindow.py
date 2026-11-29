@@ -126,8 +126,8 @@ def next_window(
     if items.empty:
         raise BenchError(f"no source window has a candidate more than {gap} bins from its target; "
                          "the films are too short for this gap")
-    summary: dict = {"n_films": int(items["stimulus_id"].nunique()), "horizon_bins": horizon, "gap_bins": gap, "metric": metric,
-                     "chance_pct_beaten": 0.5}
+    summary: dict = {"n_films": int(items["stimulus_id"].nunique()), "horizon_bins": horizon, "gap_bins": gap,
+                     "metric": metric, "chance_pct_beaten": 0.5}
     for p, d in items.groupby("predictor"):
         summary[p] = {"pct_beaten": bootstrap_mean(d["pct_beaten"], d["stimulus_id"], n_boot=n_boot, seed=seed),
                       "top1": bootstrap_mean(d["top1"].astype(float), d["stimulus_id"], n_boot=n_boot, seed=seed),
