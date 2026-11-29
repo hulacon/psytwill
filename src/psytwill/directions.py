@@ -157,9 +157,11 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
       k-dimensional span reproduces the reference's direction d. It is lenient
       inside the span: a direction is penalised only as far as the halves'
       spans differ from the reference's around it. The rotation is
-      **cross-fitted**: fitted on the first half of the finite rows (in their
-      given order) and rho scored on the rest, then the roles swapped and the
-      two rhos averaged, each part centred on its own rows. A rotation fitted
+      **cross-fitted**: the finite rows are split into two parts (alternating
+      rows, or whole units by hash parity when ``labels`` are given; see
+      below), the rotation is fitted on one part and rho scored on the other,
+      then the roles swapped and the two rhos averaged, each part centred on
+      its own rows. A rotation fitted
       on the rows it is scored on fits noise once k is a sizeable share of the
       rows (rho on independent noise is then clearly positive); fitted on
       other rows it cannot. It needs 3 finite rows in each part, and at least
