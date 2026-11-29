@@ -298,7 +298,13 @@ def split_members(models: Sequence[str]) -> list[str]:
 # per class, pooled and per corpus, and every undeclared presence pattern with
 # its own k'. Older manifests lack it; `placement_contract(fit.map, fit.k)`
 # recomputes the data-free part.
-SPACE_SCHEMA_VERSION = "1.24"
+# 1.25: outside targets under variance kept (psytwill-space 0.3.0 rule 6.4,
+# the membership pass's coverage read): `per_target[t]` carries the
+# variance-kept summary (`var_kept_worst`, per fold, per corpus) of an OLS
+# map from the block's scores at k, with `covered` and `estimator`; curve rows
+# with `role` "target". `fixed_k_capped` ({asked, used}, else null): a
+# `fixed_k` above the concatenation's rank lowered to it (`cap_fixed_k`).
+SPACE_SCHEMA_VERSION = "1.25"
 TARGET_ROW_MODES = ("narrow", "block")
 WINDOW_SOURCES = ("sidecar", "battery", "undeclared")
 
@@ -1572,6 +1578,76 @@ def variance_kept_cells(ho: _HeldOut, k: int, members: Sequence[str], present: d
     return out
 
 
+#: rule 6.4's read of a member outside the block (DECIDED 2026-11-28, Ben)
+TARGET_ESTIMATOR = ("ols_member_scale: an unpenalised least-squares map (with intercept) from the block's scores "
+                    "at k to the target's whitened coordinates, fit on each train fold where the target is present "
+                    "and the row placed; scored on the held-out rows as 1 - ||T - Y||^2 / ||T||^2 at the target's "
+                    "own scale (alpha 0), T centred on the train-fold mean (psytwill-space 0.3.0 rule 6.4)")
+
+
+def target_variance_kept_cells(bm: BlockMap, whiteners: dict[str, "SpaceWhitener"], aligned: dict[str, SpaceMatrix],
+                               targets: Sequence[str], train: np.ndarray, test: np.ndarray,
+                               present: dict[str, np.ndarray], k: int, corpora: np.ndarray | None = None, *,
+                               low_variance: float = LOW_VARIANCE_RATIO, min_rows: int = MIN_CELL_ROWS) -> list[dict]:
+    """Rule 6.4 on one fold: how much of each outside target the block recovers at ``k``.
+
+    The target never enters the block, so it has no columns to reconstruct.
+    On the fold's training rows where the target is present and the row is
+    placed at k, an OLS map (with intercept) goes from the block scores S_k to
+    the target's whitened coordinates (its whitener fitted on those training
+    rows). On the held-out rows the same cells as :func:`variance_kept_cells`
+    are scored, at the target's own scale: pooled and per corpus, with rule
+    5.2's ``low_variance`` and ``min_rows`` statuses. A fold with fewer
+    training rows than k + 1 scores every cell ``too_few_rows``.
+    """
+    k = int(k)
+    S_tr = bm.scores(aligned, rows=train, k=k)
+    S_te = bm.scores(aligned, rows=test, k=k)
+    ok_tr, ok_te = np.isfinite(S_tr).all(axis=1), np.isfinite(S_te).all(axis=1)
+    scopes: list[tuple[str, np.ndarray | None]] = [("all", None)]
+    if corpora is not None:
+        names = sorted(set(np.asarray(corpora).tolist()))
+        if len(names) > 1:
+            scopes += [(c, np.asarray(corpora) == c) for c in names]
+    out = []
+    for t in targets:
+        w = whiteners[t]
+        own = 1.0 / np.asarray(w.scales, dtype=float)
+        tr = ok_tr & present[t][train]
+        te = ok_te & present[t][test]
+        rows_te = np.flatnonzero(te)
+        T = w.transform(np.asarray(aligned[t].X, dtype=float)[test][rows_te]) * own
+        if int(tr.sum()) > k + 1:
+            Xtr = np.column_stack([np.ones(int(tr.sum())), S_tr[tr]])
+            Ttr = w.transform(np.asarray(aligned[t].X, dtype=float)[train][tr])
+            B = np.linalg.lstsq(Xtr, Ttr, rcond=None)[0]
+            Y = (np.column_stack([np.ones(rows_te.size), S_te[rows_te]]) @ B) * own
+        else:
+            Y = None
+        pooled_var = float(((T - T.mean(axis=0)) ** 2).sum() / rows_te.size) if rows_te.size else 0.0
+        for scope, in_scope in scopes:
+            pick = np.arange(rows_te.size) if in_scope is None else np.flatnonzero(in_scope[rows_te])
+            row = {"member": t, "k": k, "corpus": scope, "n_rows": int(pick.size),
+                   "var_ratio": None, "status": "scored", "var_kept": None}
+            if pick.size < min_rows or Y is None:
+                row["status"] = "too_few_rows"
+                out.append(row)
+                continue
+            Tc, Yc = T[pick], Y[pick]
+            cvar = float(((Tc - Tc.mean(axis=0)) ** 2).sum() / pick.size)
+            row["var_ratio"] = cvar / pooled_var if pooled_var > 0 else None
+            den = float((Tc ** 2).sum())
+            if den <= 0:
+                row["status"] = "no_variance"
+                out.append(row)
+                continue
+            row["var_kept"] = 1.0 - float(((Tc - Yc) ** 2).sum()) / den
+            if in_scope is not None and cvar < low_variance * pooled_var:
+                row["status"] = "low_variance"
+            out.append(row)
+    return out
+
+
 def _worst_cells(rows: list[dict], members: Sequence[str]) -> dict[str, dict | None]:
     """Per member, the scored cell with the lowest variance kept (None: no scored cell)."""
     worst: dict[str, dict | None] = {m: None for m in members}
@@ -1741,6 +1817,7 @@ def fit_block(
     attach: Sequence[str] = (),
     member_gates: dict[str, Sequence[str]] | None = None,
     placement_cond_max: float | None = None,
+    cap_fixed_k: bool = False,
 ) -> BlockFit:
     """Fit one private block; see the module docstring for the pipeline.
 
@@ -1767,8 +1844,15 @@ def fit_block(
     binder of higher rank stays, for a logged class-6 decision. ``attach``
     names declared members kept out of the block
     from the start, as a source fit's moves (``space fit --like``). The
-    criterion reads no outside ``targets`` (their coverage estimator is the
-    membership pass's, rule 6.4) and is not weighted. ``"ridge"``: the 0.1-0.2.x
+    criterion is not weighted. Outside ``targets`` never decide k; at the
+    fit's k each is scored by rule 6.4's coverage read
+    (:func:`target_variance_kept_cells`: an OLS map from the block's scores
+    to the target's whitened coordinates on each train fold, scored held out
+    at the target's own scale), recorded in ``per_target`` with ``covered``
+    (worst scored cell >= ``var_kept_floor``). ``cap_fixed_k`` lowers a
+    ``fixed_k`` above the concatenation's rank to that rank, recorded as
+    ``fixed_k_capped`` (a leave-one-out or guard block can have fewer
+    directions than the base block's k). ``"ridge"``: the 0.1-0.2.x
     ridge R^2 + neighbour-overlap criterion below (``r2_min`` ... ``block_size``,
     ``per_corpus``), kept to rebuild a 0.2.x fit as it was. ``k_schedule``
     defaults to :data:`VARIANCE_KEPT_K_SCHEDULE` or :data:`DEFAULT_K_SCHEDULE`.
@@ -1858,11 +1942,6 @@ def fit_block(
     if ridge:
         _check_perm_floor(n_perm, alpha)
         _check_eval_blocks(eval_n, block_size)
-    elif targets and score:
-        raise SpaceError(
-            f"outside targets {list(targets)} are not read by the variance-kept criterion: a target's "
-            "coverage is the block without it at its k (psytwill-space 0.3.0 rule 6.4), read by the "
-            "membership pass. Score them with criterion='ridge' (0.2.x) or fit without them.")
     elif not 0 < var_kept_floor <= 1:
         raise SpaceError(f"var_kept_floor must be in (0, 1], not {var_kept_floor}")
     if k_schedule is None:
@@ -2077,6 +2156,7 @@ def fit_block(
                                                                  corpus_weight_exponent_)
 
     members_declared = list(members)
+    fixed_k_capped: dict | None = None
     auto_attached: list[dict] = []
     auto_attach_not_kept: list[dict] = []
     k_walks: list[dict] = []
@@ -2092,7 +2172,10 @@ def fit_block(
                       for train, _ in folds] if score else [])
         k_top = min(fm.k_max for fm in fold_maps) if score else None
         if fixed_k is not None and score and int(fixed_k) > k_top:
-            raise SpaceError(f"fixed k {fixed_k} exceeds the concatenation's rank {k_top}")
+            if not cap_fixed_k:
+                raise SpaceError(f"fixed k {fixed_k} exceeds the concatenation's rank {k_top}")
+            fixed_k_capped = {"asked": int(fixed_k), "used": int(k_top), "reason": "concatenation rank"}
+            fixed_k = int(k_top)
         schedule = ([] if not score else [int(fixed_k)] if fixed_k is not None
                     else _vk_schedule(k_schedule, k_top))
         curve: list[dict] = []
@@ -2156,6 +2239,19 @@ def fit_block(
         auto_attach_not_kept = auto_attached[final_walk:]
         auto_attached = auto_attached[:final_walk]
         defer = [m for m in defer if m in members]
+        if targets and score:
+            # rule 6.4: each outside target at the block's k (the walked k, or the
+            # top of the schedule when none passed), on the kept walk's fold maps
+            k_t = chosen if chosen is not None else schedule[-1]
+            target_whiteners = [{t: _fit_target_whitener(aligned[t], train, _weights(train), member_scaling)
+                                 for t in targets} for train, _ in folds]
+            for fi, (fm, (train, test)) in enumerate(zip(fold_maps, folds)):
+                for r in target_variance_kept_cells(fm, target_whiteners[fi], aligned, targets, train, test,
+                                                    present, k_t, None if corp is None else corp[test],
+                                                    low_variance=low_variance, min_rows=min_cell_rows):
+                    r.update(criterion="variance_kept", walk=final_walk, fold=fi, role="target", decides=False,
+                             passed=None if r["status"] != "scored" else bool(r["var_kept"] >= var_kept_floor))
+                    _record_vk(r)
     else:
         corp = np.asarray(corpora) if per_corpus else None
         corpus_names = sorted(set(corp.tolist())) if per_corpus else []
@@ -2398,7 +2494,24 @@ def fit_block(
                               "unscoreable": r["unscoreable"], "spread": r["spread"]}
                 for r in deciding}
     per_target = {}
-    for t in targets:
+    for t in targets if not ridge else ():
+        rows_t = [r for r in curve if r["member"] == t and r.get("role") == "target"]
+        summ = _vk_member_summary(rows_t, t, var_kept_floor, score, corp is not None)
+        summ["covered"] = summ.pop("passed_all_folds")
+        per_target[t] = {
+            "whitened_rank": target_whiteners[0][t].rank if target_whiteners else None,
+            "dim": aligned[t].dim,
+            "dropped_columns": dropped_columns.get(t, []),
+            "low_support_columns": low_support.get(t, []),
+            "labelled": lp.resolved.get(t) is not None,
+            "labels": lp.resolved.get(t),
+            "bookkeeping_columns": lp.bookkeeping.get(t, []),
+            "rows_present": int(present[t].sum()),
+            "estimator": TARGET_ESTIMATOR,
+            "k": rows_t[0]["k"] if rows_t else None,
+            **summ,
+        }
+    for t in targets if ridge else ():
         at_k = [r for r in curve if r["member"] == t and r["k"] == walked]
         rows = [r for r in at_k if r["corpus"] == "all"]
         deciding = [r for r in at_k if r["corpus"] != "all"] if per_corpus else rows
@@ -2536,6 +2649,7 @@ def fit_block(
         "block_eigenvalues": [float(v) for v in final.block_eigenvalues],
         "per_member": per_member,
         "outside_targets": targets,
+        "fixed_k_capped": fixed_k_capped,
         "per_target": per_target,
         "target_rows": {"mode": target_rows,
                         # rows the table lacks + rows the target is undefinable on

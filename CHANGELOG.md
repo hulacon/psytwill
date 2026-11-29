@@ -3,6 +3,48 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.81.0 — 2026-11-28
+
+Minor: the membership pass (psytwill-space 0.3.0 rules 6.1–6.10). Space schema
+1.24 → 1.25.
+
+### Added
+- **Outside targets under variance kept** (rule 6.4). These are lifted from
+  0.78.0's refusal. A target never decides k. At the fit's k it is scored by
+  `target_variance_kept_cells`: an unpenalised least-squares map (with
+  intercept) from the block's scores to the target's whitened coordinates,
+  fit per train fold where the target is present. It is scored held out at
+  the target's own scale, pooled and per corpus, with rule 5.2's cell
+  statuses. `per_target[t]` carries the variance-kept summary, `covered`
+  (worst scored cell ≥ the floor), `k` and `estimator`. Curve rows are
+  `role: target`.
+- **`space fit --drop-members`** (with `--like`) drops members without
+  scoring them; it builds the nameable guard's block.
+- **`space fit --cap-k-at-rank`** lowers a fixed k above the block's rank to
+  that rank instead of refusing, recorded as `fixed_k_capped`.
+  `fit_block(cap_fixed_k=True)` does the same.
+- **`psytwill.membership`** and **`space membership plan | decide`**:
+  - `plan --prereg P.toml` reads the prereg strictly, with candidates
+    declaring rule 6.10's fields. It freezes the prereg and the base fit by
+    sha256 and writes `plan.json` and `fits.txt`: one `--like base
+    --leave-out m` fit per incumbent; one guard fit per nameable incumbent,
+    whose block is the nameable rest (nameable from the base fit's Contract B
+    labels, or declared); and one coverage fit per candidate. All run at the
+    base block's k, with `--target-rows block --cap-k-at-rank`.
+  - `decide --plan` applies rule 6.2's order: V0 validity (Holm over
+    columns), redundancy (covered ≥ .80), the nameable guard, external
+    rescue (a per-subject Holm, share ≥ 2/3, median ΔR² ≥ .002), the AND-rule
+    entry (not covered, plus a gap gain with Holm over targets) and the
+    attached tier.
+  - The prune set is checked jointly, greedily and highest coverage first,
+    with one `joint__…` fit per step listed in `fits_joint.txt`. This
+    follows 0.2.x's "joint, then greedy prune sets".
+  - Pruned nameable members keep an axis-glossary label.
+  - Nothing is decided while an evidence file or a fit is missing; every
+    missing one is named. A prereg or base changed after `plan` is refused.
+  - `membership.json` records the dispositions, each with its evidence
+    (manifest and file shas).
+
 ## 0.80.0 — 2026-11-28
 
 Minor: read-time metric views (psytwill-space 0.3.0 rules 3e.2, 4.2–4.4,

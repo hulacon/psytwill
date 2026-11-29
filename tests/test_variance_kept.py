@@ -138,7 +138,7 @@ class TestWalk:
         fit = fit_block(spaces, ["a", "b", "c", "d"], block="T", **KW)
         man = fit.manifest
         assert man["criterion"]["name"] == DEFAULT_CRITERION == "variance_kept"
-        assert man["space_schema_version"] == SPACE_SCHEMA_VERSION == "1.24"
+        assert man["space_schema_version"] == SPACE_SCHEMA_VERSION == "1.25"
         worst = pd.DataFrame([r for r in fit.curve if r["status"] == "scored"]).groupby(["k", "member"])["var_kept"].min()
         ks = sorted({r["k"] for r in fit.curve})
         assert ks[-1] == fit.k  # the walk stopped at the first pass
@@ -166,12 +166,56 @@ class TestWalk:
         assert "r" in fit.members and fit.manifest["auto_attached"] == []
         assert fit.k <= 4
 
-    def test_targets_are_refused(self, spaces):
-        with pytest.raises(SpaceError, match="rule 6.4"):
-            fit_block(spaces, ["a", "b"], block="T", targets=["c"], **KW)
-        ridge = fit_block(spaces, ["a", "b"], block="T", targets=["c"], criterion="ridge",
-                          n_perm=150, eval_n=None, k_nn=10, **KW)
-        assert ridge.manifest["criterion"]["name"] == "ridge" and "c" in ridge.manifest["per_target"]
+    def test_outside_targets_are_read_by_rule_6_4(self, spaces):
+        """c shares the block's latent space (covered); d is independent of it (not covered)."""
+        fit = fit_block(spaces, ["a", "b"], block="T", targets=["c", "d"], fixed_k=8, **KW)
+        pt = fit.manifest["per_target"]
+        assert pt["c"]["covered"] is True and pt["c"]["var_kept_worst"] > 0.95
+        assert pt["d"]["covered"] is False and pt["d"]["var_kept_worst"] < 0.2
+        assert pt["c"]["k"] == 8 and "ols_member_scale" in pt["c"]["estimator"]
+        assert len(pt["c"]["var_kept_per_fold"]) == 3
+        rows = [r for r in fit.curve if r["role"] == "target"]
+        assert rows and not any(r["decides"] for r in rows) and "c" not in fit.members
+
+    def test_target_estimator_matches_an_independent_ols(self, spaces):
+        from psytwill.space import (_fit_target_whitener, _folds, fit_block_map, target_variance_kept_cells)
+        from psytwill.store import align_spaces
+
+        aligned, _ = align_spaces({m: spaces[m] for m in ("a", "b", "d")})
+        (train, test), *_ = _folds(N, 3, None, 0)
+        bm = fit_block_map(aligned, ["a", "b"], train)
+        w = _fit_target_whitener(aligned["d"], train, None, "pr")
+        present = {m: member_present(aligned[m]) for m in aligned}
+        (cell,) = target_variance_kept_cells(bm, {"d": w}, aligned, ["d"], train, test, present, 4)
+        S_tr, S_te = bm.scores(aligned, rows=train, k=4), bm.scores(aligned, rows=test, k=4)
+        own = np.sqrt(w.eigenvalues)  # pr: 1/scales
+        T_tr = w.transform(aligned["d"].X[train])
+        T_te = w.transform(aligned["d"].X[test]) * own
+        X = np.column_stack([np.ones(len(train)), S_tr])
+        B = np.linalg.pinv(X) @ T_tr
+        Y = (np.column_stack([np.ones(len(test)), S_te]) @ B) * own
+        ref = 1 - ((T_te - Y) ** 2).sum() / (T_te ** 2).sum()
+        assert cell["var_kept"] == pytest.approx(ref, abs=1e-10) and cell["status"] == "scored"
+
+    def test_target_absent_rows_are_not_scored(self, spaces):
+        sp = dict(spaces)
+        X = sp["c"].X.copy()
+        X[: N // 4] = np.nan
+        sp["c"] = SpaceMatrix(name="c", labels=sp["c"].labels, X=X, features=sp["c"].features)
+        nulls = {"a": None, "b": None, "c": {f: {"means": "undefined", "when": "gate"} for f in sp["c"].features}}
+        fit = fit_block(sp, ["a", "b"], block="T", targets=["c"], fixed_k=8, target_rows="block",
+                        nulls=nulls, **KW)
+        pt = fit.manifest["per_target"]["c"]
+        assert pt["rows_present"] == N - N // 4
+        assert sum(pt["n_rows_per_fold"]) == N - N // 4 and pt["covered"] is True
+
+    def test_fixed_k_above_rank_is_capped_only_when_asked(self, spaces):
+        with pytest.raises(SpaceError, match="exceeds"):
+            fit_block(spaces, ["c", "r"], block="T", fixed_k=40, **KW)
+        fit = fit_block(spaces, ["c", "r"], block="T", fixed_k=40, cap_fixed_k=True, targets=["b"], **KW)
+        cap = fit.manifest["fixed_k_capped"]
+        assert cap["asked"] == 40 and cap["used"] == fit.k < 40
+        assert fit.manifest["per_target"]["b"]["k"] == fit.k
 
     def test_fixed_k_is_a_diagnostic_and_moves_nothing(self, spaces):
         fit = fit_block(spaces, ["a", "b", "r"], block="T", fixed_k=2, **KW)
@@ -335,16 +379,27 @@ class TestCLI:
         assert v["criterion"]["name"] == "variance_kept" and v["fixed_k"] is None
         assert v["like"]["source_criterion"] == "ridge" and v["k_walks"]
 
-    def test_targets_and_leave_out_are_refused_before_loading(self, tables, tmp_path, capsys):
+    def test_leave_out_and_drop_members_score_the_left_out(self, tables, tmp_path, capsys):
         out = tmp_path / "space"
-        assert main(["space", "fit", "--features", *map(str, tables), "--members", "a", "--targets", "b",
-                     "--block", "T", *ARGS, "-o", str(out)]) != 0
-        err = capsys.readouterr()
-        assert "rule 6.4" in err.err and "loaded" not in err.out
-        assert main(["space", "fit", "--features", *map(str, tables), "--members", "a,b", "--block", "T",
+        assert main(["space", "fit", "--features", *map(str, tables), "--members", "a,b,r", "--block", "T",
                      *ARGS, "-o", str(out), "--stem", "T"]) == 0
-        assert main(["space", "fit", "--like", str(out / "T.json"), "--leave-out", "b", "-o", str(out)]) != 0
-        assert "--leave-out" in capsys.readouterr().err
+        base = json.loads((out / "T.json").read_text())
+        # LOMO: b left out of the block, scored at the base k (r stays attached, as the source moved it)
+        assert main(["space", "fit", "--like", str(out / "T.json"), "--leave-out", "b", "--target-rows", "block",
+                     "--cap-k-at-rank", "-o", str(out), "--stem", "L_b"]) == 0
+        lo = json.loads((out / "L_b.json").read_text())
+        assert lo["members"] == ["a"] and lo["outside_targets"] == ["b"] and lo["like"]["left_out"] == ["b"]
+        assert lo["per_target"]["b"]["covered"] is not None
+        assert lo["per_target"]["b"]["k"] == lo["k"] <= base["k"]
+        # the guard's form: drop a without scoring it, score b
+        assert main(["space", "fit", "--like", str(out / "T.json"), "--leave-out", "b", "--drop-members", "r",
+                     "--target-rows", "block", "--cap-k-at-rank", "-o", str(out), "--stem", "G_b"]) == 0
+        g = json.loads((out / "G_b.json").read_text())
+        assert g["outside_targets"] == ["b"] and g["like"]["dropped"] == ["r"] and "r" not in g["members"]
+        capsys.readouterr()
+        assert main(["space", "fit", "--features", *map(str, tables), "--members", "a", "--drop-members", "b",
+                     "--block", "T", *ARGS, "-o", str(out)]) != 0
+        assert "--drop-members" in capsys.readouterr().err
 
     def test_per_corpus_flag_is_the_ridge_criterions(self, tables, tmp_path, capsys):
         assert main(["space", "fit", "--features", *map(str, tables), "--members", "a,b", "--block", "T",
