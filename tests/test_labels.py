@@ -470,3 +470,23 @@ def test_created_at_orders_by_instant_and_unparseable_sorts_oldest():
     # a naive stamp reads as UTC, so it compares with an aware one
     assert _when("2026-01-01T13:00:00") > _when("2026-01-01T12:00:00+00:00")
 
+
+def test_window_values_must_be_finite():
+    from psytwill.labels import _is_seconds
+
+    assert not _is_seconds(float("inf")) and not _is_seconds(float("nan"))
+    for bad in ("nan", "inf"):
+        with pytest.raises(SpaceError):
+            parse_select(f"window_sec<={bad}")
+
+
+def test_write_labels_writes_nothing_when_the_column_dictionary_refuses(tmp_path):
+    from psytwill.labels import write_labels
+
+    entry = {"interpretability": "nameable", "derivation": "probe", "derived_from": "ck"}
+    man = lambda block, deriv: {"block": block, "members": ["m"], "per_member": {"m": {"labels": {
+        "m_000": {**entry, "derivation": deriv}}}}}
+    csv = tmp_path / "labels.csv"
+    with pytest.raises(SpaceError):
+        write_labels([man("a", "probe"), man("b", "formula")], csv)
+    assert not csv.exists()
