@@ -91,6 +91,9 @@ def fit_reconstruction(scores: SpaceMatrix, member: SpaceMatrix, *, alphas: Sequ
     X = scores.X[shared]
     Y = member.X[[pos[scores.labels[i]] for i in shared]]
     ok = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
+    if ok.sum() < MIN_FIT_ROWS:
+        raise BenchError(f"only {int(ok.sum())} of {len(shared)} shared fit rows are complete (no NaN in the "
+                         f"block scores or {member.name!r}); the map needs {MIN_FIT_ROWS}")
     X, Y = X[ok], Y[ok]
     groups = np.array([scores.labels[i].split("|")[0] for i in np.array(shared)[ok]])
     rng = np.random.default_rng(seed)
@@ -118,7 +121,12 @@ def write_reconstruction(lm, apply: SpaceMatrix, *, name: str, member: SpaceMatr
     wide = pd.DataFrame(Y, columns=feats)
     for j, k in enumerate(key):
         col = [p[j] for p in parts]
-        wide.insert(j, k, pd.to_numeric(col) if k != "stimulus_id" else col)
+        if k != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except ValueError:  # a string-valued key part (a voice, a speaker) stays as written
+                pass
+        wide.insert(j, k, col)
     long = wide.melt(id_vars=list(key), var_name="feature", value_name="value")
     long.insert(len(key), "model", name)
     long["value_str"] = pd.Series([None] * len(long), dtype="string")

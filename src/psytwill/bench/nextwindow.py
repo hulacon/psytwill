@@ -11,7 +11,8 @@ also removes the source whenever ``gap >= horizon``). Two predictors:
   space changes which of its directions are slow. Read a model's
   ``ridge`` score against its own ``persistence`` score.
 - ``ridge``: a map from window j to window j + horizon, fit on other films
-  (grouped folds, so no film is on both sides) and applied to this one.
+  (folds of whole films, shuffled by ``seed``, so no film is on both sides)
+  and applied to this one.
   Shrinkage pulls its predictions toward the mean window, so it can score
   *below* persistence even when it has learned something.
 - ``delta``: persistence plus a ridge map of the change (j -> j + horizon
@@ -98,7 +99,7 @@ def next_window(
     for p in ("ridge", "delta"):
         if p not in predictors:
             continue
-        for tr, te in folds(np.arange(len(fl)), min(n_splits, len(fl)), seed):
+        for tr, te in folds(len(fl), min(n_splits, len(fl)), seed):  # folds of films, seeded
             Xtr = np.vstack([pairs[fl[i]][0] for i in tr])
             Ytr = np.vstack([pairs[fl[i]][1] for i in tr])
             lm = fit_map(Xtr, Ytr - Xtr if p == "delta" else Ytr, alphas)
@@ -123,8 +124,11 @@ def next_window(
             rows.append(r)
     items = pd.concat(rows, ignore_index=True)
     items = items[items["n_candidates"] > 1].reset_index(drop=True)
-    summary: dict = {"n_films": len(pairs), "horizon_bins": horizon, "gap_bins": gap, "metric": metric,
-                     "chance_pct_beaten": 0.5}
+    if items.empty:
+        raise BenchError(f"no source window has a candidate more than {gap} bins from its target; "
+                         "the films are too short for this gap")
+    summary: dict = {"n_films": int(items["stimulus_id"].nunique()), "horizon_bins": horizon, "gap_bins": gap,
+                     "metric": metric, "chance_pct_beaten": 0.5}
     for p, d in items.groupby("predictor"):
         summary[p] = {"pct_beaten": bootstrap_mean(d["pct_beaten"], d["stimulus_id"], n_boot=n_boot, seed=seed),
                       "top1": bootstrap_mean(d["top1"].astype(float), d["stimulus_id"], n_boot=n_boot, seed=seed),

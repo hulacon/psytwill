@@ -633,7 +633,8 @@ def test_rdm_ceiling_lower_is_leave_one_out_spearman():
     rng = np.random.default_rng(21)
     ids, Z, pairs = _judged(rng, n=12, n_part=4, noise=2.0)
     _, s = rdm(_sm("g", ids, Z), pairs, n_boot=20)
-    w = pairs.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity")
+    # every participant judged every pair here, so each rank-transformed RDM is its plain ranks
+    w = pairs.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity").rank()
     loo = [spearmanr(w[c], w.drop(columns=c).mean(axis=1))[0] for c in w.columns]
     up = [spearmanr(w[c], w.mean(axis=1))[0] for c in w.columns]
     assert s["ceiling_lower"]["mean"] == pytest.approx(np.mean(loo))
@@ -938,3 +939,645 @@ def test_compare_boundary_paired_on_shared_film_draws():
     assert same["change"]["diff"]["mean"] == 0 and same["change"]["ratio"]["lo"] == pytest.approx(1.0)
     _, s = compare_boundary(a, b, n_boot=300)
     assert s["change"]["diff"]["lo"] > 0 and s["change"]["ratio"]["mean"] > 1
+
+
+# ------------------------------------------------ non-finite scores, drop-ids before screening
+
+
+def test_identify_refuses_a_non_finite_score():
+    # a NaN correct score used to rank first (nothing compares above it) and a NaN distractor counted as beaten
+    S = np.array([[np.nan, 0.5, 0.2], [0.9, np.nan, 0.1]])
+    with pytest.raises(BenchError, match="non-finite"):
+        identify(S, np.array([0, 0]))
+    # a non-finite cell outside the candidate mask is not scored, so it does not stop the run
+    S = np.array([[1.0, 0.5, np.nan]])
+    r = identify(S, np.array([0]), np.array([[True, True, False]])).iloc[0]
+    assert r["n_candidates"] == 2 and r["pct_beaten"] == 1.0
+
+
+def test_drop_ids_leave_a_concatenated_arm_before_its_columns_are_screened_and_scaled(tmp_path):
+    pytest.importorskip("pyarrow")
+    from psytwill.bench.cli import _load
+
+    rng = np.random.default_rng(13)
+    ids = [f"s{i}" for i in range(20)]
+    a = _sm("a", ids, rng.normal(size=(20, 3)) * 100)
+    Xb = rng.normal(size=(20, 2))
+    Xb[4, 1] = np.nan  # a null on an item that is dropped
+    Xb[7, 0] = 1e3  # an outlier on another dropped item
+    b = _sm("b", ids, Xb)
+    fp = tmp_path / "x_features.parquet"
+    pd.concat([_long(a, "v").drop(columns="chunk_idx"), _long(b, "v").drop(columns="chunk_idx")]).to_parquet(fp)
+    sm, _ = _load([fp], "a+b", "stimulus_id", drop={"s4", "s7"})
+    assert sm.n == 18 and "s4" not in sm.labels and sm.dim == 5  # b's second column survives
+    np.testing.assert_allclose(sm.X.mean(0), 0, atol=1e-12)
+    np.testing.assert_allclose(sm.X.std(0), 1, atol=1e-12)
+
+
+def test_boundary_scores_a_film_with_no_cut():
+    from psytwill.bench.boundary import boundary
+
+    rng = np.random.default_rng(44)
+    sm, bd, cuts, dur = _films_with_events(rng)
+    items, _ = boundary(sm, bd, cuts[cuts["stimulus_id"] != "film0"], dur, level="C", window=0.5, n_perm=50,
+                        n_boot=20)
+    f0 = items[items["stimulus_id"] == "film0"]
+    assert len(f0) == 6 and not f0["dropped"].any() and (f0["n_pool"] >= 3).all()
+
+
+@pytest.mark.parametrize("k", ["query_segments", "query_window", "drop_ids"])
+def test_compare_refuses_retrieval_runs_that_pooled_or_dropped_the_query_side_differently(k):
+    base = {"n_splits": 5, "seed": 0, "within_stimulus": True, "target_segments": "s.csv", "target_window": 0.5,
+            "query_segments": "s.csv", "query_window": 1.0, "drop_ids": None}
+    C.check_params("retrieval", base, dict(base))
+    with pytest.raises(BenchError, match=k):
+        C.check_params("retrieval", base, base | {k: "other"})
+
+
+def test_split_half_reliability_survives_anticorrelated_halves_and_ignores_non_raters():
+    from psytwill.bench.rating import split_half_reliability
+
+    # two participants rate one way, two the opposite: some halves correlate at exactly -1
+    R = np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [3.0, 2.0, 1.0], [3.0, 2.0, 1.0]])
+    rel = split_half_reliability(R, n_splits=50)
+    assert np.isnan(rel["reliability"]) or rel["reliability"] < 1
+    # an affine anti-correlated pair whose floating-point r lands just above -1 is undefined too, not ~ -1e15
+    x = np.array([1.0, 2.0, 4.0])
+    y = -1.3 * x + 0.1
+    assert -1 < np.corrcoef(x, y)[0, 1] < -1 + 1e-12
+    near = split_half_reliability(np.array([x, x, y, y]), n_splits=50)
+    assert near["lo"] >= -1e6 and near["reliability"] == pytest.approx(1.0)
+    # a participant who rated nothing on this dimension is not one of its raters
+    rng = np.random.default_rng(25)
+    truth = rng.normal(size=40)
+    raters = truth + 0.5 * rng.normal(size=(6, 40))
+    with_blank = np.vstack([raters, np.full((6, 40), np.nan)])
+    a = split_half_reliability(raters, n_splits=30, seed=1)
+    b = split_half_reliability(with_blank, n_splits=30, seed=1)
+    assert b["half_size"] == 3 and b["reliability"] == pytest.approx(a["reliability"])
+    with pytest.raises(BenchError, match="at least 4"):
+        split_half_reliability(np.vstack([raters[:3], np.full((3, 40), np.nan)]))
+
+
+def _shared_space_pairs(rng, n_img=40, subjects=2):
+    """Each subject pairs every image once with a random word, in one shared space."""
+    Z = rng.normal(size=(n_img, 4))
+    image = _sm("img", [f"img{i:03d}" for i in range(n_img)], Z)
+    word = _sm("w", [f"w{i:03d}" for i in range(n_img)], Z + 0.3 * rng.normal(size=Z.shape))
+    rows = []
+    for s in range(subjects):
+        for i, j in zip(range(n_img), rng.permutation(n_img)):
+            c = Z[i] @ Z[j] / (np.linalg.norm(Z[i]) * np.linalg.norm(Z[j]))
+            rows.append({"subject": f"s{s}", "image_id": f"img{i:03d}", "word_id": f"w{j:03d}",
+                         "rating": c + 0.2 * rng.normal(), "recall": rng.normal()})
+    return image, word, pd.DataFrame(rows)
+
+
+def test_congruence_zero_shot_leaves_out_an_undefined_cosine_and_records_cosine():
+    rng = np.random.default_rng(26)
+    image, word, pairs = _shared_space_pairs(rng)
+    X = image.X.copy()
+    X[0] = 0.0  # an all-zero embedding has no direction
+    image = _sm("img", image.labels, X)
+    items, s = congruence(image, word, pairs, ["rating"], mode="zero-shot", metric="correlation", n_boot=50)
+    hit = items["image_id"] == "img000"
+    assert hit.any() and items.loc[hit, "congruence"].isna().all()
+    for sub in s["rating"]["per_subject"].values():
+        assert np.isfinite(sub["rho"])  # one undefined pair does not void its subject
+    assert s["rating"]["per_subject"]["s0"]["n"] == int(((items["subject"] == "s0") & ~hit).sum())
+    assert s["metric"] == "cosine"  # zero-shot always reads cosine, whatever --metric says
+
+
+def test_congruence_bootstrap_of_an_outcome_does_not_depend_on_the_others_listed():
+    rng = np.random.default_rng(27)
+    image, word, pairs = _shared_space_pairs(rng)
+    _, both = congruence(image, word, pairs, ["rating", "recall"], mode="zero-shot", n_boot=50)
+    _, alone = congruence(image, word, pairs, ["recall"], mode="zero-shot", n_boot=50)
+    assert both["recall"]["lo"] == alone["recall"]["lo"] and both["recall"]["hi"] == alone["recall"]["hi"]
+    a, _ = congruence(image, word, pairs, ["rating", "recall"], mode="zero-shot", n_boot=10)
+    b = a.assign(congruence=a["congruence"] + rng.normal(size=len(a)))
+    _, c_both = C.compare_congruence(a, b, ["rating", "recall"], n_boot=50)
+    _, c_alone = C.compare_congruence(a, b, ["recall"], n_boot=50)
+    assert c_both["recall"]["diff"] == c_alone["recall"]["diff"]
+
+
+def test_compare_congruence_refuses_runs_scored_against_different_outcomes():
+    rng = np.random.default_rng(28)
+    image, word, pairs = _shared_space_pairs(rng)
+    a, _ = congruence(image, word, pairs, ["rating"], mode="zero-shot", n_boot=10)
+    b = a.assign(rating=a["rating"] + 1.0)
+    with pytest.raises(BenchError, match="different"):
+        C.compare_congruence(a, b, ["rating"], n_boot=10)
+    with pytest.raises(BenchError, match="outcome"):
+        C.compare_congruence(a, b.drop(columns="rating"), ["rating"], n_boot=10)
+
+
+def test_compare_congruence_leaves_out_an_undefined_congruence():
+    rng = np.random.default_rng(29)
+    image, word, pairs = _shared_space_pairs(rng)
+    a, _ = congruence(image, word, pairs, ["rating"], mode="zero-shot", n_boot=10)
+    b = a.copy()
+    b.loc[0, "congruence"] = np.nan
+    _, s = C.compare_congruence(a, b, ["rating"], n_boot=20)
+    assert all(np.isfinite(v["diff"]) for v in s["rating"]["per_subject"].values())
+    # the interval's n counts the pairs it was drawn from, not the one left out
+    assert s["rating"]["diff"]["n"] == int(a["rating"].notna().sum()) - 1
+
+
+def test_boundary_drops_a_boundary_with_fewer_than_min_pool_controls():
+    from psytwill.bench.boundary import MIN_POOL, match
+
+    rng = np.random.default_rng(45)
+    v = rng.normal(size=30)  # 15 s at 0.5 s bins
+    df = match({"f": v}, {"f": np.array([7.5])}, {"f": np.array([7.5])}, {"f": np.array([7.5, 12.25])},
+               {"f": "a"}, window=0.5, tol=1.0, exclude=2.0)
+    r = df.iloc[0]
+    assert 0 < r["n_pool"] < MIN_POOL  # two controls, 12.0 and 12.5 s, at the widest caliper
+    assert r["dropped"] and np.isnan(r["delta"])
+
+
+def test_cli_boundary_reports_a_subset_with_too_few_films(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(46)
+    sm, bd, _, dur = _films_with_events(rng, n_films=4)
+    cuts = bd[["stimulus_id", "onset"]].rename(columns={"onset": "time"})  # every boundary sits on a cut
+    fp = tmp_path / "grid_frames_features.parquet"
+    _long_grid(sm, "x").to_parquet(fp, index=False)
+    paths = {}
+    for name, df in (("b", bd), ("c", cuts), ("d", dur)):
+        paths[name] = tmp_path / f"{name}.csv"
+        df.to_csv(paths[name], index=False)
+    out = tmp_path / "out"
+    assert main(["bench", "boundary", "--features", str(fp), "--model", "g", "--window", "0.5", "--boundaries",
+                 str(paths["b"]), "--level", "C", "--cuts", str(paths["c"]), "--durations", str(paths["d"]), "-o",
+                 str(out), "--tag", "oncut", "--n-boot", "20", "--n-perm", "50"]) == 0
+    side = json.loads((out / "boundary__oncut.json").read_text())
+    assert side["summary"]["change"]["far_from_cut_film_sd"] == {"n_films": 0}
+
+
+def test_cli_retrieval_records_both_sides_of_one_concatenated_spec(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(47)
+    ids = [f"s{i:02d}" for i in range(40)]
+    Z = rng.normal(size=(40, 4))
+    tables = {}
+    for side, nan_col in (("q", False), ("t", True)):
+        Xb = Z @ rng.normal(size=(4, 3)) + 0.1 * rng.normal(size=(40, 3))
+        if nan_col:
+            Xb[3, 2] = np.nan
+        a = _sm("a", ids, Z @ rng.normal(size=(4, 5)) + 0.1 * rng.normal(size=(40, 5)))
+        tables[side] = tmp_path / f"{side}_features.parquet"
+        pd.concat([_long(a, "v"), _long(_sm("b", ids, Xb), "v")]).drop(columns="chunk_idx").to_parquet(tables[side])
+    out = tmp_path / "out"
+    assert main(["bench", "retrieval", "--query-features", str(tables["q"]), "--query-model", "a+b",
+                 "--target-features", str(tables["t"]), "--target-model", "a+b", "--target-key", "stimulus_id",
+                 "-o", str(out), "--tag", "self", "--n-boot", "20"]) == 0
+    rec = json.loads((out / "retrieval__self.json").read_text())["summary"]["concatenated"]["a+b"]
+    assert rec["query"]["nan_columns_dropped"]["b"] == 0 and rec["target"]["nan_columns_dropped"]["b"] == 1
+
+
+def _rating_runs(rng, ids):
+    from psytwill.bench.rating import rating
+
+    X = rng.normal(size=(len(ids), 4))
+    R = pd.DataFrame([(f"p{p}", s, float(X[k, 0] + rng.normal()), float(rng.normal()))
+                      for p in range(4) for k, s in enumerate(ids)],
+                     columns=["participant", "stimulus_id", "valence", "arousal"])
+    good, _ = rating(_sm("g", ids, X), R, ["valence"], n_boot=20, n_reliability_splits=5)
+    noisy, _ = rating(_sm("n", ids, X + 2 * rng.normal(size=X.shape)), R, ["valence"], n_boot=20,
+                      n_reliability_splits=5)
+    return X, R, good, noisy
+
+
+def test_compare_rating_joins_ids_read_back_as_numbers():
+    from psytwill.bench.rating import compare_rating
+
+    rng = np.random.default_rng(48)
+    ids = [str(k) for k in range(1, 31)]
+    _, _, good, noisy = _rating_runs(rng, ids)
+    back = noisy.assign(stimulus_id=noisy["stimulus_id"].astype(int))  # what a default read_csv gives
+    _, s = compare_rating(good, back, n_boot=50)
+    _, ref = compare_rating(good, noisy, n_boot=50)
+    assert s["valence"]["diff"] == ref["valence"]["diff"]
+
+
+def test_cli_compare_rating_keeps_zero_padded_ids(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(49)
+    ids = [f"{k:03d}" for k in range(1, 31)]
+    X, R, _, _ = _rating_runs(rng, ids)
+    fp = tmp_path / "set_features.parquet"
+    pd.concat([_long(_sm("g", ids, X), "v"), _long(_sm("n", ids, X + 2 * rng.normal(size=X.shape)), "v")]).drop(
+        columns="chunk_idx").to_parquet(fp)
+    rp = tmp_path / "ratings.parquet"
+    R.to_parquet(rp)
+    out = tmp_path / "out"
+    for m in ("g", "n"):
+        assert main(["bench", "rating", "--features", str(fp), "--model", m, "--ratings", str(rp), "--outcomes",
+                     "valence", "-o", str(out), "--tag", m, "--n-boot", "20", "--n-reliability-splits", "5"]) == 0
+    assert main(["bench", "compare", str(out / "rating__g.json"), str(out / "rating__n.json"), "-o", str(out),
+                 "--tag", "g-n", "--n-boot", "20"]) == 0
+    joined = pd.read_csv(out / "compare_rating__g-n.items.csv", dtype={"stimulus_id": str})
+    assert set(joined["stimulus_id"]) == set(ids)
+
+
+def test_reconstruct_counts_fit_rows_after_incomplete_rows_are_dropped():
+    from psytwill.bench.reconstruct import MIN_FIT_ROWS, fit_reconstruction
+
+    rng = np.random.default_rng(50)
+    n = MIN_FIT_ROWS + 20
+    ids = [f"img{i:04d}" for i in range(n)]
+    S = rng.normal(size=(n, 4))
+    Y = S @ rng.normal(size=(4, 6))
+    Y[:40, 0] = np.nan  # declared nulls leave fewer complete rows than the floor
+    with pytest.raises(BenchError, match="fit rows"):
+        fit_reconstruction(_sm("V", ids, S), _sm("m", ids, Y), cv_rows=200)
+
+
+def test_select_best_refuses_a_retrieval_statistic_where_higher_is_not_better():
+    rng = np.random.default_rng(51)
+    q, t = _segment_sets(rng)
+    good, _ = retrieval(q, t, within_stimulus=True, n_boot=20)
+    bad, _ = retrieval(_sm("q", q.labels, rng.normal(size=q.X.shape)), t, within_stimulus=True, n_boot=20)
+    for stat in ("rank", "n_candidates", "fold"):
+        with pytest.raises(BenchError, match="pct_beaten"):
+            select_best({"good": good, "bad": bad}, "retrieval", statistic=stat, within_stimulus=True, n_splits=4)
+
+
+def test_next_window_counts_scored_films_and_refuses_when_none_has_a_candidate():
+    rng = np.random.default_rng(52)
+    long_ = _films(rng, n_films=4, T=40)
+    short = _sm("m", [f"short|{t * 0.5}" for t in range(5)], rng.normal(size=(5, 12)))
+    emb = _sm("m", long_.labels + short.labels, np.vstack([long_.X, short.X]))
+    items, s = next_window(emb, horizon=1, gap=4, n_boot=20, window=0.5)
+    assert "short" not in set(items["stimulus_id"])  # 5 bins leave no candidate beyond the gap
+    assert s["n_films"] == 4
+    shorts = _sm("m", short.labels + [lab.replace("short", "other") for lab in short.labels],
+                 np.vstack([short.X, short.X[::-1]]))
+    with pytest.raises(BenchError, match="candidate"):
+        next_window(shorts, horizon=1, gap=4, n_boot=20, window=0.5)
+
+
+def test_write_reconstruction_keeps_a_string_key_column(tmp_path):
+    pytest.importorskip("pyarrow")
+    from psytwill.bench.core import fit_map
+    from psytwill.bench.reconstruct import write_reconstruction
+
+    rng = np.random.default_rng(53)
+    lm = fit_map(rng.normal(size=(30, 3)), rng.normal(size=(30, 2)))
+    labels = [f"w{i}|{v}" for i in range(5) for v in ("f", "m")]
+    apply = _sm("pspace_a", labels, rng.normal(size=(10, 3)))
+    member = _sm("m", labels, rng.normal(size=(10, 2)))
+    out = tmp_path / "r_m_features.parquet"
+    write_reconstruction(lm, apply, name="r_m", member=member, key=["stimulus_id", "voice"], out=out, provenance={})
+    df = pd.read_parquet(out)
+    assert set(df["voice"]) == {"f", "m"} and len(df) == 10 * 2
+
+
+def test_cli_rating_reads_zero_padded_ids_from_a_csv(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(54)
+    ids = [f"{k:03d}" for k in range(1, 31)]
+    X, R, _, _ = _rating_runs(rng, ids)
+    fp = tmp_path / "set_features.parquet"
+    _long(_sm("g", ids, X), "v").drop(columns="chunk_idx").to_parquet(fp)
+    rp = tmp_path / "ratings.csv"
+    R.to_csv(rp, index=False)
+    out = tmp_path / "out"
+    assert main(["bench", "rating", "--features", str(fp), "--model", "g", "--ratings", str(rp), "--outcomes",
+                 "valence", "-o", str(out), "--tag", "g", "--n-boot", "20", "--n-reliability-splits", "5"]) == 0
+
+
+def test_cli_compare_and_select_keep_zero_padded_ids(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(55)
+    q, t, _ = _pair_sets(rng, n=60)
+    pad = {lab: lab[1:] for lab in q.labels}  # "s007" -> "007": numeric-looking ids
+    q = _sm("q", [pad[lab] for lab in q.labels], q.X)
+    t = _sm("t", [pad[lab.split("|")[0]] + "|" + lab.split("|")[1] for lab in t.labels], t.X)
+    noisy = _sm("qn", q.labels, rng.normal(size=q.X.shape))
+    qp, tp = tmp_path / "q_features.parquet", tmp_path / "t_chunks_features.parquet"
+    pd.concat([_long(q, "viz2psy"), _long(noisy, "viz2psy")]).drop(columns="chunk_idx").to_parquet(qp, index=False)
+    _long(t, "word2psy").to_parquet(tp, index=False)
+    out = tmp_path / "out"
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"m_{m}", "--n-boot", "20"]) == 0
+    a, b = str(out / "retrieval__m_q.json"), str(out / "retrieval__m_qn.json")
+    assert main(["bench", "compare", a, b, "-o", str(out), "--tag", "q-qn", "--n-boot", "20"]) == 0
+    assert main(["bench", "select", a, b, "--statistic", "pct_beaten", "-o", str(out), "--tag", "b2"]) == 0
+    for f in ("compare_retrieval__q-qn.items.csv", "retrieval__b2.items.csv"):
+        assert set(pd.read_csv(out / f, dtype={"stimulus_id": str})["stimulus_id"]) == set(q.labels)
+
+
+
+def test_cli_compare_and_select_refuse_runs_from_different_bench_schemas(tmp_path, capsys):
+    import json
+
+    from psytwill.bench import BENCH_SCHEMA_VERSION
+
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(62)
+    q, t, _ = _pair_sets(rng, n=40)
+    noisy = _sm("qn", q.labels, rng.normal(size=q.X.shape))
+    qp, tp = tmp_path / "q_features.parquet", tmp_path / "t_chunks_features.parquet"
+    pd.concat([_long(q, "viz2psy"), _long(noisy, "viz2psy")]).drop(columns="chunk_idx").to_parquet(qp, index=False)
+    _long(t, "word2psy").to_parquet(tp, index=False)
+    out = tmp_path / "out"
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"m_{m}", "--n-boot", "20"]) == 0
+    a, b = out / "retrieval__m_q.json", out / "retrieval__m_qn.json"
+    assert json.loads(a.read_text())["bench_schema_version"] == BENCH_SCHEMA_VERSION == "0.3"
+    side = json.loads(b.read_text())
+    compare = ["bench", "compare", str(a), str(b), "-o", str(out), "--n-boot", "20"]
+    select = ["bench", "select", str(a), str(b), "--statistic", "pct_beaten", "-o", str(out)]
+    for older in ("0.2", None):  # an older schema, or none recorded
+        b.write_text(json.dumps({k: v for k, v in side.items() if k != "bench_schema_version"}
+                                | ({} if older is None else {"bench_schema_version": older})))
+        capsys.readouterr()
+        assert main([*compare, "--tag", "x"]) == 1
+        err = capsys.readouterr().err
+        assert "different bench schemas" in err and "rerun the older side (b)" in err
+        assert main([*select, "--tag", "x"]) == 1
+        assert f"rerun the older side ({b})" in capsys.readouterr().err
+    assert not list(out.glob("*__x.json"))  # nothing written
+    b.write_text(json.dumps(side))  # the same schema on both sides passes
+    assert main([*compare, "--tag", "y"]) == 0
+    assert main([*select, "--tag", "y"]) == 0
+
+
+def test_cli_select_refuses_older_member_runs_and_compare_carries_their_schema(tmp_path, capsys):
+    import json
+
+    from psytwill.bench import BENCH_SCHEMA_VERSION
+
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(63)
+    q, t, _ = _pair_sets(rng, n=40)
+    noisy = _sm("qn", q.labels, rng.normal(size=q.X.shape))
+    qp, tp = tmp_path / "q_features.parquet", tmp_path / "t_chunks_features.parquet"
+    pd.concat([_long(q, "viz2psy"), _long(noisy, "viz2psy")]).drop(columns="chunk_idx").to_parquet(qp, index=False)
+    _long(t, "word2psy").to_parquet(tp, index=False)
+    out = tmp_path / "out"
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"m_{m}", "--n-boot", "20"]) == 0
+    a, b = out / "retrieval__m_q.json", out / "retrieval__m_qn.json"
+    older = "0.2"
+    assert older != BENCH_SCHEMA_VERSION
+    for p in (a, b):  # both member runs written under an older schema
+        p.write_text(json.dumps(json.loads(p.read_text()) | {"bench_schema_version": older}))
+    # select re-runs current fold logic, so older member runs are refused, not relabelled
+    capsys.readouterr()
+    assert main(["bench", "select", str(a), str(b), "--statistic", "pct_beaten", "-o", str(out),
+                 "--tag", "b2"]) == 1
+    assert "rerun the member runs" in capsys.readouterr().err
+    assert not (out / "retrieval__b2.json").exists()
+    # compare only reads its runs, so it carries their schema
+    assert main(["bench", "compare", str(a), str(b), "-o", str(out), "--n-boot", "20", "--tag", "ab"]) == 0
+    ab = out / "compare_retrieval__ab.json"
+    assert json.loads(ab.read_text())["bench_schema_version"] == older
+    # current member runs select fine, stamped current
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"c_{m}", "--n-boot", "20"]) == 0
+    assert main(["bench", "select", str(out / "retrieval__c_q.json"), str(out / "retrieval__c_qn.json"),
+                 "--statistic", "pct_beaten", "-o", str(out), "--tag", "b2c"]) == 0
+    assert json.loads((out / "retrieval__b2c.json").read_text())["bench_schema_version"] == BENCH_SCHEMA_VERSION
+
+
+def test_check_schema_names_every_older_run():
+    from psytwill.bench.compare import check_schema
+
+    check_schema({"a": {"bench_schema_version": "0.2"}, "b": {"bench_schema_version": "0.2"}})  # agree: fine
+    with pytest.raises(BenchError, match=r"rerun the older side \(r1, r3\)"):
+        check_schema({"r1": {"bench_schema_version": "0.2"}, "r2": {"bench_schema_version": "0.10"},
+                      "r3": {}})
+
+# ------------------------------------------------ boundary windows on the grid
+
+
+def test_boundary_window_spans_as_many_bins_as_a_control_window():
+    from psytwill.bench.boundary import match
+
+    # a null: the statistic spikes at every cut bin and nowhere else, and boundaries sit on cuts, off the grid
+    window, tol = 0.5, 1.0
+    v = np.zeros(400)
+    cuts = np.arange(10, 190, 7.0) + 0.23
+    v[np.floor(cuts / window).astype(int)] = 1.0
+    bt = cuts[::3]
+    df = match({"f": v}, {"f": bt}, {"f": bt}, {"f": cuts}, {"f": "a"}, window=window, tol=tol, exclude=2.0)
+    kept = df[~df["dropped"]]
+    assert len(kept) == len(bt)
+    # both windows hold the one spike among 5 bins, so nothing tied to the boundaries is left
+    np.testing.assert_allclose(kept["window_value"], 1 / 5)
+    np.testing.assert_allclose(kept["delta"], 0.0, atol=1e-12)
+
+
+def test_boundary_too_near_a_film_edge_for_a_full_window_is_dropped_and_counted():
+    from psytwill.bench.boundary import boundary, match
+
+    rng = np.random.default_rng(47)
+    v = rng.normal(size=60)  # 30 s at 0.5 s bins; half = 2 bins
+    b = np.array([0.6, 15.0, 29.1])  # bins 1 and 58 are within 2 bins of an end
+    df = match({"f": v}, {"f": b}, {"f": b}, {"f": np.array([])}, {"f": "a"}, window=0.5, tol=1.0, exclude=2.0)
+    assert df["dropped"].tolist() == [True, False, True]
+    assert df.loc[df["dropped"], "delta"].isna().all() and df.loc[df["dropped"], "window_value"].isna().all()
+    sm, bd, cuts, dur = _films_with_events(rng, n_films=4)
+    bd = pd.concat([bd, pd.DataFrame([("film0", "C", 0.5, "a1")], columns=bd.columns)], ignore_index=True)
+    items, s = boundary(sm, bd, cuts, dur, level="C", window=0.5, n_perm=20, n_boot=10)
+    edge = items[(items["stimulus_id"] == "film0") & (items["time"] == 0.5)]
+    assert edge["dropped"].all() and s["change"]["n_dropped"] >= 1
+
+
+def test_compare_retrieval_marks_top1_not_comparable_across_candidate_counts():
+    rng = np.random.default_rng(56)
+    n = 100
+    Z = rng.normal(size=(n, 8))
+    ids = [f"s{i:03d}" for i in range(n)]
+    q = _sm("q", ids, Z + 0.8 * rng.normal(size=Z.shape))
+    t = _sm("t", ids, Z + 0.8 * rng.normal(size=Z.shape))
+    zs, _ = retrieval(q, t, mode="zero-shot", n_boot=20)  # every item among 100 candidates
+    mp, _ = retrieval(q, t, mode="mapped", n_boot=20)  # among its fold's 20
+    _, s = C.compare_retrieval(zs, mp, within_stimulus=False, n_boot=100,
+                               subsets={"some": set(ids[:30])})
+    for block in (s, s["subsets"]["some"]):
+        assert block["top1_comparable"] is False and block["top1"]["verdict"] == "n/a"
+        assert np.isfinite(block["top1"]["diff"]["mean"])  # the difference itself is still reported
+        assert block["pct_beaten"]["verdict"] in {"win", "loss", "tie"}
+    mp2, _ = retrieval(_sm("q", ids, Z + 1.5 * rng.normal(size=Z.shape)), t, mode="mapped", n_boot=20)
+    _, same = C.compare_retrieval(mp, mp2, within_stimulus=False, n_boot=100)
+    assert same["top1_comparable"] is True and same["top1"]["verdict"] in {"win", "loss", "tie"}
+
+
+# ------------------------------------------------ the seed sets grouped folds too
+
+
+def test_grouped_folds_follow_the_seed_and_keep_groups_whole():
+    from psytwill.bench.core import folds
+
+    g = np.repeat(np.arange(10), 3)  # 10 groups of 3 rows
+
+    def test_sets(seed):
+        return sorted(tuple(sorted(set(g[te]))) for _, te in folds(g, 5, seed))
+
+    assert test_sets(0) == test_sets(0)
+    assert test_sets(0) != test_sets(123)
+    for _, te in folds(g, 5, 7):
+        assert all((g == k).sum() == (g[te] == k).sum() for k in set(g[te]))  # a group is never split
+    assert len({k for _, te in folds(g, 5, 7) for k in g[te]}) == 10
+
+
+def test_nextwindow_ridge_folds_follow_the_seed():
+    rng = np.random.default_rng(57)
+    emb = _films(rng, n_films=10, T=30)
+    kw = {"horizon": 1, "predictors": ("ridge",), "n_boot": 5, "n_splits": 5}
+    a, _ = next_window(emb, seed=0, **kw)
+    a2, _ = next_window(emb, seed=0, **kw)
+    b, _ = next_window(emb, seed=5, **kw)
+    pd.testing.assert_frame_equal(a, a2)
+    assert not np.allclose(a["pct_beaten"], b["pct_beaten"])
+
+
+# ------------------------------------------------ odd-one-out ties share the credit
+
+
+def test_oddoneout_tie_gives_fractional_credit_whatever_the_column_order():
+    emb = _sm("k", ["a", "b", "c"], np.ones((3, 4)))  # every pair is equally similar
+    tri = pd.DataFrame([{"item1": "a", "item2": "b", "item3": "c", "odd": o} for o in ("a", "b", "c")])
+    items, s = oddoneout(emb, tri, n_boot=10)
+    np.testing.assert_allclose(items["correct"], 1 / 3)
+    assert s["accuracy"]["mean"] == pytest.approx(1 / 3) and s["n_tied"] == 3 and items["tied"].all()
+    # a two-way tie for most similar: half credit for either of the two named, none for the third
+    X = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])  # a.c == b.c > a.b: tie between leaving out a and b
+    two = pd.DataFrame([{"item1": "a", "item2": "b", "item3": "c", "odd": o} for o in ("a", "b", "c")])
+    items, _ = oddoneout(_sm("t", ["a", "b", "c"], X), two, n_boot=10)
+    np.testing.assert_allclose(items["correct"], [0.5, 0.5, 0.0])
+    # no tie: the full hit or miss as before
+    X = np.array([[1.0, 0.0], [1.0, 0.1], [0.0, 1.0]])
+    items, _ = oddoneout(_sm("u", ["a", "b", "c"], X), two, n_boot=10)
+    assert items["correct"].tolist() == [0.0, 0.0, 1.0] and not items["tied"].any()
+
+
+# ------------------------------------------------ prototypes keep their rows' magnitude
+
+
+def test_prototypes_average_directions_and_keep_the_rows_mean_norm():
+    from psytwill.bench.core import prototypes
+
+    # a 1-D model with one row per item is its rows, not their signs
+    one = _sm("k", ["a", "b", "c", "d"], np.array([[0.1], [3.0], [-2.0], [0.0]]))
+    ids, P, n = prototypes(one)
+    assert ids == ["a", "b", "c", "d"] and n.tolist() == [1, 1, 1, 1]
+    np.testing.assert_allclose(P[:, 0], [0.1, 3.0, -2.0, 0.0])
+    # replicates: the mean of unit directions (a long row does not steer it), times the rows' mean norm
+    rep = _sm("r", ["x|0", "x|1", "y|0"], np.array([[3.0, 4.0], [0.0, 1.0], [0.0, -2.0]]))
+    ids, P, n = prototypes(rep)
+    assert ids == ["x", "y"] and n.tolist() == [2, 1]
+    np.testing.assert_allclose(P[0], np.array([0.3, 0.9]) * 3.0)
+    np.testing.assert_allclose(P[1], [0.0, -2.0])
+
+
+# ------------------------------------------------ RDM ceilings average ranks, not raw dissimilarities
+
+
+def test_rdm_ceilings_ignore_each_participants_response_scale():
+    from psytwill.bench.rdm import rdm
+
+    rng = np.random.default_rng(58)
+    ids, Z, pairs = _judged(rng, n=12, n_part=3, noise=1.5)
+    emb = _sm("g", ids, Z)
+    _, s = rdm(emb, pairs, n_boot=30)
+    # one participant answers on a 1000x wider, monotonically warped scale: only ranks are read
+    wide = pairs.assign(dissimilarity=np.where(pairs["participant"] == "p1",
+                                               np.exp(pairs["dissimilarity"]) * 1000, pairs["dissimilarity"]))
+    _, s2 = rdm(emb, wide, n_boot=30)
+    for key in ("ceiling_lower", "ceiling_upper", "share_of_ceiling_lower", "share_of_ceiling_upper"):
+        for f in ("mean", "lo", "hi"):
+            assert s2[key][f] == pytest.approx(s[key][f])
+    assert s2["rho"] == s["rho"]
+
+
+def _exact_scaled_rank_mean(rows: pd.DataFrame, cols: list, full: pd.DataFrame | None = None) -> np.ndarray:
+    """Per row of a (pair x participant) table, the mean over ``cols`` of rank / (m + 1), as the float of the
+    exact fraction. Ranks are taken over each participant's judged pairs in ``full`` (default ``rows``).
+
+    A float mean (pandas) is not a reference here: r0/46 + r1/46 can split pairs whose exact means tie.
+    """
+    from fractions import Fraction
+
+    full = rows if full is None else full
+    sc = {}
+    for c in cols:
+        x = full[c].dropna()
+        sc[c] = {i: Fraction(int(round(2 * v)), 2 * (len(x) + 1)) for i, v in x.rank().items()}
+    out = []
+    for i in rows.index:
+        v = [sc[c][i] for c in cols if i in sc[c]]
+        out.append(float(sum(v) / len(v)) if v else np.nan)
+    return np.array(out)
+
+
+def test_rdm_ceilings_rank_each_participant_over_the_pairs_they_judged():
+    from scipy.stats import spearmanr
+
+    from psytwill.bench.rdm import rdm
+
+    rng = np.random.default_rng(59)
+    ids, Z, pairs = _judged(rng, n=10, n_part=3, noise=1.0)
+    keep = (pairs["participant"] != "p2") | (rng.random(len(pairs)) < 0.5)  # p2 judged about half the pairs
+    part = pairs[keep].reset_index(drop=True)
+    _, s = rdm(_sm("g", ids, Z), part, n_boot=10)
+    w = part.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity")
+    r = w.rank()  # each participant ranked over the pairs they judged; unjudged stay NaN
+    moved = 0
+    for c in w.columns:
+        ok = w[c].notna()
+        # ... and scaled to (0, 1) over those m pairs, r / (m + 1)
+        up = spearmanr(w[c][ok], _exact_scaled_rank_mean(w[ok], list(w.columns), full=w))[0]
+        loo = spearmanr(w[c][ok], _exact_scaled_rank_mean(w[ok], [q for q in w.columns if q != c], full=w))[0]
+        assert s["per_participant"][c]["ceiling_upper"] == pytest.approx(up)
+        assert s["per_participant"][c]["ceiling_lower"] == pytest.approx(loo)
+        # plain ranks would let p0 and p1, with about twice p2's pairs, weigh about twice as much
+        plain_up = spearmanr(w[c][ok], r[ok].mean(axis=1))[0]
+        moved += abs(up - plain_up) > 1e-3
+    assert moved  # the pair-count weighting moved a ceiling, and it is gone
+
+
+def test_rdm_ceilings_on_complete_rdms_are_the_plain_rank_ceilings_with_ties_kept():
+    from scipy.stats import spearmanr
+
+    from psytwill.bench.rdm import rdm
+
+    # coarse ratings: many tied ranks within a participant, and equal rank sums across participants
+    rng = np.random.default_rng(60)
+    ids = [f"i{k}" for k in range(7)]
+    ii, jj = np.triu_indices(7, k=1)
+    pairs = pd.DataFrame([(f"p{p}", ids[a], ids[b], float(rng.integers(1, 4))) for p in range(4)
+                          for a, b in zip(ii, jj)], columns=["participant", "image_a", "image_b", "dissimilarity"])
+    _, s = rdm(_sm("g", ids, rng.normal(size=(7, 3))), pairs, n_boot=5)
+    w = pairs.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity")
+    # every participant judged all 21 pairs: scaling by 1/22 is one common constant (and not a power of two,
+    # so a float sum of the scaled ranks would split exact ties)
+    r = w.rank()
+    for c in w.columns:
+        up = spearmanr(w[c], r.mean(axis=1))[0]
+        loo = spearmanr(w[c], r.drop(columns=c).mean(axis=1))[0]
+        assert s["per_participant"][c]["ceiling_upper"] == pytest.approx(up, abs=1e-12)
+        assert s["per_participant"][c]["ceiling_lower"] == pytest.approx(loo, abs=1e-12)
+
+
+@pytest.mark.parametrize("sizes", [(15, 15, 12), (430, 426, 420, 418, 412, 400)])  # float64 path; Python-int path
+def test_rdm_rank_means_are_the_exact_fraction_means(sizes):
+    from psytwill.bench.rdm import _rank_means
+
+    rng = np.random.default_rng(61)
+    h = np.full((len(sizes), max(sizes)), np.nan)
+    for k, m in enumerate(sizes):
+        h[k, rng.permutation(h.shape[1])[:m]] = rng.integers(1, 5, size=m)  # coarse: ties everywhere
+    mean_all, others = _rank_means(h)
+    w = pd.DataFrame(h.T)
+    np.testing.assert_array_equal(mean_all, _exact_scaled_rank_mean(w, list(w.columns)))  # bit for bit
+    for k in w.columns:
+        np.testing.assert_array_equal(others[k], _exact_scaled_rank_mean(w, [q for q in w.columns if q != k]))

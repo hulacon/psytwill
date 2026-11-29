@@ -44,7 +44,12 @@ def _wide(ratings: pd.DataFrame, dim: str) -> tuple[list[str], np.ndarray]:
 
 
 def split_half_reliability(R: np.ndarray, *, n_splits: int = 100, seed: int = 0) -> dict:
-    """Mean Spearman-Brown split-half reliability over random participant halves."""
+    """Mean Spearman-Brown split-half reliability over random participant halves.
+
+    Participants who rated none of the items are not raters of this dimension
+    and are left out before the halves are drawn.
+    """
+    R = R[~np.isnan(R).all(axis=1)]
     n_p = R.shape[0]
     if n_p < 4:
         raise BenchError(f"a split-half reliability needs at least 4 participants; got {n_p}")
@@ -57,7 +62,8 @@ def split_half_reliability(R: np.ndarray, *, n_splits: int = 100, seed: int = 0)
             m1, m2 = np.nanmean(R[h1], axis=0), np.nanmean(R[h2], axis=0)
         ok = ~(np.isnan(m1) | np.isnan(m2))
         r = _pearson(m1[ok], m2[ok])
-        vals.append(2 * r / (1 + r))
+        # Spearman-Brown is undefined at r = -1; corrcoef can land a rounding step above it, so test 1 + r
+        vals.append(float("nan") if 1 + r < 1e-12 else 2 * r / (1 + r))
     v = np.array(vals)
     rel = float(np.nanmean(v))
     return {"reliability": rel, "r_ceiling": float(np.sqrt(rel)) if rel > 0 else float("nan"),
@@ -119,6 +125,8 @@ def compare_rating(a: pd.DataFrame, b: pd.DataFrame, *, n_boot: int = 2000, seed
     from .compare import verdict
 
     key = ["stimulus_id", "dimension"]
+    a = a.astype({k: str for k in key})  # the run cast its ids to str; a CSV read may have parsed them as numbers
+    b = b.astype({k: str for k in key})
     m = a[[*key, "rating", "prediction"]].merge(b[[*key, "rating", "prediction"]], on=key, suffixes=("_a", "_b"))
     if len(m) != len(a) or len(m) != len(b):
         raise BenchError(f"only {len(m)} of {len(a)} / {len(b)} rated items are in both runs")
