@@ -1207,3 +1207,19 @@ def test_next_window_counts_scored_films_and_refuses_when_none_has_a_candidate()
                  np.vstack([short.X, short.X[::-1]]))
     with pytest.raises(BenchError, match="candidate"):
         next_window(shorts, horizon=1, gap=4, n_boot=20, window=0.5)
+
+
+def test_write_reconstruction_keeps_a_string_key_column(tmp_path):
+    pytest.importorskip("pyarrow")
+    from psytwill.bench.core import fit_map
+    from psytwill.bench.reconstruct import write_reconstruction
+
+    rng = np.random.default_rng(53)
+    lm = fit_map(rng.normal(size=(30, 3)), rng.normal(size=(30, 2)))
+    labels = [f"w{i}|{v}" for i in range(5) for v in ("f", "m")]
+    apply = _sm("pspace_a", labels, rng.normal(size=(10, 3)))
+    member = _sm("m", labels, rng.normal(size=(10, 2)))
+    out = tmp_path / "r_m_features.parquet"
+    write_reconstruction(lm, apply, name="r_m", member=member, key=["stimulus_id", "voice"], out=out, provenance={})
+    df = pd.read_parquet(out)
+    assert set(df["voice"]) == {"f", "m"} and len(df) == 10 * 2

@@ -121,7 +121,12 @@ def write_reconstruction(lm, apply: SpaceMatrix, *, name: str, member: SpaceMatr
     wide = pd.DataFrame(Y, columns=feats)
     for j, k in enumerate(key):
         col = [p[j] for p in parts]
-        wide.insert(j, k, pd.to_numeric(col) if k != "stimulus_id" else col)
+        if k != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except ValueError:  # a string-valued key part (a voice, a speaker) stays as written
+                pass
+        wide.insert(j, k, col)
     long = wide.melt(id_vars=list(key), var_name="feature", value_name="value")
     long.insert(len(key), "model", name)
     long["value_str"] = pd.Series([None] * len(long), dtype="string")
