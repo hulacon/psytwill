@@ -103,6 +103,28 @@ def test_a_member_absent_from_most_rows_gets_no_unique_subspace_and_s_still_plac
     assert np.isfinite(objs["U:a"].scores(bm, W)).all()  # b is not read by the unique objects
 
 
+def test_unshared_members_read_eigenvalue_one_under_corpus_weights():
+    # two members whose weighted-centred coordinates are exactly w-orthogonal
+    # to each other share nothing, so every block direction is one member's
+    # alone and reads eigenvalue 1 -- with unequal corpus weights too, because
+    # the whiteners and the block use one estimator (V1 - V2/V1)
+    from psytwill.space import corpus_row_weights
+    rng = np.random.default_rng(7)
+    n = 300
+    corpora = np.array(["x"] * 290 + ["y"] * 10)
+    w = corpus_row_weights(corpora, "equal")
+    M = rng.normal(size=(n, 7))
+    M = M - (w @ M) / w.sum()
+    Q, _ = np.linalg.qr(M * np.sqrt(w)[:, None])  # sqrt(w)-orthonormal columns, w-mean zero
+    M = Q / np.sqrt(w)[:, None]
+    sp = {"a": _space("a", M[:, :4] @ rng.normal(size=(4, 4))),
+          "b": _space("b", M[:, 4:] @ rng.normal(size=(3, 3)))}
+    bm = fit_block_map(sp, ["a", "b"], np.arange(n), weights=w)
+    assert bm.block_cov == "complete"
+    np.testing.assert_allclose(bm.block_eigenvalues, 1.0, rtol=1e-10)
+    assert su.shared_subspace(bm, c=0.01).dim == 0
+
+
 def test_a_non_pr_block_is_refused():
     sp, _ = _planted(4)
     bm = fit_block_map(sp, list(sp), np.arange(N), member_scaling="pcs")

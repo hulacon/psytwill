@@ -1135,8 +1135,9 @@ class TestCorpusWeights:
         sp, _ = members
         w = np.ones(N)
         w[0] = 1e7
-        with pytest.raises(SpaceError, match="effective"):
-            fit_block_map(sp, ["b", "c"], np.arange(N), weights=w)
+        given = {m: fit_whitener(sp[m], sp[m].X) for m in ("b", "c")}  # reach the block's own guard
+        with pytest.raises(SpaceError, match="block's rows have effective"):
+            fit_block_map(sp, ["b", "c"], np.arange(N), weights=w, whiteners=given)
 
     def test_unweighted_complete_block_is_unchanged(self, members):
         # the unweighted complete path divides by N - 1, and unit weights give
@@ -1152,6 +1153,43 @@ class TestCorpusWeights:
         assert np.array_equal(bm.block_components, vt)
         u = fit_block_map(sp, ["b", "c"], np.arange(N), weights=np.ones(N))
         assert np.array_equal(u.block_eigenvalues, bm.block_eigenvalues)
+
+    def test_weighted_whitener_uses_the_reliability_weighted_bessel_term(self, members):
+        # a weighted whitener's eigenvalues divide by V1 - V2/V1 over its rows,
+        # the block's estimator, so its whitened directions have unit variance
+        # under that estimator; unweighted it divides by N - 1, bit for bit,
+        # and unit weights give N - 1 exactly
+        from psytwill.linalg import thin_svd
+        sp, _ = members
+        X = sp["b"].X
+        rng = np.random.default_rng(13)
+        w = rng.uniform(0.05, 3.0, size=N)
+        wh = fit_whitener(sp["b"], X, weights=w)
+        wn = w * (N / w.sum())
+        v1, v2 = wn.sum(), (wn ** 2).sum()
+        Y = wh.whiten(X)
+        Y0 = Y - (wn @ Y) / v1
+        np.testing.assert_allclose(((Y0 * wn[:, None]).T @ Y0) / (v1 - v2 / v1), np.eye(wh.rank),
+                                   atol=1e-10)
+        a = fit_whitener(sp["b"], X)
+        Z = (X - np.nanmean(X, axis=0)) / np.nanstd(X, axis=0)
+        _, s, vt = thin_svd(Z)
+        assert np.array_equal(a.eigenvalues, ((s ** 2) / (N - 1))[: a.rank])
+        assert np.array_equal(a.scales, 1.0 / np.sqrt(a.eigenvalues))
+        assert np.array_equal(a.components, vt[: a.rank])
+        u = fit_whitener(sp["b"], X, weights=np.ones(N))
+        Zu = (X - u.mean) / u.std
+        _, su_, _ = thin_svd(Zu)
+        assert np.array_equal(u.eigenvalues, ((su_ ** 2) / (N - 1))[: u.rank])
+
+    def test_weighted_whitener_with_effective_count_below_two_refuses(self, members):
+        # one row carries nearly all the weight: V1^2 / V2 is ~1, so the
+        # member's covariance is unidentifiable
+        sp, _ = members
+        w = np.ones(N)
+        w[0] = 1e7
+        with pytest.raises(SpaceError, match="'b': the training rows have effective"):
+            fit_whitener(sp["b"], sp["b"].X, weights=w)
 
     def test_weighted_pair_with_effective_count_below_two_refuses(self):
         # two co-present rows, one of them nearly weightless: n_both is 2 but the
