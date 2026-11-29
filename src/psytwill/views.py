@@ -326,13 +326,13 @@ def resolve_view(spec: ViewSpec, fit, *, k_scores: int, members_absent: Iterable
         raise SpaceError(f"absent members {unknown} are not in the block")
     absent = sorted(absent, key=bm.members.index)
     k = _k(spec.k, k_fit, k_scores)
-    if spec.g_rule == "as_stored":
-        return ResolvedView(spec, 1.0, {m: 1.0 for m in bm.members}, k, k_scores, absent)
     if k < k_scores and absent:
         raise SpaceError(f"view {spec.name!r}: k' {k} < the scores' k {k_scores}, but members {absent} are absent "
                          "from some rows. Those rows were placed by least squares at the scores' k, and "
                          "truncating them is not a re-projection (rule 5.5): project at k' "
                          "(`space project --k`) and read the view there")
+    if spec.g_rule == "as_stored":
+        return ResolvedView(spec, 1.0, {m: 1.0 for m in bm.members}, k, k_scores, absent)
     pres = presence_g(bm.members, absent)
     if spec.g_rule == "presence":
         g = pres

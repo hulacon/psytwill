@@ -431,3 +431,13 @@ def test_resolve_view_names_an_unknown_absent_member(block):
     with pytest.raises(SpaceError, match="not in the block"):
         resolve_view(spec, bm, k_scores=S.shape[1], members_absent=["zz"])
 
+
+def test_an_as_stored_kprime_is_refused_with_an_absent_member(block):
+    # truncating rows placed by least squares at the scores' k is not a
+    # re-projection at k', whatever the view's g
+    bm, _, S = block
+    spec = ViewSpec(name="f", g_rule="as_stored", source="as_stored", k=4)
+    with pytest.raises(SpaceError, match="space project --k"):
+        resolve_view(spec, bm, k_scores=S.shape[1], members_absent=["b"])
+    rv = resolve_view(spec, bm, k_scores=S.shape[1], members_absent=[])
+    assert apply_view(S, bm, rv).shape[1] == 4
