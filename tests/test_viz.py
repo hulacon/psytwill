@@ -648,10 +648,19 @@ def test_sparse_line_is_drawn_through_a_zoomed_view_and_clipped(tmp_path):
     out = _run_page(tmp_path, """
         onFilm('film-a'); addSeries(state.payload.series[0]);
         state.view = [4, 6]; __calls.length = 0; draw();
-        return __calls.filter(c => c[0] === 'cv').map(c => c[1]);
+        const cs = __calls.filter(c => c[0] === 'cv');
+        const a = cs.findIndex(c => c[1] === 'clip');
+        const b = cs.findIndex((c, i) => i > a && c[1] === 'restore');
+        return {clipped: a >= 0 && b > a, W: cv._W, PAD_L, PAD_R,
+                path: cs.slice(a + 1, b).filter(c => c[1] === 'moveTo' || c[1] === 'lineTo')
+                        .map(c => [c[1], c[2]])};
     """, films={"film-a": p})
-    assert "lineTo" in out
-    assert "clip" in out
+    assert out["clipped"]
+    # the lane's own path: one segment from a point left of the view to
+    # one right of it (both data points lie outside the view)
+    path = out["path"]
+    assert [op for op, _ in path] == ["moveTo", "lineTo"]
+    assert path[0][1] < out["PAD_L"] and path[1][1] > out["W"] - out["PAD_R"]
 
 
 def test_constant_lane_labels_its_real_value(tmp_path):
