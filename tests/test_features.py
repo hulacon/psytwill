@@ -553,6 +553,27 @@ def test_duplicate_key_refused_when_inputs_parse_a_key_with_different_dtypes(tmp
         build_features([a, b], tmp_path / "f.csv")
 
 
+def test_duplicate_confirmation_compares_the_coerced_key(tmp_path, monkeypatch):
+    # Keys are hashed after coercion, so the exact confirmation must compare
+    # coerced keys too: a melted voice of int 1 and str "1" is the same key.
+    import psytwill.features as F
+
+    a, b = tmp_path / "a.csv", tmp_path / "b.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.1,0.2\n")
+    b.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.3,0.4\n")
+    melt = F._melt_input
+
+    def melt_int_voice(path, modality_map):
+        long, entry = melt(path, modality_map)
+        if path == a:
+            long["voice"] = long["voice"].astype(int)
+        return long, entry
+
+    monkeypatch.setattr(F, "_melt_input", melt_int_voice)
+    with pytest.raises(InputError, match="duplicate feature key"):
+        build_features([a, b], tmp_path / "f.csv")
+
+
 def test_voice_keeps_its_spelling(tmp_path):
     a = tmp_path / "a.csv"
     a.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,01,0.1,0.2\ns02,02,0.3,0.4\n")

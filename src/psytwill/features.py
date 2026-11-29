@@ -610,7 +610,7 @@ def _duplicate_examples(
             continue
         long, _ = _melt_input(path, modality_map)
         # The coerced key, exactly as hashed: uncoerced, voice 1 (int) and "1" differ.
-        rows = _coerce(long).loc[hit, KEY_COLUMNS].copy()
+        rows = _coerce(long.loc[hit])[KEY_COLUMNS].copy()
         rows["_input"] = str(path)
         frames.append(rows)
         del long
