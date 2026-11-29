@@ -723,6 +723,7 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         else:
             parts, part_paths = [], []
             for path in tabs:
+                n_string = len(rep.skipped_string)
                 if cache is not None:
                     got = cache.load(path, model, key=key, window=args.window, report=rep, loader=load_spaces)
                 else:
@@ -730,7 +731,8 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                                       stimulus_ids=getattr(args, "include_ids", None),
                                       keep_all_nan=partial_features is not None)
                 if model not in got:
-                    if partial_features is not None:
+                    # a slice with none of the model's rows adds nothing; a string-valued one is refused
+                    if partial_features is not None and model not in rep.skipped_string[n_string:]:
                         continue
                     raise SpaceError(f"model {model!r} in {path} loaded as none of {sorted(got)} "
                                      "(string-valued or empty?)")

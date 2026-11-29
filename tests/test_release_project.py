@@ -310,3 +310,21 @@ def test_cli_grain_table_with_no_rows_in_the_set_contributes_nothing(space, fami
     got = pd.read_csv(tmp_path / "two" / "psytwill_space.csv")
     want = pd.read_csv(family.parent / "psytwill_space.csv")
     pd.testing.assert_frame_equal(got, want)
+
+
+def test_cli_string_valued_member_table_is_refused_not_skipped(space, tmp_path, capsys):
+    """A second grain table where a member is string-valued: refused by name,
+    not read as a table with no rows on the set."""
+    other = pd.read_parquet(space["vp"])
+    other = other[other["stimulus_id"].isin([f"ext-t-{i:04d}" for i in range(N_HELD)])].copy()
+    other = other[other["model"] == "b"]
+    other["value_str"] = other["value"].astype(str).astype("string")
+    other["value"] = np.nan
+    op = tmp_path / "string_features.parquet"
+    other.to_parquet(op, index=False)
+    argv = _argv(space, tmp_path / "str" / "psytwill_space")
+    at = argv.index(str(space["vp"]))
+    argv[at + 1:at + 1] = [str(op)]
+    assert main(argv) == 1
+    err = capsys.readouterr().err
+    assert "string-valued" in err and str(op) in err
