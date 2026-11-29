@@ -633,7 +633,8 @@ def test_rdm_ceiling_lower_is_leave_one_out_spearman():
     rng = np.random.default_rng(21)
     ids, Z, pairs = _judged(rng, n=12, n_part=4, noise=2.0)
     _, s = rdm(_sm("g", ids, Z), pairs, n_boot=20)
-    w = pairs.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity")
+    # every participant judged every pair here, so each rank-transformed RDM is its plain ranks
+    w = pairs.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity").rank()
     loo = [spearmanr(w[c], w.drop(columns=c).mean(axis=1))[0] for c in w.columns]
     up = [spearmanr(w[c], w.mean(axis=1))[0] for c in w.columns]
     assert s["ceiling_lower"]["mean"] == pytest.approx(np.mean(loo))
@@ -1391,3 +1392,43 @@ def test_prototypes_average_directions_and_keep_the_rows_mean_norm():
     assert ids == ["x", "y"] and n.tolist() == [2, 1]
     np.testing.assert_allclose(P[0], np.array([0.3, 0.9]) * 3.0)
     np.testing.assert_allclose(P[1], [0.0, -2.0])
+
+
+# ------------------------------------------------ RDM ceilings average ranks, not raw dissimilarities
+
+
+def test_rdm_ceilings_ignore_each_participants_response_scale():
+    from psytwill.bench.rdm import rdm
+
+    rng = np.random.default_rng(58)
+    ids, Z, pairs = _judged(rng, n=12, n_part=3, noise=1.5)
+    emb = _sm("g", ids, Z)
+    _, s = rdm(emb, pairs, n_boot=30)
+    # one participant answers on a 1000x wider, monotonically warped scale: only ranks are read
+    wide = pairs.assign(dissimilarity=np.where(pairs["participant"] == "p1",
+                                               np.exp(pairs["dissimilarity"]) * 1000, pairs["dissimilarity"]))
+    _, s2 = rdm(emb, wide, n_boot=30)
+    for key in ("ceiling_lower", "ceiling_upper", "share_of_ceiling_lower", "share_of_ceiling_upper"):
+        for f in ("mean", "lo", "hi"):
+            assert s2[key][f] == pytest.approx(s[key][f])
+    assert s2["rho"] == s["rho"]
+
+
+def test_rdm_ceilings_rank_each_participant_over_the_pairs_they_judged():
+    from scipy.stats import spearmanr
+
+    from psytwill.bench.rdm import rdm
+
+    rng = np.random.default_rng(59)
+    ids, Z, pairs = _judged(rng, n=10, n_part=3, noise=1.0)
+    keep = (pairs["participant"] != "p2") | (rng.random(len(pairs)) < 0.5)  # p2 judged about half the pairs
+    part = pairs[keep].reset_index(drop=True)
+    _, s = rdm(_sm("g", ids, Z), part, n_boot=10)
+    w = part.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity")
+    r = w.rank()  # each participant ranked over the pairs they judged; unjudged stay NaN
+    for c in w.columns:
+        ok = w[c].notna()
+        up = spearmanr(w[c][ok], r[ok].mean(axis=1))[0]
+        loo = spearmanr(w[c][ok], r[ok].drop(columns=c).mean(axis=1))[0]
+        assert s["per_participant"][c]["ceiling_upper"] == pytest.approx(up)
+        assert s["per_participant"][c]["ceiling_lower"] == pytest.approx(loo)

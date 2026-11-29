@@ -10,6 +10,11 @@ judgements alone:
 - ``lower``: each participant against the mean of the others (leave one out)
 - ``upper``: each participant against the mean of all participants
 
+The means are of rank-transformed RDMs (Nili et al. 2014, for rank-correlation
+RSA): each participant's dissimilarities are ranked over the pairs that
+participant judged, and only then averaged, so no participant's response
+scale weighs in the mean. Ranks are retaken on every item draw.
+
 The CI resamples **items**, not pairs: each draw takes the item set with
 replacement and rebuilds every RDM from the drawn items, dropping the pairs
 of an item with its own duplicate. Pairs share items, so resampling pairs
@@ -101,18 +106,33 @@ def _pair_index(idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return a[keep], b[keep]
 
 
+def _ranked(h: np.ndarray) -> np.ndarray:
+    """Each row ranked over its judged (non-NaN) entries; NaN stays NaN."""
+    from scipy.stats import rankdata
+
+    r = np.full_like(h, np.nan)
+    for k in range(h.shape[0]):
+        ok = ~np.isnan(h[k])
+        r[k, ok] = rankdata(h[k, ok])
+    return r
+
+
 def _scores(models: list[np.ndarray], H: np.ndarray, a: np.ndarray, b: np.ndarray) -> dict:
-    """Per-participant Spearman of each model, and both ceiling bounds, on one set of pairs."""
+    """Per-participant Spearman of each model, and both ceiling bounds, on one set of pairs.
+
+    The bounds average rank-transformed RDMs, ranked on these pairs (:func:`_ranked`).
+    """
     n_p = H.shape[0]
     h = H[:, a, b]  # (participants, pairs)
-    total = np.nansum(H[:, a, b], axis=0)
+    r = _ranked(h)
+    total = np.nansum(r, axis=0)
     count = np.sum(~np.isnan(h), axis=0)
     with np.errstate(invalid="ignore", divide="ignore"):
         mean_all = total / count
     out = {"model": [np.array([_rank_corr(M[a, b], h[k]) for k in range(n_p)]) for M in models]}
     lower, upper = np.empty(n_p), np.empty(n_p)
     for k in range(n_p):
-        hk = np.nan_to_num(h[k])
+        hk = np.nan_to_num(r[k])
         own = (~np.isnan(h[k])).astype(int)
         with np.errstate(invalid="ignore", divide="ignore"):
             others = (total - hk) / (count - own)
