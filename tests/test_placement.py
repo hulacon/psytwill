@@ -310,6 +310,8 @@ def test_a_custom_gate_table_is_not_stamped_with_the_battery_version():
     pc = placement_contract(bm, gate_table=TABLE)
     assert pc["battery_version"] is None
     assert placement_contract(bm)["battery_version"] is not None
+    # the battery's own table, passed explicitly, is still the battery's
+    assert placement_contract(bm, gate_table=GATES)["battery_version"] is not None
 
 
 def test_a_cyclic_custom_gate_table_is_refused():

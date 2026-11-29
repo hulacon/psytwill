@@ -206,8 +206,12 @@ def k_prime(bm, present: Sequence[str], k: int | None = None, *, cond_max: float
 
 def placement_contract(bm, k: int | None = None, *, gates: Mapping[str, Sequence[str]] | None = None,
                        gate_table: Mapping | None = None, cond_max: float = STABLE_COND_MAX) -> dict:
-    """The data-free part of the contract: every gate class's k' on ``bm`` at ``k``."""
-    from psytwill.battery import BATTERY_VERSION
+    """The data-free part of the contract: every gate class's k' on ``bm`` at ``k``.
+
+    ``battery_version`` is recorded when the gates and their table are the battery's
+    (``gate_table`` None, or the battery's own ``GATES``); otherwise it is None.
+    """
+    from psytwill.battery import BATTERY_VERSION, GATES
 
     table = _gate_table(gate_table)
     mg = member_gates(bm.members, gates)
@@ -216,7 +220,7 @@ def placement_contract(bm, k: int | None = None, *, gates: Mapping[str, Sequence
     return {
         "rule": PLACEMENT_RULE,
         "cond_max": float(cond_max),
-        "battery_version": BATTERY_VERSION if gates is None and gate_table is None else None,
+        "battery_version": BATTERY_VERSION if gates is None and table is GATES else None,
         "gates": {g: {"detector": table[g].detector, "implies": list(table[g].implies)} for g in used},
         "member_gates": {m: list(v) for m, v in mg.items()},
         "classes": [{"name": c.name, "gates": list(c.gates), "present": list(c.present),
