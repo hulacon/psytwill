@@ -66,8 +66,10 @@ that spec is authoritative. Working summary:
   convention (similarity 0, not NaN/raise).
 - **`matrices.py`** — `compute_matrix` (self or cross; defensive
   re-normalization lives in the metrics; profile spaces are z-scored per
-  column — pooled across both inputs in cross mode — before scale-sensitive
-  metrics cosine/euclidean), `transition_records` (adjacent off-diagonal
+  column — pooled across both inputs in cross mode — before every metric,
+  except that a homogeneous profile (`HOMOGENEOUS_PROFILES`: one unit across
+  its columns, e.g. probabilities) keeps raw values under
+  correlation/spearman), `transition_records` (adjacent off-diagonal
   band), `diagonal_records` (aligned pairs, cross mode, equal N).
   `resolve_labels` unifies the sibling label chains: `stimulus_id` →
   `chunk_label` → `filename` → `filepath` → `image_idx` → `time` →
@@ -82,7 +84,7 @@ that spec is authoritative. Working summary:
   value) or `diagonal.csv`, plus `matrices.meta.json`.
 - **`metadata.py`** — sidecar builder, viz2psy-style: embeddings described as
   `"pattern": "{name}_{NNN}"` + range, profiles as full column lists; per
-  matrix: metric, form, shape, n_valid, nan_labels.
+  matrix: metric, form, column_zscore, shape, n_valid, nan_labels.
 - **`features.py`** — `build_features()`: the long-form feature table
   Contract B promises (§4.2.4), `psytwill features <csv>... -o
   features.parquet`. N extractor CSVs melt into one tidy table with a
@@ -118,7 +120,8 @@ that spec is authoritative. Working summary:
   CLI catches and exits 1.
 
 **To add a space**: embedding column groups are picked up automatically;
-named profiles get a `PROFILE_REGISTRY` entry; cross-modal pairs go in
+named profiles get a `PROFILE_REGISTRY` entry (and a `HOMOGENEOUS_PROFILES`
+entry only if every column shares one unit); cross-modal pairs go in
 `COMPATIBLE_SPACES`. **To add a metric**: add a `MetricConfig` to
 `METRIC_REGISTRY` (NaN-aware, pure numpy).
 

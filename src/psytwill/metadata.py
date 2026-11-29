@@ -54,6 +54,7 @@ def build_metadata(
             "file": matrix_files[r.key],
             "metric": r.metric,
             "form": r.form,
+            "column_zscore": r.column_zscore,
             "shape": [int(r.frame.shape[0]), int(r.frame.shape[1])],
             "space": _space_entry(r.space_a) | {"name": r.space_a.name},
         }
