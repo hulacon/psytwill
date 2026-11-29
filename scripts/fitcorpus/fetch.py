@@ -145,11 +145,13 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def write_manifest(corpus_dir: Path, files: list[Path]) -> None:
-    lines = [
-        f"{sha256(p)}  {p.relative_to(corpus_dir)}"
-        for p in sorted(files)
-    ]
+def write_manifest(corpus_dir: Path, files: list[Path], carried: dict[str, str] | None = None) -> None:
+    """Hash ``files`` into the manifest; ``carried`` ({relative path: sha256}) are earlier
+    entries copied through with the digest they were recorded with, never re-hashed."""
+    entries = {p.relative_to(corpus_dir).as_posix(): sha256(p) for p in files}
+    for rel, digest in (carried or {}).items():
+        entries.setdefault(rel, digest)
+    lines = [f"{digest}  {rel}" for rel, digest in sorted(entries.items(), key=lambda e: Path(e[0]))]
     (corpus_dir / MANIFEST).write_text("\n".join(lines) + "\n")
 
 
@@ -462,11 +464,12 @@ def fetch_clotho(scratch_root: Path, splits: tuple[str, ...] = CLOTHO_DEFAULT_SP
         archive = download_zenodo(files, f"clotho_audio_{split}.7z", corpus_dir)
         kept.append(archive)
         _un7z(archive, corpus_dir)
-    # keep the entries of splits an earlier run fetched (a one-split run must not drop them)
+    # keep the entries of splits an earlier run fetched (a one-split run must not drop them),
+    # with their recorded digests: a file damaged since then must not be vouched for anew
     mine = {p.relative_to(corpus_dir).as_posix() for p in kept}
-    kept += [corpus_dir / rel for _, rel in _manifest_entries(corpus_dir)
-             if rel not in mine and (corpus_dir / rel).is_file()]
-    write_manifest(corpus_dir, kept)
+    carried = {rel: digest for digest, rel in _manifest_entries(corpus_dir)
+               if rel not in mine and (corpus_dir / rel).is_file()}
+    write_manifest(corpus_dir, kept, carried)
     print(f"clotho ready: {', '.join(splits)} under {corpus_dir}")
     return corpus_dir
 

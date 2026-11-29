@@ -204,6 +204,20 @@ class TestTransfers:
 
 # ---- manifests -------------------------------------------------------------------------------
 
+def _clotho_record(tmp_path, monkeypatch):
+    """A fake Zenodo record holding both Clotho splits; returns the scratch root to fetch into."""
+    src = tmp_path / "src"
+    src.mkdir()
+    files = {}
+    for key in ["LICENSE", *(f"clotho_{kind}_{s}.{ext}" for s in ("development", "evaluation")
+                             for kind, ext in (("captions", "csv"), ("metadata", "csv"), ("audio", "7z")))]:
+        (src / key).write_bytes(key.encode())
+        files.update(_record(src / key))
+    monkeypatch.setattr(fetch, "zenodo_files", lambda record: files)
+    monkeypatch.setattr(fetch, "_un7z", lambda archive, dest: (dest / archive.stem.split("_")[-1]).mkdir())
+    return tmp_path / "scratch"
+
+
 class TestManifest:
     def test_an_empty_manifest_vouches_for_nothing(self, tmp_path):
         (tmp_path / fetch.MANIFEST).write_text("")
@@ -217,21 +231,19 @@ class TestManifest:
         assert fetch.manifest_ok(tmp_path)
 
     def test_a_one_split_clotho_run_keeps_the_other_splits_entries(self, tmp_path, monkeypatch):
-        src = tmp_path / "src"
-        src.mkdir()
-        files = {}
-        for key in ["LICENSE", *(f"clotho_{kind}_{s}.{ext}" for s in ("development", "evaluation")
-                                 for kind, ext in (("captions", "csv"), ("metadata", "csv"), ("audio", "7z")))]:
-            (src / key).write_bytes(key.encode())
-            files.update(_record(src / key))
-        monkeypatch.setattr(fetch, "zenodo_files", lambda record: files)
-        monkeypatch.setattr(fetch, "_un7z", lambda archive, dest: (dest / archive.stem.split("_")[-1]).mkdir())
-        scratch = tmp_path / "scratch"
+        scratch = _clotho_record(tmp_path, monkeypatch)
         fetch.fetch_clotho(scratch, ("development",))
         fetch.fetch_clotho(scratch, ("evaluation",))
         listed = (scratch / "clotho" / fetch.MANIFEST).read_text()
         assert "clotho_audio_development.7z" in listed and "clotho_audio_evaluation.7z" in listed
         assert fetch.manifest_ok(scratch / "clotho")
+
+    def test_an_earlier_splits_entry_keeps_the_digest_it_was_fetched_with(self, tmp_path, monkeypatch):
+        scratch = _clotho_record(tmp_path, monkeypatch)
+        fetch.fetch_clotho(scratch, ("development",))
+        (scratch / "clotho" / "clotho_audio_development.7z").write_bytes(b"corrupted after the fetch")
+        fetch.fetch_clotho(scratch, ("evaluation",))
+        assert not fetch.manifest_ok(scratch / "clotho")  # the new run must not re-vouch for it
 
 
 # ---- narratives: stories the annex cannot serve ---------------------------------------------
