@@ -293,3 +293,20 @@ def test_a_whitened_relation_is_fed_whitened_block_scores(space, tmp_path):
     cols = sorted(c for c in ref.columns if c.startswith("VL_"))
     ours = img[[c for c in img.columns if c.startswith("pspace_vl_")]].to_numpy()
     np.testing.assert_allclose(ours, got[cols].to_numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_cli_grain_table_with_no_rows_in_the_set_contributes_nothing(space, family, tmp_path):
+    """A grain read from two tables, one holding only stimuli outside the set:
+    that table adds no rows, as a whole-table read would, instead of failing."""
+    other = pd.read_parquet(space["vp"])
+    other = other[other["stimulus_id"].isin([f"ext-t-{i:04d}" for i in range(N_HELD, 2 * N_HELD)])].copy()
+    other["stimulus_id"] = other["stimulus_id"].str.replace("ext-t-", "ext-u-", regex=False)
+    op = tmp_path / "other_features.parquet"
+    other.to_parquet(op, index=False)
+    argv = _argv(space, tmp_path / "two" / "psytwill_space")
+    at = argv.index(str(space["vp"]))
+    argv[at + 1:at + 1] = [str(op)]
+    assert main(argv) == 0
+    got = pd.read_csv(tmp_path / "two" / "psytwill_space.csv")
+    want = pd.read_csv(family.parent / "psytwill_space.csv")
+    pd.testing.assert_frame_equal(got, want)

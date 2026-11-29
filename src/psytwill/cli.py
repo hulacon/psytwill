@@ -2013,7 +2013,16 @@ def _run_release_project(args: argparse.Namespace) -> None:
                                  partial=args.partial_coverage)
         ns = argparse.Namespace(features=g.features, key=",".join(g.key), window=window,
                                 exclude_ids=None, exclude_rows=None, include_ids=set(id_map))
-        spaces, _, _, _ = _space_load(ns, members=[m for m in entry["members"] if m not in g.skip_members])
+        # a read of the set's slice: a table with none of its rows adds nothing, and a
+        # member all NaN on it (a gate that never opens) stays as NaN rows
+        fit = rel.block(g.block)
+        present = [m for m in entry["members"] if m not in g.skip_members]
+        spaces, _, _, _ = _space_load(ns, members=present, partial_features={
+            m: list(fit.map.whiteners[m].features) for m in present})
+        empty = [m for m in present if spaces[m].n == 0]
+        if empty:
+            raise SpaceError(f"member(s) {empty} of block {g.block} have no rows on the set in "
+                             f"{', '.join(map(str, g.features))}; declare them absent with --skip-member")
         res = project_grain(rel, g, spaces, id_map)
         res.uncovered = uncovered(registry, id_map)
         results.append(res)
