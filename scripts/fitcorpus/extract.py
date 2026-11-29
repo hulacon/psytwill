@@ -444,6 +444,8 @@ STAGED_CURATED = {
     "twp-unpresented": "the never-presented twp recordings packed per voice; text = the word",
 }
 STAGED_WHISPER = {"narratives": "spoken stories (Narratives ds002345), one story per unit"}
+#: Corpora whose transcript-source input is built from the unit's Whisper output.
+WHISPER_TRANSCRIPT_CORPORA = frozenset((*VIDEO_CORPORA, *STAGED_WHISPER))
 STAGED_MUSIC = {
     "fma": "genre-balanced music clips (fma_small draw), packed per genre",
     "musopen": "public-domain orchestral recordings (Musopen DVD), movements packed",
@@ -966,7 +968,8 @@ def _ensure_transcript_input(corpus: str, unit: Unit, force: bool = False) -> bo
     if not src_csv.exists() or (dst.exists() and not force):
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with open(src_csv, newline="") as f, open(dst, "w", newline="") as g:
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.part")
+    with open(src_csv, newline="") as f, open(tmp, "w", newline="") as g:
         r = csv.DictReader(f)
         w = csv.writer(g)
         w.writerow(["stimulus_id", "text", "onset", "offset"])
@@ -974,6 +977,7 @@ def _ensure_transcript_input(corpus: str, unit: Unit, force: bool = False) -> bo
             text = (row.get("transcribe_text") or "").strip()
             if text:
                 w.writerow([row["stimulus_id"], text, row["onset"], row["offset"]])
+    os.replace(tmp, dst)
     return True
 
 
@@ -1153,9 +1157,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.dry_run:
             print(f"  [{i}/{len(todo)}] {label}\n      {' '.join(cmd)}")
             continue
-        if src.source == "transcript":
-            # built lazily so a unit's audio and transcript run in one job
-            _ensure_transcript_input(src.corpus, unit)
+        if src.source == "transcript" and src.corpus in WHISPER_TRANSCRIPT_CORPORA:
+            # built lazily so a unit's audio and transcript run in one job; a curated
+            # transcript is stage.py's, never stood in for by the ASR
+            _ensure_transcript_input(src.corpus, unit, force=args.redo)
         missing = [p for p in unit.inputs if not Path(p).exists()]
         if missing:
             print(f"  [{i}/{len(todo)}] {label} SKIP: input missing: {missing[0]}"

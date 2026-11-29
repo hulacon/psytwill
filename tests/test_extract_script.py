@@ -716,3 +716,36 @@ def test_batch_manifests_are_named_by_their_first_and_last_unit(tmp_path, monkey
     assert extract.cmd_run(_run_args(model="loudness", batch_items=3)) == 0
     names = sorted(p.name for p in (durable / "fma" / "inputs" / "_batch").iterdir())
     assert names == ["audio_loudness_x-0_x-2.csv", "audio_loudness_x-3_x-3.csv"]
+
+
+# ---- transcript inputs built lazily by `run` -------------------------------------------------
+
+def _transcript_cell(tmp_path, monkeypatch, corpus):
+    durable = tmp_path / "durable"
+    unit_dir = durable / corpus / "features" / "u0"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "transcribe_transcript.csv").write_text(
+        "stimulus_id,transcribe_text,onset,offset\nx,asr words,0.0,1.0\n")
+    dst = durable / corpus / "inputs" / "u0_transcript.csv"
+    unit = extract.Unit(id="u0", out_dir=unit_dir, inputs=[str(dst)])
+    src = extract.Source(corpus, "transcript", "word2psy", "transcript_", ["minilm"], "synthetic", lambda: [unit])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable, pass_=lambda: None), raising=False)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "gpu_names", lambda: [])
+    monkeypatch.setattr(extract.subprocess, "run", lambda cmd, **k: types.SimpleNamespace(returncode=1))
+    return dst
+
+
+def test_run_never_substitutes_asr_for_a_missing_curated_transcript(tmp_path, monkeypatch, capsys):
+    dst = _transcript_cell(tmp_path, monkeypatch, "librispeech")
+    assert extract.cmd_run(_run_args(corpus="librispeech", source="transcript")) == 1
+    assert not dst.exists()
+    assert "SKIP: input missing" in capsys.readouterr().out
+
+
+def test_run_redo_rebuilds_a_whisper_transcript_input(tmp_path, monkeypatch):
+    dst = _transcript_cell(tmp_path, monkeypatch, "narratives")
+    dst.parent.mkdir(parents=True)
+    dst.write_text("stimulus_id,text,onset,offset\nx,stale words,0.0,1.0\n")
+    extract.cmd_run(_run_args(corpus="narratives", source="transcript", redo=True))
+    assert "asr words" in dst.read_text()
