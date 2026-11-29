@@ -682,3 +682,20 @@ def test_an_interrupted_caption_copy_in_a_restage_is_redone_on_rerun(tmp_path, m
     monkeypatch.setattr(Path, "write_bytes", real)
     stage.restage("fma", _restage_args(tmp_path, old))
     assert (tmp_path / "new" / "durable" / "fma" / "inputs" / "captions.csv").read_text() == body
+
+
+def test_clips_that_yield_no_frames_are_listed_at_the_end_of_the_run(tmp_path, monkeypatch, capsys):
+    import types
+
+    fake = types.ModuleType("viz2psy.video")
+    fake.get_video_info = lambda path: {"width": 4, "height": 4}
+    monkeypatch.setitem(sys.modules, "viz2psy.video", fake)
+    clips = {"111": tmp_path / "111.mp4", "222": tmp_path / "222.mp4"}
+    monkeypatch.setattr(stage, "_avcaps_videos", lambda root, split: clips if split == "test" else {})
+    monkeypatch.setattr(stage, "media_duration", lambda path: 2.0)
+    monkeypatch.setattr(stage, "_clip_frames", lambda path, clip_dir, corpus, native, force=False: [] if native == "222"
+                        else [{"stimulus_id": f"ext-avcaps-{native}-f0", "clip_stimulus_id": f"ext-avcaps-{native}",
+                               "time": "0.000", "path": "x.png"}])
+    stage.stage_avcaps_frames(_args(tmp_path, force=False, frame_units=None))
+    out = capsys.readouterr().out
+    assert "1 clip(s) yielded no frames" in out and "222" in out and "--force" in out

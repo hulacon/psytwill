@@ -630,7 +630,7 @@ def stage_avcaps_frames(args) -> None:
     if args.frame_units:  # "START:END" slice of unit indices, for array tasks
         a, _, b = args.frame_units.partition(":")
         lo, hi = int(a or 0), min(int(b or len(units)), len(units))
-    manifest = []
+    manifest, empty = [], []
     for k, (uid, natives) in enumerate(units):
         if not lo <= k < hi:
             continue
@@ -639,9 +639,12 @@ def stage_avcaps_frames(args) -> None:
             with open(table, newline="") as f:
                 n_rows = sum(1 for _ in csv.DictReader(f))
         else:
-            rows = [r for native in natives
-                    for r in _clip_frames(paths[native], root / "frames" / native, "avcaps", native,
-                                          force=args.force)]
+            rows = []
+            for native in natives:
+                got = _clip_frames(paths[native], root / "frames" / native, "avcaps", native, force=args.force)
+                rows += got
+                if not got:
+                    empty.append(native)
             with _atomic_open(table) as f:
                 w = csv.DictWriter(f, fieldnames=FRAME_FIELDS)
                 w.writeheader()
@@ -650,6 +653,9 @@ def stage_avcaps_frames(args) -> None:
         manifest.append({"unit": uid, "n_clips": len(natives), "n_frames": n_rows,
                          "first_clip": natives[0], "last_clip": natives[-1]})
         print(f"  {uid}: {n_rows} frames", flush=True)
+    if empty:  # each holds an empty frames.csv, its done-marker: only --force decodes it again
+        print(f"WARNING: {len(empty)} clip(s) yielded no frames and are marked done: {', '.join(empty)}. "
+              "If the decode failure was transient, rerun those clips' units with --force")
     if (lo, hi) != (0, len(units)):
         print(f"staged units [{lo}, {hi}) of {len(units)}; run without --frame-units to write the manifest")
         return
