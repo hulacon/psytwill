@@ -402,6 +402,20 @@ def compute_family_projections(features_dir: Path,
     return out
 
 
+def _finite_points(wide: pd.DataFrame, modality: str, model: str,
+                   timed: bool = False) -> pd.DataFrame:
+    """Trajectory points whose every dimension (and, if ``timed``, whose
+    time) is finite; ``±inf`` cannot be scaled or shipped, so the rest are
+    left out, with a warning naming the count."""
+    ok = np.isfinite(wide.to_numpy(dtype=float)).all(axis=1)
+    if timed:
+        ok &= np.isfinite(wide.index.to_numpy(dtype=float))
+    if not ok.all():
+        warnings.warn(f"{modality}/{model}: {int((~ok).sum())} point(s) with a "
+                      "non-finite value or time left out of the trajectory")
+    return wide[ok]
+
+
 def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
                     media: dict, chunk0: int | None = None) -> dict | None:
     """Chunk-grain trajectory placed at each transcript chunk's midpoint.
@@ -410,8 +424,9 @@ def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
     if chunk0 is None:
         chunk0 = int(sub["chunk_idx"].min())
     sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int) - chunk0)
-    wide = sub.pivot_table(index="chunk_idx", columns="feature",
-                           values="value", sort=True).dropna()
+    wide = _finite_points(sub.pivot_table(index="chunk_idx", columns="feature",
+                                          values="value", sort=True).dropna(),
+                          modality, model)
     mid = {c[2]: (c[0] + c[1]) / 2 for c in media["chunks"]}
     wide = wide[[c in mid for c in wide.index]]
     if len(wide) < 3:
@@ -423,8 +438,9 @@ def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
 
 
 def _project_times(sub: pd.DataFrame, modality: str, model: str) -> dict | None:
-    wide = sub.pivot_table(index="time", columns="feature", values="value",
-                           sort=True).dropna()
+    wide = _finite_points(sub.pivot_table(index="time", columns="feature",
+                                          values="value", sort=True).dropna(),
+                          modality, model, timed=True)
     if len(wide) < 3:
         return None
     xy = _mds_2d(wide.to_numpy(dtype=float))
@@ -444,8 +460,10 @@ def _project_words(sub: pd.DataFrame, modality: str, model: str,
     ref = ref.assign(chunk_idx=ref["chunk_idx"].astype(int) - chunk0)
     sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int) - chunk0)
     chunk_base = ref.groupby("chunk_idx")["word_idx"].min().astype(int).to_dict()
-    wide = sub.pivot_table(index=["chunk_idx", "word_idx"], columns="feature",
-                           values="value", sort=True).dropna()
+    wide = _finite_points(sub.pivot_table(index=["chunk_idx", "word_idx"],
+                                          columns="feature", values="value",
+                                          sort=True).dropna(),
+                          modality, model)
     if len(wide) < 3:
         return None
     xy = _mds_2d(wide.to_numpy(dtype=float))

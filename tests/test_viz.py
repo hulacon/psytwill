@@ -632,6 +632,37 @@ def test_non_finite_values_and_times_never_reach_the_strict_payload(tmp_path):
     assert [w[4] for w in body["media"]["words"]] == ["hello", "friend"]
 
 
+@pytest.mark.parametrize("grain", ["time", "chunk", "word"])
+def test_projection_points_with_non_finite_values_or_times_are_left_out(grain):
+    inf = float("inf")
+    rows = []
+    for d in range(2):
+        for i in range(5):
+            v = inf if (i == 1 and d == 0) else float((i + 1) * (d + 2) % 7)
+            rows.append({"time": i * 0.5, "chunk_idx": i, "word_idx": i,
+                         "feature": f"m_{d:03d}", "value": v})
+        if grain == "time":   # a point at an infinite time
+            rows.append({"time": inf, "chunk_idx": 9, "word_idx": 9,
+                         "feature": f"m_{d:03d}", "value": 1.0})
+    sub = pd.DataFrame(rows)
+    with pytest.warns(UserWarning, match="non-finite"):
+        if grain == "time":
+            e = M._project_times(sub, "visual", "m")
+        elif grain == "chunk":
+            e = M._project_chunks(sub, "text", "m",
+                                  {"chunks": [[i, i + 1.0, i, "c"] for i in range(5)]})
+        else:
+            sub["chunk_idx"] = 0
+            e = M._project_words(sub, "text", "m",
+                                 {"words": [[i, i + 1.0, 0, i, "w"] for i in range(5)]})
+    if grain == "word":
+        assert e["xy"][1] is None and sum(p is not None for p in e["xy"]) == 4
+    else:
+        dropped_t = 0.5 if grain == "time" else 1.5   # point 1 (chunk midpoint)
+        assert len(e["t"]) == 4 and dropped_t not in e["t"]
+    json.dumps(e, allow_nan=False)
+
+
 @pytest.mark.parametrize("source", ["words", "chunks", "speakers", "proj"])
 def test_duration_covers_every_timed_payload_part(features_dir, films_dir, source):
     film = films_dir / "film-a"
