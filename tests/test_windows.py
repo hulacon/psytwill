@@ -182,6 +182,19 @@ def test_segments_are_recorded_and_checked(tmp_path):
         record_table_segments(table, tmp_path)
 
 
+def test_segment_ids_and_groups_that_look_like_missing_values_are_kept(tmp_path):
+    from psytwill.windows import segments_record
+
+    table, inputs = _packed_table(tmp_path)
+    (inputs / "unit-003_segments.csv").write_text(
+        "stimulus_id,onset,offset,group\nNA,0,9.5,NA\nNA,10,19.5,null\n")
+    rec = segments_record(inputs, ["NA"])
+    assert list(rec["files"]) == ["NA"]
+    meta = json.loads(table.with_suffix(".meta.json").read_text())
+    table.with_suffix(".meta.json").write_text(json.dumps({**meta, "segments": rec}))
+    assert list(table_segments(table)["NA"]["group"]) == ["NA", "null"]
+
+
 def test_fit_masks_items_and_projection_reads_causally(tmp_path, capsys):
     table, inputs = _packed_table(tmp_path)
     assert main(["features", str(table), "--refresh-segments", str(inputs)]) == 0

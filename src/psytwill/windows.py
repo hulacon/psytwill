@@ -48,6 +48,9 @@ from psytwill.store import SpaceMatrix
 
 SEGMENTS_SUFFIX = "_segments.csv"
 SEGMENT_COLUMNS = ("onset", "offset", "group")
+#: unit ids and group names are text: only these spellings are missing, so
+#: a name such as "NA" or "null" stays a name
+_ID_READ = {"dtype": str, "keep_default_na": False, "na_values": ["", "n/a"]}
 
 
 def _sha256(path: Path) -> str:
@@ -67,7 +70,7 @@ def _unit_files(segments_dir: Path) -> dict[str, Path]:
     """``{stimulus_id: file}`` over a directory's ``*_segments.csv`` (each names its unit)."""
     out = {}
     for p in sorted(segments_dir.glob(f"*{SEGMENTS_SUFFIX}")):
-        ids = pd.read_csv(p, usecols=["stimulus_id"], dtype=str)["stimulus_id"].unique()
+        ids = pd.read_csv(p, usecols=["stimulus_id"], **_ID_READ)["stimulus_id"].unique()
         if len(ids) != 1:
             raise InputError(f"{p}: a segments table describes one unit, found stimulus_id {list(ids)[:3]}")
         if ids[0] in out:
@@ -119,6 +122,8 @@ def table_segments(table: str | Path) -> dict[str, pd.DataFrame]:
                              "the unit, or re-record with `psytwill features --refresh-segments` if the "
                              "layout is known to be unchanged.")
         df = pd.read_csv(p, dtype={"group": str})
+        if "group" in df.columns:
+            df["group"] = pd.read_csv(p, usecols=["group"], **_ID_READ)["group"]
         missing = [c for c in SEGMENT_COLUMNS if c not in df.columns]
         if missing:
             raise InputError(f"{p} lacks column(s) {missing}")
