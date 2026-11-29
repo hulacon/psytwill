@@ -1296,10 +1296,15 @@ def _read_members(fit, spaces: dict, segs: dict, hop: float | None, causal: bool
 
 
 def _project_frame(fit, spaces: dict, key: str, view: str, k: int | None = None,
-                   absent: dict | None = None):
+                   absent: dict | None = None, absent_rows: dict | None = None):
+    """Block scores, keys first. ``absent_rows`` ({member: count}) accumulates, per member,
+    the written rows it was absent from (a metric view fixes its g from them, rule 3e.2)."""
     import pandas as pd
 
-    S, labels = fit.project(spaces, view=view, k=k, absent=absent)
+    S, labels, present = fit.project(spaces, view=view, k=k, absent=absent, return_present=True)
+    if absent_rows is not None:
+        for m, p in present.items():
+            absent_rows[m] = absent_rows.get(m, 0) + int((~p).sum())
     df = pd.DataFrame(S, columns=[f"{fit.block}_{j:03d}" for j in range(S.shape[1])])
     parts = [lab.split("|") for lab in labels]
     for j, kname in enumerate(key.split(",")):
@@ -1488,10 +1493,12 @@ def _run_space_project(args: argparse.Namespace) -> None:
             raise SpaceError("--subspaces writes each object's own orthonormal coordinates: drop --k and --view")
         subs, sub_doc = _load_subspaces_for(args, fit)
 
+    absent_rows = {m: 0 for m in fit.members}
+
     def frame(spaces, absent):
         if subs is not None:
             return _subspace_frame(fit, subs, spaces, args.key, absent)
-        return _project_frame(fit, spaces, args.key, args.view, k, absent)
+        return _project_frame(fit, spaces, args.key, args.view, k, absent, absent_rows)
 
     if args.causal:
         if not args.window or "time" not in args.key.split(","):
@@ -1546,6 +1553,18 @@ def _run_space_project(args: argparse.Namespace) -> None:
             "inputs": [str(p) for p in args.features],
             "key": args.key, "window": args.window, "rows": int(len(df)), "view": args.view, **chunked,
             "causal": bool(args.causal), "segments_units_per_table": seg_tables, "window_reads": reads}
+    if subs is None:
+        import hashlib
+
+        from psytwill.views import as_stored, resolve_view
+
+        # the scores as written are a view too (alpha 1, g 1); `space view apply` reads the rest from here
+        meta["space_sha256"] = hashlib.sha256(Path(args.space).read_bytes()).hexdigest()
+        meta["member_absent_rows"] = absent_rows
+        rv = resolve_view(as_stored(), fit, k_scores=k, members_absent=[m for m, n in absent_rows.items() if n])
+        meta["metric_view"] = {**rv.record(), "block": fit.block, "block_view": args.view,
+                               "fit_manifest": str(Path(args.space).resolve()),
+                               "fit_manifest_sha256": meta["space_sha256"]}
     if subs is not None:
         import hashlib
 
@@ -1563,6 +1582,129 @@ def _run_space_project(args: argparse.Namespace) -> None:
         return
     (out.parent / (out.name.removesuffix(out.suffix) + ".meta.json")).write_text(json.dumps(meta, indent=2))
     print(f"psytwill space project [{fit.block}, k={k}{f' of {fit.k}' if k != fit.k else ''}] -> {out}  ({len(df)} rows)")
+
+
+def _view_spec_from_args(args: argparse.Namespace):
+    from psytwill.views import ViewSpec, as_stored
+
+    weights = None
+    if args.weights:
+        w = Path(args.weights)
+        weights = json.loads(w.read_text() if w.exists() else args.weights)
+    if args.as_stored:
+        if args.alpha is not None or weights is not None or args.presence:
+            raise SpaceError("--as-stored takes no --alpha, --presence or --weights (it is alpha 1, g 1)")
+        spec = as_stored(args.name)
+        return ViewSpec(**{**spec.to_record(), "k": args.k, "flag": args.flag, "note": args.note})
+    if args.presence == (weights is not None):
+        raise SpaceError("give one of --as-stored, --presence or --weights")
+    if args.presence:
+        return ViewSpec(name=args.name, g_rule="presence", alpha=args.alpha, k=args.k, source="presence",
+                        flag=args.flag, note=args.note)
+    return ViewSpec(name=args.name, g_rule="weights", alpha=args.alpha, weights=weights, k=args.k,
+                    source=args.source or "declared", flag=args.flag, note=args.note)
+
+
+def _run_space_view_add(args: argparse.Namespace) -> None:
+    from psytwill.views import add_view, views_path_for
+
+    spec = _view_spec_from_args(args)
+    path = Path(args.views) if args.views else views_path_for(args.space)
+    doc = add_view(path, spec, args.space, replace=args.replace)
+    print(f"psytwill space view add [{doc['block']}] {spec.name} ({spec.g_rule}, source {spec.source}"
+          f"{', flagged' if spec.flag else ''}) -> {path}  (revision {doc['revision']}, "
+          f"{len(doc['views'])} view(s))")
+
+
+def _run_space_view_apply(args: argparse.Namespace) -> None:
+    import hashlib
+
+    import numpy as np
+    import pandas as pd
+
+    from psytwill.space import load_fit
+    from psytwill.spaces import EMBEDDING_RE
+    from psytwill.views import apply_view, check_views_for_fit, get_view, load_views, resolve_view
+
+    src = Path(args.scores)
+    meta_path = src.parent / (src.name.removesuffix(src.suffix) + ".meta.json")
+    if not meta_path.exists():
+        raise SpaceError(f"{src} has no {meta_path.name}; a view reads a `space project` output and its meta")
+    smeta = json.loads(meta_path.read_text())
+    if "metric_view" not in smeta or "member_absent_rows" not in smeta:
+        raise SpaceError(f"{meta_path} records no per-member presence (written before psytwill 0.80): "
+                         "re-project with `space project` so the view can fix its g")
+    manifest = Path(smeta["space"])
+    sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    if sha != smeta["space_sha256"]:
+        raise SpaceError(f"{manifest} changed since {src} was projected (sha256 {sha[:12]}… vs "
+                         f"{smeta['space_sha256'][:12]}…)")
+    fit = load_fit(manifest)
+    views_rec = None
+    if args.views:
+        doc = load_views(args.views)
+        check_views_for_fit(doc, manifest)
+        spec = get_view(doc, args.name)
+        views_rec = {"path": str(Path(args.views).resolve()),
+                     "sha256": hashlib.sha256(Path(args.views).read_bytes()).hexdigest(),
+                     "revision": doc["revision"]}
+        if any(getattr(args, a) for a in ("as_stored", "presence", "weights")) or args.alpha is not None:
+            raise SpaceError("--views reads the named view; drop the inline view flags")
+    else:
+        spec = _view_spec_from_args(args)
+    block_view = smeta.get("view", "covariance")
+    if spec.g_rule != "as_stored" and block_view != "covariance":
+        raise SpaceError(f"{src} holds {block_view!r} scores; a metric view reads covariance-view scores "
+                         "(`space project` without --view)")
+    k_scores = int(smeta["k"])
+    absent = [m for m, n in smeta["member_absent_rows"].items() if n]
+    rv = resolve_view(spec, fit, k_scores=k_scores, members_absent=absent)
+    df = pd.read_parquet(src) if src.suffix == ".parquet" else pd.read_csv(src)
+    keys = smeta["key"].split(",")
+    cols = [f"{fit.block}_{j:03d}" for j in range(k_scores)]
+    missing = [c for c in [*keys, *cols] if c not in df.columns]
+    if missing:
+        raise SpaceError(f"{src} lacks columns {missing[:5]} its meta promises")
+    Z = apply_view(df[cols].to_numpy(dtype=float), fit, rv)
+    model = args.model or f"{fit.block.lower()}_{spec.name.replace('-', '_')}"
+    if EMBEDDING_RE.match(f"{model}_000") is None or EMBEDDING_RE.match(f"{model}_000")["prefix"] != model:
+        raise SpaceError(f"model name {model!r} would not read back as one embedding (`<model>_<jjj>` columns)")
+    n, r = Z.shape
+    w = max(3, len(str(r - 1)))
+    # `space project` writes keys as split label strings; the store's sub-stimulus keys (time, chunk_idx...)
+    # are numeric, and bench bins `time` arithmetically. stimulus_id stays a string even when it looks numeric.
+    kcols = {}
+    for kc in keys:
+        col = df[kc]
+        if kc != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except (TypeError, ValueError):
+                pass
+        kcols[kc] = np.repeat(col.to_numpy(), r)
+    long = pd.DataFrame(kcols)
+    long["model"] = model
+    long["feature"] = np.tile(np.array([f"{model}_{j:0{w}d}" for j in range(r)]), n)
+    long["value"] = Z.reshape(-1)
+    long["value_str"] = pd.Series([None] * len(long), dtype="string")
+    long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
+    out = Path(args.output)
+    if out.suffix != ".parquet":
+        raise SpaceError("-o: a view table is long-form parquet (what `bench` reads)")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    long.to_parquet(out, index=False)
+    record = {**rv.record(), "block": fit.block, "block_view": block_view,
+              "fit_manifest": str(manifest.resolve()), "fit_manifest_sha256": sha, "views_file": views_rec,
+              "form": "as_stored" if spec.g_rule == "as_stored" else "factor (Z = S L, L Lt = M; Gram-exact)",
+              "columns": r, "model": model}
+    meta = {"type": "psytwill-space metric view", "psytwill_version": __version__,
+            "scores": {"path": str(src.resolve()), "sha256": hashlib.sha256(src.read_bytes()).hexdigest()},
+            "key": smeta["key"], "window": smeta.get("window"), "rows": int(n), "model": model,
+            "metric_view": record}
+    (out.parent / (out.name.removesuffix(out.suffix) + ".meta.json")).write_text(json.dumps(meta, indent=2))
+    gtxt = ", ".join(f"{m} {v:g}" for m, v in rv.g.items() if v != 1.0) or "1 on every member"
+    print(f"psytwill space view apply [{fit.block}] {spec.name}: alpha {rv.alpha:g}, k' {rv.k}, g {gtxt} "
+          f"-> {out}  ({n} rows x {r} columns, model {model})")
 
 
 def _run_space_check(args: argparse.Namespace) -> None:
@@ -2449,6 +2591,40 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--objects", help="with --subspaces: only these objects (comma-separated; default all)")
     pr.add_argument("-o", "--output", required=True, help="scores table (.parquet or .csv)")
     pr.set_defaults(func=_run_space_project)
+
+    vw = spsub.add_parser("view", help="read-time metric views (rules 4.2-4.4, 9.4-9.5): add a named view to a "
+                                       "block's views file | apply one to a `space project` table")
+    vwsub = vw.add_subparsers(dest="view_command", required=True)
+
+    def _view_flags(q: argparse.ArgumentParser, name_required: bool) -> None:
+        q.add_argument("--name", required=name_required, help="view name (letters, digits, '-', '_')")
+        q.add_argument("--as-stored", action="store_true", help="the scores as written: alpha 1, g 1 on every member")
+        q.add_argument("--presence", action="store_true",
+                       help="g 1 on members present on every row of the read, 0 on the rest")
+        q.add_argument("--weights", help="per-member g as JSON or a JSON file ({member: weight}; name every "
+                                         "member). Members absent from any row of the read still get 0")
+        q.add_argument("--source", choices=("learned", "declared"), help="with --weights (default declared)")
+        q.add_argument("--alpha", type=float, help="0..1: 1 = members as stored (whitened), 0 = each at its own "
+                                                   "variance; required unless --as-stored")
+        q.add_argument("--k", type=int, help="read-time k' <= the scores' k (default: all)")
+        q.add_argument("--flag", help="a caveat carried with the view (e.g. 'presence g: no learned view')")
+        q.add_argument("--note")
+
+    va = vwsub.add_parser("add", help="add a named view to the block's views file (created beside the fit)")
+    va.add_argument("--space", required=True, help="the fit's .json manifest")
+    va.add_argument("--views", help="views file (default <fit stem>.views.json beside the manifest)")
+    va.add_argument("--replace", action="store_true", help="supersede a view of the same name (kept under replaced)")
+    _view_flags(va, name_required=True)
+    va.set_defaults(func=_run_space_view_add)
+
+    vp = vwsub.add_parser("apply", help="write a view of `space project` scores as a long table bench reads, "
+                                         "with the view recorded in its .meta.json")
+    vp.add_argument("--scores", required=True, help="a `space project` output (.parquet/.csv beside its .meta.json)")
+    vp.add_argument("--views", help="views file to read --name from (else the view is given inline)")
+    vp.add_argument("--model", help="model name in the output (default <block>_<view name>)")
+    vp.add_argument("-o", "--output", required=True, help="long-form .parquet")
+    _view_flags(vp, name_required=True)
+    vp.set_defaults(func=_run_space_view_apply)
 
     lb = spsub.add_parser("labels", help="per-column Contract B 1.2 labels of fitted blocks or a release: "
                                          "a stimulus-free CSV plus a BIDS-style column dictionary")

@@ -1304,7 +1304,8 @@ class BlockFit:
         return aligned, labels
 
     def project(self, spaces: dict[str, SpaceMatrix], view: str = "covariance",
-                k: int | None = None, absent: dict[str, set] | None = None) -> tuple[np.ndarray, list[str]]:
+                k: int | None = None, absent: dict[str, set] | None = None,
+                return_present: bool = False):
         """Block scores for every aligned row the block can place.
 
         ``view`` (see :func:`block_view`): "covariance" keeps each component's
@@ -1325,6 +1326,10 @@ class BlockFit:
         ``absent`` ({member: row labels}) makes a member absent from those rows
         (item masks and the causal shift, :mod:`psytwill.windows`); its NaN
         there never counts as an `undefinable` drop.
+
+        ``return_present`` adds a third value, {member: bool per returned row}:
+        where each member was present. A metric view fixes its g from it
+        (rule 3e.2, :mod:`psytwill.views`).
         """
         aligned, labels = self.aligned(spaces, absent)
         k = self.k if k is None else int(k)
@@ -1332,9 +1337,12 @@ class BlockFit:
             raise SpaceError(f"k {k} is outside this block's 1..{self.k}; a projection can only drop components")
         S = block_view(self.map.scores(aligned, k=k), self.map.block_eigenvalues, view)
         placed = np.isfinite(S).all(axis=1)
+        if return_present:
+            present = {m: member_present(aligned[m])[placed] for m in self.members}
         if placed.all():
-            return S, labels
-        return S[placed], [lab for lab, p in zip(labels, placed) if p]
+            return (S, labels, present) if return_present else (S, labels)
+        out = S[placed], [lab for lab, p in zip(labels, placed) if p]
+        return (*out, present) if return_present else out
 
 
 #: Read-time views of block scores (DECIDED 2026-10-10, psytwill-space 0.2.0:

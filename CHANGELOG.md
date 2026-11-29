@@ -3,6 +3,58 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.80.0 — 2026-11-28
+
+Minor: read-time metric views (psytwill-space 0.3.0 rules 3e.2, 4.2–4.4,
+9.4–9.5). Bench schema 0.1 → 0.2. Space schema unchanged: views live beside the
+fit, never in it.
+
+### Added
+- **`psytwill.views`**:
+  - `metric_view(S, fit, alpha, g, k)` gives Y = S·V_k·diag(g_m·λ^((1−α)/2))
+    over the members with g > 0. A member with g = 0 contributes no columns.
+    Its slice is never rebuilt from the block.
+  - `metric_matrix` gives M = A·Aᵀ (k × k), the pair-distance form.
+  - `metric_factor` gives L (k × r) with L·Lᵀ = M, from the SVD of A with
+    deterministic signs. S·L has Y's Gram matrix, so cosine, Euclidean, RSA
+    and kernel reads see the same geometry in at most k columns. At α 1 with
+    g 1, Y·Yᵀ = S·Sᵀ: the stored scores are that view.
+  - `ViewSpec` is a named rule for (α, g, k′), with `g_rule` `as_stored` |
+    `presence` | `weights` and `source` as_stored | presence | learned |
+    declared, plus `flag` and `note`. A non-as-stored view must state its α.
+  - `resolve_view` fixes g once per read. Members absent from any row of the
+    read get 0, and a weights view keeps its weights elsewhere. A k′ below
+    the scores' k is refused when any member is absent from a row, since
+    those rows were placed by least squares at the scores' k and truncating
+    them is not a re-projection (rule 5.5).
+  - Only a `pr` block with stored member eigenvalues can be read this way.
+- **Views files** (`<fit stem>.views.json`, schema 1.0) hold one block's named
+  views. They are tied to the fit manifest's sha256 and carry a `revision`
+  bumped on every change. A replaced record is kept under `replaced`, so the
+  content behind a pinned sha can always be told apart from the current one.
+- **`space view add`** adds `--as-stored`, `--presence --alpha A`, or
+  `--weights JSON --alpha A [--source learned]` views, with optional `--k`,
+  `--flag` and `--note`. `--replace` supersedes a view.
+- **`space view apply --scores <space project output>`** writes the view as a
+  long-form table that bench reads (model `<block>_<view>` by default). Its
+  `.meta.json` carries `metric_view`: α, effective g, declared weights, k′,
+  members absent, fit sha, views-file sha and revision, and the form written.
+  It refuses a fit that changed since projection, whitened-view scores under
+  a metric view, and projections without presence counts.
+
+### Changed
+- **`space project`** writes `space_sha256`, `member_absent_rows` (per
+  member, the written rows it was absent from) and an as-stored
+  `metric_view` record into its `.meta.json`. `BlockFit.project(...,
+  return_present=True)` also returns each member's presence per row.
+- **Bench sidecars** (schema 0.2) carry `view`, mapping each input to the
+  `metric_view` its `.meta.json` declares. A raw extractor table declares
+  none. `bench select` passes its member runs' views on.
+- **`bench compare`** refuses two runs whose recorded views differ (α, g, k′,
+  fit or block view) unless `--views-differ` is given. A run with no view,
+  such as a reference arm, is compared and recorded. The summary carries both
+  sides' views.
+
 ## 0.79.0 — 2026-11-28
 
 Minor: the placement contract by gate class (psytwill-space 0.3.0 rule 5.4).

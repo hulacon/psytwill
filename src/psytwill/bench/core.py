@@ -430,12 +430,36 @@ def _input_record(p) -> dict:
                                                                                  time.localtime(st.st_mtime))}
 
 
+def input_views(inputs: Sequence[str | Path]) -> dict:
+    """{input path: its metric view record} for every input whose ``.meta.json`` carries one.
+
+    ``space view apply`` (and ``space project``) write the record (psytwill-space
+    0.3.0 rules 4.3, 9.5); a raw extractor table carries none, which is not an
+    error: it has no space metric to declare.
+    """
+    out = {}
+    for p in inputs:
+        p = Path(p)
+        side = p.parent / (p.name.removesuffix(p.suffix) + ".meta.json")
+        if p.suffix in (".parquet", ".csv") and side.exists():
+            try:
+                rec = json.loads(side.read_text()).get("metric_view")
+            except (json.JSONDecodeError, AttributeError):
+                rec = None
+            if rec:
+                out[str(p.resolve())] = rec
+    return out
+
+
 def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, summary: dict, *,
-              params: dict, inputs: Sequence[str | Path]) -> Path:
+              params: dict, inputs: Sequence[str | Path], view: dict | None = None) -> Path:
     """``<task>__<tag>.items.csv`` (every scored item) + ``<task>__<tag>.json`` (sidecar).
 
     The items file is the result; the sidecar's summary is a convenience
     recomputable from it, so a different aggregation never needs a re-run.
+
+    ``view`` ({input: metric view record}) defaults to what the inputs'
+    ``.meta.json`` files declare (:func:`input_views`).
     """
     from psytwill import __version__
 
@@ -452,6 +476,7 @@ def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, sum
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "params": params,
         "inputs": [_input_record(p) for p in inputs],
+        "view": input_views(inputs) if view is None else view,
         "items_file": f"{stem}.items.csv",
         "n_items": int(len(items)),
         "summary": summary,
