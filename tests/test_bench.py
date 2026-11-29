@@ -1223,3 +1223,17 @@ def test_write_reconstruction_keeps_a_string_key_column(tmp_path):
     write_reconstruction(lm, apply, name="r_m", member=member, key=["stimulus_id", "voice"], out=out, provenance={})
     df = pd.read_parquet(out)
     assert set(df["voice"]) == {"f", "m"} and len(df) == 10 * 2
+
+
+def test_cli_rating_reads_zero_padded_ids_from_a_csv(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(54)
+    ids = [f"{k:03d}" for k in range(1, 31)]
+    X, R, _, _ = _rating_runs(rng, ids)
+    fp = tmp_path / "set_features.parquet"
+    _long(_sm("g", ids, X), "v").drop(columns="chunk_idx").to_parquet(fp)
+    rp = tmp_path / "ratings.csv"
+    R.to_csv(rp, index=False)
+    out = tmp_path / "out"
+    assert main(["bench", "rating", "--features", str(fp), "--model", "g", "--ratings", str(rp), "--outcomes",
+                 "valence", "-o", str(out), "--tag", "g", "--n-boot", "20", "--n-reliability-splits", "5"]) == 0

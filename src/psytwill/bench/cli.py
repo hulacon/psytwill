@@ -61,13 +61,19 @@ def _concat_record(*models) -> dict:
     return {m: CONCAT_INFO[m] for m in models if m in CONCAT_INFO}
 
 
+#: columns of the task tables that name an item, a stimulus or a person; read as text so "007" stays "007"
+ID_COLUMNS = ("stimulus_id", "item1", "item2", "item3", "odd", "image_id", "word_id", "subject", "participant",
+              "image_a", "image_b", "annotator", "level")
+
+
 def _read_table(path) -> "pd.DataFrame":  # noqa: F821
     import pandas as pd
 
     p = Path(path)
     if p.suffix == ".parquet":
         return pd.read_parquet(p)
-    return pd.read_csv(p, sep="\t" if p.suffix in (".tsv", ".tab", ".txt") else ",")
+    return pd.read_csv(p, sep="\t" if p.suffix in (".tsv", ".tab", ".txt") else ",",
+                       dtype={c: str for c in ID_COLUMNS})
 
 
 def _report(side: Path, summary: dict, keys) -> None:
