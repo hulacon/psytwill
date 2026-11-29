@@ -76,6 +76,14 @@ def _read_table(path) -> "pd.DataFrame":  # noqa: F821
                        dtype={c: str for c in ID_COLUMNS})
 
 
+def _read_items(path) -> "pd.DataFrame":  # noqa: F821
+    """A run's items file, its key columns read back as written: "007" stays "007", "NA" is not missing."""
+    import pandas as pd
+
+    return pd.read_csv(path, dtype={c: str for c in (*ID_COLUMNS, "dimension", "direction", "stat")},
+                       keep_default_na=False, na_values=[""])
+
+
 def _report(side: Path, summary: dict, keys) -> None:
     print(f"  {side}")
     for k in keys:
@@ -392,8 +400,6 @@ def _run_ceiling(args) -> None:
 def _run_select(args) -> None:
     import json
 
-    import pandas as pd
-
     from . import compare as C
     from .core import write_run
     from .select import select_best
@@ -413,7 +419,7 @@ def _run_select(args) -> None:
                 else pr.get("model") or sd["tag"])
         if name in runs:
             raise BenchError(f"two runs score member {name!r}")
-        runs[name] = pd.read_csv(Path(p).parent / sd["items_file"])
+        runs[name] = _read_items(Path(p).parent / sd["items_file"])
     within = bool(first["params"].get("within_stimulus"))
     items, summary = select_best(runs, task, statistic=args.statistic, within_stimulus=within,
                                  n_splits=args.n_splits, seed=args.seed, n_boot=args.n_boot)
@@ -459,8 +465,6 @@ def _run_reconstruct(args) -> None:
 def _run_compare(args) -> None:
     import json
 
-    import pandas as pd
-
     from . import compare as C
     from .core import write_run
 
@@ -470,10 +474,7 @@ def _run_compare(args) -> None:
         raise BenchError(f"cannot compare a {task} run with a {sides[1]['task']} run")
     C.check_params(task, sides[0]["params"], sides[1]["params"])
     views = C.check_views(sides[0], sides[1], allow=args.views_differ)
-    # a rating run's ids are strings; read them back as written ("007" stays "007", "NA" is not missing)
-    kw = ({"dtype": {"stimulus_id": str, "dimension": str}, "keep_default_na": False, "na_values": [""]}
-          if task == "rating" else {})
-    items = [pd.read_csv(Path(p).parent / s["items_file"], **kw) for p, s in zip((args.a, args.b), sides)]
+    items = [_read_items(Path(p).parent / s["items_file"]) for p, s in zip((args.a, args.b), sides)]
     if task == "retrieval":
         within = bool(sides[0]["params"].get("within_stimulus"))
         from .core import parse_subsets

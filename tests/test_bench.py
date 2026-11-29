@@ -1243,3 +1243,25 @@ def test_cli_rating_reads_zero_padded_ids_from_a_csv(tmp_path):
     out = tmp_path / "out"
     assert main(["bench", "rating", "--features", str(fp), "--model", "g", "--ratings", str(rp), "--outcomes",
                  "valence", "-o", str(out), "--tag", "g", "--n-boot", "20", "--n-reliability-splits", "5"]) == 0
+
+
+def test_cli_compare_and_select_keep_zero_padded_ids(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(55)
+    q, t, _ = _pair_sets(rng, n=60)
+    pad = {lab: lab[1:] for lab in q.labels}  # "s007" -> "007": numeric-looking ids
+    q = _sm("q", [pad[lab] for lab in q.labels], q.X)
+    t = _sm("t", [pad[lab.split("|")[0]] + "|" + lab.split("|")[1] for lab in t.labels], t.X)
+    noisy = _sm("qn", q.labels, rng.normal(size=q.X.shape))
+    qp, tp = tmp_path / "q_features.parquet", tmp_path / "t_chunks_features.parquet"
+    pd.concat([_long(q, "viz2psy"), _long(noisy, "viz2psy")]).drop(columns="chunk_idx").to_parquet(qp, index=False)
+    _long(t, "word2psy").to_parquet(tp, index=False)
+    out = tmp_path / "out"
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"m_{m}", "--n-boot", "20"]) == 0
+    a, b = str(out / "retrieval__m_q.json"), str(out / "retrieval__m_qn.json")
+    assert main(["bench", "compare", a, b, "-o", str(out), "--tag", "q-qn", "--n-boot", "20"]) == 0
+    assert main(["bench", "select", a, b, "--statistic", "pct_beaten", "-o", str(out), "--tag", "b2"]) == 0
+    for f in ("compare_retrieval__q-qn.items.csv", "retrieval__b2.items.csv"):
+        assert set(pd.read_csv(out / f, dtype={"stimulus_id": str})["stimulus_id"]) == set(q.labels)
