@@ -450,7 +450,7 @@ def _norm_ckpt(value: Any) -> str | None:
 # A space-release coordinate (``space release project``): psytwill's own
 # output, ``checkpoint`` = "<release>@<version>:<manifest stem>". It is derived
 # FROM the battery, so the clamp on extractor inputs does not apply to it.
-RELEASE_CHECKPOINT_RE = re.compile(r"^[^@\s]+@[^:\s]+:\S+$")
+RELEASE_CHECKPOINT_RE = re.compile(r"^[^@\s]+@[^:\s]+:\S+\Z")  # \Z, not $ (trailing newline)
 
 
 def is_release_model(extractor: str | None, entry: Any) -> bool:

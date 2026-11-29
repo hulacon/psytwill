@@ -99,6 +99,8 @@ class TestItemUnits:
             item_units([("Bad Key", [seg(0, "Bad Key", 1.0)])])
         with pytest.raises(ValueError, match="twice"):
             item_units([("a", [seg(0, "a", 1.0)]), ("a", [seg(1, "a", 1.0)])])
+        with pytest.raises(ValueError, match="native id"):  # `$` would let a trailing newline through
+            item_units([("a\n", [seg(0, "a\n", 1.0)])])
 
     def test_group_mismatch_refused_and_empty_skipped(self):
         with pytest.raises(ValueError, match="carries group"):

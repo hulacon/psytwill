@@ -240,3 +240,10 @@ class TestCheckSidecarMalformed:
     def test_bare_string_prefixes_are_named_as_such(self):
         out = check_sidecar(_sidecar("clip", "ViT-B-32/laion2b_s34b_b79k", prefixes="clip"))
         assert len(out) == 1 and "prefix_mismatch clip declared 'clip' (not a list)" in out[0]
+
+
+def test_release_checkpoint_refuses_a_trailing_newline():
+    from psytwill.battery import is_release_model
+
+    assert is_release_model("psytwill", {"checkpoint": "sp@0.1.0:V_t"})
+    assert not is_release_model("psytwill", {"checkpoint": "sp@0.1.0:V_t\n"})
