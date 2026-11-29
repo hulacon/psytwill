@@ -312,6 +312,66 @@ def test_family_trajectories_stamp_and_chunk_alignment(family_dir, films_three_c
     assert proj["fam_l"]["m"] == "text"
 
 
+def _audio_grid(stimulus_id, model, t0, step, n=6):
+    return _rows(stimulus_id, model, f"{model}_db",
+                 [(t0 + i * step, float(i)) for i in range(n)], modality="audio")
+
+
+def _family_audio(features_dir, rows):
+    pd.DataFrame(rows, columns=COLUMNS).to_parquet(
+        features_dir / "movies_fam_audio_frames_features.parquet")
+
+
+def _battery_audio(features_dir, *groups):
+    """One parquet row group per entry of ``groups`` (lists of rows)."""
+    rows = [r for g in groups for r in g]
+    pd.DataFrame(rows, columns=COLUMNS).to_parquet(
+        features_dir / "movies_audio_frames_features.parquet",
+        row_group_size=len(groups[0]))
+
+
+@pytest.mark.parametrize("coarse_first", [True, False])
+def test_family_stamp_refuses_battery_models_that_disagree(
+        features_dir, films_dir, coarse_first):
+    # compose's rule: every battery model's stamp on the family's 0.5 s grid
+    # must agree — a 1 s center grid reads as starts there, a 0.5 s center
+    # grid as centers — whichever model the writer put first
+    coarse = _audio_grid("film-a", "coarse", 0.5, 1.0, n=3)
+    fine = _audio_grid("film-a", "loudness", 0.25, 0.5)
+    _battery_audio(features_dir, *((coarse, fine) if coarse_first else (fine, coarse)))
+    _family_audio(features_dir, _family_rows("film-a", "fam_a", 3, 6, modality="audio"))
+    media = {"film-a": M.film_media(films_dir / "film-a")}
+    with pytest.raises(InputError, match="disagree"):
+        M.compute_family_projections(features_dir, media)
+
+
+def test_family_stamp_reference_reads_the_shown_films(features_dir, films_dir):
+    # the battery's first row group is another film on a start grid; the
+    # shown film's battery rows stamp centers, so the family moves +window/2
+    _battery_audio(features_dir, _audio_grid("film-b", "loudness", 0.0, 0.5),
+                   _audio_grid("film-a", "loudness", 0.25, 0.5))
+    _family_audio(features_dir, _family_rows("film-a", "fam_a", 3, 6, modality="audio"))
+    media = {"film-a": M.film_media(films_dir / "film-a")}
+    (entry,) = M.compute_family_projections(features_dir, media)["film-a"]
+    assert entry["t"] == [0.25, 0.75, 1.25, 1.75, 2.25, 2.75]
+
+
+def test_family_stamp_window_is_inferred_per_film(features_dir, films_dir):
+    # film-a's family rows stamp starts, film-b's centers, on one 0.5 s grid:
+    # their union steps 0.25 s, which must not become either film's window
+    _battery_audio(features_dir, _audio_grid("film-a", "loudness", 0.25, 0.5)
+                   + _audio_grid("film-b", "loudness", 0.25, 0.5))
+    _family_audio(features_dir,
+                  _family_rows("film-a", "fam_a", 3, 6, modality="audio")
+                  + _family_rows("film-b", "fam_a", 3, 6, time0=0.25,
+                                 modality="audio"))
+    media = {slug: M.film_media(films_dir / slug) for slug in ("film-a", "film-b")}
+    proj = M.compute_family_projections(features_dir, media)
+    centers = [0.25, 0.75, 1.25, 1.75, 2.25, 2.75]
+    assert proj["film-a"][0]["t"] == centers   # moved +window/2
+    assert proj["film-b"][0]["t"] == centers   # already on the battery's stamp
+
+
 @pytest.mark.parametrize("reference", ["battery", "family"])
 def test_family_chunk_trajectory_rebases_on_the_film_not_its_own_rows(
         features_dir, films_three_chunks, reference):

@@ -20,7 +20,9 @@ Assembles, for each film, everything the timeline viewer renders:
   ``movies_<family>_{frames,audio_frames,transcript_chunks}`` table (e.g.
   the ``psytwill_space`` block scores) becomes a 2D MDS trajectory, found
   by file name alone; family rows are embeddings, so they never become
-  lanes. Their time stamps are put on the battery table's convention.
+  lanes. Their time stamps are put on the battery table's convention
+  (compose's rule: every battery model's stamp over the shown films
+  must agree; the grid is inferred per film and model).
 - **media references** — the ``frames/`` screengrab times and the
   ``audio.m4a`` track, both relative paths resolved by the page.
 
@@ -325,17 +327,56 @@ def discover_families(features_dir: Path) -> list[tuple[str, str, Path]]:
     return out
 
 
-def _stamp_shift(features_dir: Path, stream: str, times: np.ndarray) -> float:
-    """Seconds to add to a family table's ``time`` so it uses the battery
-    table's stamp for the same stream (bin start vs bin center).
+def _battery_times(features_dir: Path, stream: str, slugs) -> pd.DataFrame | None:
+    """Distinct ``(model, time)`` rows of the battery table for ``stream``
+    over the shown films (``slugs``) — the stamp reference for a family
+    table's time stream; None when there is no battery table."""
+    ref_path = Path(features_dir) / f"movies_{stream}_features.parquet"
+    if not ref_path.exists():
+        return None
+    ref = pd.read_parquet(ref_path, columns=["model", "time"],
+                          filters=[("stimulus_id", "in", list(slugs))])
+    return ref.dropna().drop_duplicates()
+
+
+def _battery_stamp(ref: pd.DataFrame | None, stream: str,
+                   window: float) -> str | None:
+    """The battery table's stamp on a ``window`` grid, by compose's rule
+    (:func:`psytwill.compose._stream_stamps`): each model's own stamp over
+    the shown films, and every model must agree — a disagreement is an
+    :class:`InputError`, never settled by whichever model was read first.
+    None when no battery model has a time."""
+    from psytwill.compose import grid_stamp
+
+    if ref is None:
+        return None
+    found: dict[str, str] = {}
+    for model, grp in ref.groupby("model", sort=True):
+        st = grid_stamp(grp["time"].to_numpy(dtype=float), window)
+        if st is not None:
+            found[str(model)] = st
+    kinds = set(found.values())
+    if len(kinds) > 1:
+        raise InputError(
+            f"movies_{stream}: battery models disagree on stamping on a "
+            f"{window:g}s grid ({found}); a family trajectory cannot be put "
+            "on one convention — re-aggregate the battery table on one grid.")
+    return kinds.pop() if kinds else None
+
+
+def _stamp_shift(times: np.ndarray, ref_stamp) -> float:
+    """Seconds to add to one (film, model) of a family table's ``time`` so
+    it uses the battery table's stamp for the same stream (bin start vs bin
+    center).
 
     The stores disagree (visual groups stamp starts, audio groups centers)
     and a projection family stamps starts everywhere, so a family audio
     point would sit a quarter second before the battery lane it belongs
-    beside. The battery table is the reference; without one, no shift.
+    beside. The window is inferred from these times alone (their smallest
+    step), so another film or model on another grid cannot set it;
+    ``ref_stamp(window)`` gives the battery's stamp on that grid
+    (:func:`_battery_stamp`). Without a reference, no shift.
     """
-    import pyarrow.parquet as pq
-
     from psytwill.compose import grid_stamp
 
     t = np.unique(np.asarray(times, dtype=float))
@@ -343,15 +384,11 @@ def _stamp_shift(features_dir: Path, stream: str, times: np.ndarray) -> float:
     if t.size < 2:
         return 0.0
     window = float(np.min(np.diff(t)))
-    ref_path = Path(features_dir) / f"movies_{stream}_features.parquet"
-    if not ref_path.exists():
-        return 0.0
-    ref = pq.ParquetFile(ref_path).read_row_group(0, columns=["time"])["time"]
-    ref_stamp = grid_stamp(ref.to_numpy(zero_copy_only=False), window)
     stamp = grid_stamp(t, window)
-    if ref_stamp is None or stamp is None or ref_stamp == stamp:
+    ref = ref_stamp(window)
+    if ref is None or stamp is None or ref == stamp:
         return 0.0
-    return window / 2 if ref_stamp == "center" else -window / 2
+    return window / 2 if ref == "center" else -window / 2
 
 
 def compute_family_projections(features_dir: Path,
@@ -360,12 +397,26 @@ def compute_family_projections(features_dir: Path,
     family table (e.g. ``psytwill_space``: ``pspace_v``, ``pspace_a``, ...).
 
     Rows are the payload — no family is named here. Time-grid streams are
-    put on the battery's stamp; chunk-grain rows are placed at their
-    transcript chunk's midpoint (same global-index rebase as the battery's
-    chunk lanes), so every family trajectory is ``align="times"``.
+    put on the battery's stamp, per (film, model) (:func:`_stamp_shift`;
+    battery models that disagree raise :class:`InputError`); chunk-grain
+    rows are placed at their transcript chunk's midpoint (same global-index
+    rebase as the battery's chunk lanes), so every family trajectory is
+    ``align="times"``.
     """
     features_dir = Path(features_dir)
     out: dict[str, list[dict]] = {slug: [] for slug in slug_media}
+    battery: dict[str, pd.DataFrame | None] = {}
+    stamps: dict[tuple[str, float], str | None] = {}
+
+    def battery_stamp(stream: str, window: float) -> str | None:
+        # one battery read per stream, one stamp per (stream, grid)
+        if stream not in battery:
+            battery[stream] = _battery_times(features_dir, stream, slug_media)
+        key = (stream, round(window, 9))
+        if key not in stamps:
+            stamps[key] = _battery_stamp(battery[stream], stream, window)
+        return stamps[key]
+
     for family, stream, path in discover_families(features_dir):
         modality, grain = FAMILY_STREAMS[stream]
         cols = ["stimulus_id", "time", "chunk_idx", "model", "feature", "value"]
@@ -373,9 +424,6 @@ def compute_family_projections(features_dir: Path,
                              filters=[("stimulus_id", "in", list(slug_media))])
         if df.empty:
             continue
-        shift = _stamp_shift(features_dir, stream, df["time"]) if grain == "time" else 0.0
-        if shift:
-            df["time"] = df["time"] + shift
         if grain == "chunk":
             # the film's first chunk comes from the battery table's rows (the
             # lanes' reference), else from every model of the family — never
@@ -388,6 +436,10 @@ def compute_family_projections(features_dir: Path,
         for model, mdf in df.groupby("model", sort=True):
             for slug, sub in mdf.groupby("stimulus_id", sort=True):
                 if grain == "time":
+                    shift = _stamp_shift(
+                        sub["time"], lambda w, s=stream: battery_stamp(s, w))
+                    if shift:
+                        sub = sub.assign(time=sub["time"] + shift)
                     entry = _project_times(sub, modality, model)
                 else:
                     entry = _project_chunks(sub, modality, model, slug_media[slug],
