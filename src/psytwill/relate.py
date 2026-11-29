@@ -326,6 +326,15 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
             "and its evidence in the space release (`psytwill space release --absent`)."
         )
     full = fit_cca(X, Y, rc)
+    if len(full.r) < k:
+        # the whitener keeps s > tol * s[0]; all-row centring can raise s[0] (a between-fold mean
+        # shift) and drop a direction every fold kept, so the full map can hold fewer than k
+        raise SpaceError(
+            f"{name}: k = {k} but the full fit has only {len(full.r)} canonical direction(s): its "
+            f"whitener rank on all rows is a {full.wa.rank} / b {full.wb.rank}, against a fold minimum "
+            f"of a {res.rank_x} / b {res.rank_y}. Rescale the columns to comparable units, or check "
+            "for a large offset between groups."
+        )
     top = CcaMap(wa=full.wa, wb=full.wb, U=full.U[:, :k], Vt=full.Vt[:k], r=full.r[:k])
     Pa, Pb = top.transform_a(X), top.transform_b(Y)
     top.r = _colwise_corr(Pa, Pb)  # the exact in-sample r, not the (n - 1) / n singular value

@@ -601,3 +601,16 @@ def test_k_zero_from_the_null_alone_says_so():
     rng = np.random.RandomState(1)
     with pytest.raises(SpaceError, match="null"):
         fit_relation(rng.randn(300, 8), rng.randn(300, 6), name="PQ", n_perm=100, r_min=-1.0)
+
+
+def test_fit_refuses_a_full_map_with_fewer_directions_than_k():
+    # A relative whitener tolerance plus the between-group mean shift that
+    # all-row centring adds to the top singular value can leave the full fit
+    # with a lower rank than every fold reached: k must not exceed its map.
+    rng = np.random.RandomState(0)
+    g = np.repeat([0, 1], 100)
+    z0, z1 = rng.randn(200), rng.randn(200)
+    X = np.c_[z0 + 1e4 * g, 1e-6 * z1]
+    Y = np.c_[z0 + 0.3 * rng.randn(200), z1 + 0.3 * rng.randn(200)]
+    with pytest.raises(SpaceError, match="whitener rank"):
+        fit_relation(X, Y, name="PQ", groups=g, n_splits=2, n_perm=0)
