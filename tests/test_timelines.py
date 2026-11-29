@@ -532,3 +532,24 @@ def test_item_features_csv_keeps_ids_that_look_like_missing_values(tmp_path):
     pd.DataFrame(rows).to_csv(p, index=False)
     wide, _ = load_item_features(p)
     assert sorted(wide["stimulus_id"]) == ["NA", "none"]
+
+
+def test_item_features_csv_reads_nan_values_and_times_as_missing(tmp_path):
+    # a CSV written with na_rep="NaN": untimed rows say "NaN" in time, a
+    # missing value says "NaN", and an id "NA" is still a key
+    p = tmp_path / "feat.csv"
+    p.write_text("stimulus_id,voice,time,onset,offset,model,feature,value\n"
+                 "NA,,NaN,NaN,NaN,m,m_000,1.0\n"
+                 "NA,,NaN,NaN,NaN,m,m_000,NaN\n"
+                 "b,,NaN,NaN,NaN,m,m_000,3.0\n"
+                 "b,,0.5,NaN,NaN,m,m_000,99.0\n")
+    wide, _ = load_item_features(p)
+    got = dict(zip(wide["stimulus_id"], wide["m_000"]))
+    assert got == {"NA": 1.0, "b": 3.0}
+
+
+def test_a_trial_type_of_none_falls_back_to_the_reference_column(tmp_path, registry_dir):
+    p = tmp_path / "sub-01_ses-01_task-T_run-01_events.tsv"
+    p.write_text("onset\tduration\ttrial_type\tmmmId\n0\t1\tnone\t2\n")
+    tl = read_events([p], Registry.from_dir(registry_dir))
+    assert tl["stimulus_id"].tolist() == ["shared0002_nsd00002"]

@@ -236,7 +236,8 @@ def parse_entities(path: str | Path) -> dict[str, Optional[str]]:
 
 def _stimulus_set_for(row: pd.Series) -> Optional[str]:
     tt = row.get("trial_type")
-    if not _isna(tt):
+    # a trial_type spelled "none" or "nan" names no type (it is not an id)
+    if not _isna(tt) and str(tt).strip().lower() not in {"none", "nan"}:
         return STIMULUS_TRIAL_TYPES.get(str(tt))
     # No trial_type: fall back to which reference the row carries.
     if not _isna(row.get("movie_name")):
@@ -443,9 +444,15 @@ def load_item_features(
     if p.suffix == ".parquet":
         long = pd.read_parquet(p)
     else:
-        # pandas writes NaN as an empty field; nothing else in a features CSV is missing
-        long = pd.read_csv(p, dtype={"stimulus_id": str, "voice": str},
-                           keep_default_na=False, na_values=_NA_VALUES)
+        # values and times parse with pandas' defaults ("NaN" is missing);
+        # the id columns are re-read so an id such as "NA" stays a key
+        long = pd.read_csv(p, dtype={"stimulus_id": str, "voice": str})
+        ids = [c for c in ("stimulus_id", "voice") if c in long.columns]
+        if ids:
+            raw = pd.read_csv(p, usecols=ids, dtype=str,
+                              keep_default_na=False, na_values=_NA_VALUES)
+            for c in ids:
+                long[c] = raw[c]
     need = {"stimulus_id", "model", "feature", "value"}
     if not need <= set(long.columns):
         raise InputError(
