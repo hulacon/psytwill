@@ -1303,3 +1303,23 @@ def test_boundary_too_near_a_film_edge_for_a_full_window_is_dropped_and_counted(
     items, s = boundary(sm, bd, cuts, dur, level="C", window=0.5, n_perm=20, n_boot=10)
     edge = items[(items["stimulus_id"] == "film0") & (items["time"] == 0.5)]
     assert edge["dropped"].all() and s["change"]["n_dropped"] >= 1
+
+
+def test_compare_retrieval_marks_top1_not_comparable_across_candidate_counts():
+    rng = np.random.default_rng(56)
+    n = 100
+    Z = rng.normal(size=(n, 8))
+    ids = [f"s{i:03d}" for i in range(n)]
+    q = _sm("q", ids, Z + 0.8 * rng.normal(size=Z.shape))
+    t = _sm("t", ids, Z + 0.8 * rng.normal(size=Z.shape))
+    zs, _ = retrieval(q, t, mode="zero-shot", n_boot=20)  # every item among 100 candidates
+    mp, _ = retrieval(q, t, mode="mapped", n_boot=20)  # among its fold's 20
+    _, s = C.compare_retrieval(zs, mp, within_stimulus=False, n_boot=100,
+                               subsets={"some": set(ids[:30])})
+    for block in (s, s["subsets"]["some"]):
+        assert block["top1_comparable"] is False and block["top1"]["verdict"] == "n/a"
+        assert np.isfinite(block["top1"]["diff"]["mean"])  # the difference itself is still reported
+        assert block["pct_beaten"]["verdict"] in {"win", "loss", "tie"}
+    mp2, _ = retrieval(_sm("q", ids, Z + 1.5 * rng.normal(size=Z.shape)), t, mode="mapped", n_boot=20)
+    _, same = C.compare_retrieval(mp, mp2, within_stimulus=False, n_boot=100)
+    assert same["top1_comparable"] is True and same["top1"]["verdict"] in {"win", "loss", "tie"}

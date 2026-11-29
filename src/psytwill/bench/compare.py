@@ -8,7 +8,11 @@ items they share, refuses a pair whose scoring parameters differ, and
 bootstraps the difference ``a - b``:
 
 - ``retrieval``: per item, the two directions' scores averaged; resampled over
-  stimuli when the runs scored within stimulus, else over items.
+  stimuli when the runs scored within stimulus, else over items. ``top1``'s
+  chance is 1/n_candidates, so when the joined items' candidate counts differ
+  (zero-shot against mapped) its difference is kept but marked
+  ``top1_comparable: false`` with verdict ``n/a``; ``pct_beaten`` (chance .5
+  at any count) is compared as usual.
 - ``oddoneout``: per triplet, correct (1/0); resampled over triplets.
 - ``congruence``: per outcome, the within-subject Spearman of each arm,
   differenced per subject and averaged over subjects; pairs resampled within
@@ -104,12 +108,15 @@ def _joined(a: pd.DataFrame, b: pd.DataFrame, key: Sequence[str], cols: Sequence
 
 def _retrieval_stats(m: pd.DataFrame, within_stimulus: bool, n_boot: int, seed: int) -> dict:
     unit = m["stimulus_id"].map(stimulus_of).to_numpy() if within_stimulus else None
-    out: dict = {"n_items": int(len(m))}
+    # top1's chance is 1/n_candidates: two arms scored among different candidate counts differ by that alone
+    comparable = bool(np.allclose(m["n_candidates_a"], m["n_candidates_b"]))
+    out: dict = {"n_items": int(len(m)), "top1_comparable": comparable}
     for stat in ("pct_beaten", "top1"):
         # pct_beaten's chance is 0.5 whatever the candidate count; top1's varies per item, so no retention
         pb = paired_bootstrap(m[f"{stat}_a"], m[f"{stat}_b"], unit, chance=0.5 if stat == "pct_beaten" else None,
                               n_boot=n_boot, seed=seed)
-        out[stat] = {"a": pb["a"]["mean"], "b": pb["b"]["mean"], "diff": pb["diff"], "verdict": verdict(pb["diff"]),
+        call = "n/a" if stat == "top1" and not comparable else verdict(pb["diff"])
+        out[stat] = {"a": pb["a"]["mean"], "b": pb["b"]["mean"], "diff": pb["diff"], "verdict": call,
                      "a_interval": pb["a"], "b_interval": pb["b"]}
         if "retention" in pb:
             out[stat] |= {"retention": pb["retention"], "retention_chance": pb["retention_chance"],
@@ -123,12 +130,15 @@ def compare_retrieval(a: pd.DataFrame, b: pd.DataFrame, *, within_stimulus: bool
 
     ``subsets`` ({name: ids}) repeats the comparison on the items whose label
     or stimulus is listed, each with its own resampling over its own units.
+    ``top1_comparable`` (per comparison and per subset) is false when an item
+    was scored among different candidate counts in the two runs; ``top1``'s
+    verdict is then ``n/a``.
     """
     def per_item(d):
         return d.assign(top1=d["top1"].astype(float)).groupby("stimulus_id", as_index=False)[
-            ["pct_beaten", "top1"]].mean()
+            ["pct_beaten", "top1", "n_candidates"]].mean()
 
-    m = _joined(per_item(a), per_item(b), ["stimulus_id"], ["pct_beaten", "top1"])
+    m = _joined(per_item(a), per_item(b), ["stimulus_id"], ["pct_beaten", "top1", "n_candidates"])
     for stat in ("pct_beaten", "top1"):
         m[f"{stat}_diff"] = m[f"{stat}_a"] - m[f"{stat}_b"]
     summary = {"ci_unit": "stimulus" if within_stimulus else "item"}

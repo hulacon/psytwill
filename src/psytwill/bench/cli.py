@@ -511,7 +511,9 @@ def _run_compare(args) -> None:
     for st in stats:
         d = summary[st]["diff"]
         print(f"  {st}: a {summary[st]['a']:.4f}, b {summary[st]['b']:.4f}, a - b {d['mean']:+.4f} "
-              f"[{d['lo']:+.4f}, {d['hi']:+.4f}] -> {summary[st]['verdict']}")
+              f"[{d['lo']:+.4f}, {d['hi']:+.4f}] -> {summary[st]['verdict']}"
+              + (" (not comparable: the runs' candidate counts differ)"
+                 if st == "top1" and summary.get("top1_comparable") is False else ""))
         if "retention" in summary[st]:
             q = summary[st]["retention"]
             print(f"    retention (a - {summary[st]['retention_chance']}) / (b - {summary[st]['retention_chance']}) "
