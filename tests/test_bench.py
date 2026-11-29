@@ -1183,3 +1183,13 @@ def test_reconstruct_counts_fit_rows_after_incomplete_rows_are_dropped():
     Y[:40, 0] = np.nan  # declared nulls leave fewer complete rows than the floor
     with pytest.raises(BenchError, match="fit rows"):
         fit_reconstruction(_sm("V", ids, S), _sm("m", ids, Y), cv_rows=200)
+
+
+def test_select_best_refuses_a_retrieval_statistic_where_higher_is_not_better():
+    rng = np.random.default_rng(51)
+    q, t = _segment_sets(rng)
+    good, _ = retrieval(q, t, within_stimulus=True, n_boot=20)
+    bad, _ = retrieval(_sm("q", q.labels, rng.normal(size=q.X.shape)), t, within_stimulus=True, n_boot=20)
+    for stat in ("rank", "n_candidates", "fold"):
+        with pytest.raises(BenchError, match="pct_beaten"):
+            select_best({"good": good, "bad": bad}, "retrieval", statistic=stat, within_stimulus=True, n_splits=4)

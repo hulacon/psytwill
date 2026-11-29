@@ -36,6 +36,9 @@ def select_best(runs: dict[str, pd.DataFrame], task: str, *, statistic: str, wit
                 n_splits: int = 5, seed: int = 0, n_boot: int = 2000) -> tuple[pd.DataFrame, dict]:
     """B2's items (the chosen member's rows, fold by fold) and the per-fold choices."""
     if task == "retrieval":
+        if statistic not in ("pct_beaten", "top1"):
+            # the best member is the highest mean; for rank (or any other column) that picks the worst
+            raise BenchError(f"retrieval's statistic is pct_beaten or top1, not {statistic!r}")
         scores = {m: _retrieval_item_scores(d, statistic) for m, d in runs.items()}
         item_col = "stimulus_id"
     elif task == "oddoneout":
