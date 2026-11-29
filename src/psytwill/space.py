@@ -2795,6 +2795,7 @@ def load_fit(manifest_path: str | Path) -> BlockFit:
         block_components=data["block_components"],
         block_eigenvalues=data["block_eigenvalues"],
         block_cov=meta.get("block_cov", "complete"),
+        n_negative_eigenvalues=int((meta.get("null_policy") or {}).get("n_negative_eigenvalues") or 0),
     )
     return BlockFit(block=meta["block"], members=list(meta["members"]), k=int(meta["k"]),
                     map=bm, labels=[], curve=[], manifest=meta)

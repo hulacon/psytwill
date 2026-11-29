@@ -1590,3 +1590,16 @@ def test_an_all_event_member_agrees_with_an_event_declaration():
     assert got["window_sec"] == "event"
     with pytest.raises(SpaceError, match="contradict"):
         label_windows(TestLabelWindows.cols(a="event", b="grid"), {"window_sec": "event", "window_source": "battery"})
+
+
+def test_load_fit_keeps_the_pairwise_negative_eigenvalue_count(members, tmp_path):
+    sp, _ = members
+    sp = dict(sp)
+    X = sp["b"].X.copy()
+    X[:100] = np.nan
+    sp["b"] = SpaceMatrix(name="b", labels=sp["b"].labels, X=X, features=sp["b"].features)
+    nulls = {"b": {f: _undefined() for f in sp["b"].features}}
+    fit = fit_block(sp, ["a", "b"], block="T", nulls=nulls, fixed_k=4, score=False, **_fit_kwargs())
+    assert fit.map.block_cov == "pairwise" and fit.map.n_negative_eigenvalues > 0
+    _, manifest, _ = save_fit(fit, tmp_path, stem="T")
+    assert load_fit(manifest).map.n_negative_eigenvalues == fit.map.n_negative_eigenvalues
