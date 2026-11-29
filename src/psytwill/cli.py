@@ -719,9 +719,9 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         model, cols = source[m]
         tabs = tables_of[m]
         if (model, tuple(tabs)) in loaded:
-            parts = loaded[model, tuple(tabs)]
+            parts, part_paths = loaded[model, tuple(tabs)]
         else:
-            parts = []
+            parts, part_paths = [], []
             for path in tabs:
                 if cache is not None:
                     got = cache.load(path, model, key=key, window=args.window, report=rep, loader=load_spaces)
@@ -735,7 +735,8 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                     raise SpaceError(f"model {model!r} in {path} loaded as none of {sorted(got)} "
                                      "(string-valued or empty?)")
                 parts.append(got[model])
-            loaded[model, tuple(tabs)] = parts
+                part_paths.append(path)
+            loaded[model, tuple(tabs)] = parts, part_paths
         if not parts:
             feats = list(partial_features[m])
             spaces[m] = SpaceMatrix(name=m, labels=[], X=np.empty((0, len(feats))), features=feats)
@@ -748,11 +749,11 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         sm = parts[0]
         if len(parts) > 1:
             feats = parts[0].features
-            for part, path in zip(parts[1:], tabs[1:]):
+            for part, path in zip(parts[1:], part_paths[1:]):
                 if part.features != feats:
                     raise SpaceError(
                         f"model {m!r} has {len(part.features)} feature columns in {path} but "
-                        f"{len(feats)} in {tabs[0]}; a member must carry the same columns "
+                        f"{len(feats)} in {part_paths[0]}; a member must carry the same columns "
                         "in every table it is stacked from")
             labels = [lab for part in parts for lab in part.labels]
             if len(set(labels)) != len(labels):
@@ -1492,6 +1493,8 @@ def _run_space_project(args: argparse.Namespace) -> None:
     from psytwill.space import load_fit
     from psytwill.store import distinct_values
 
+    if args.chunk_size is not None and args.chunk_size < 1:
+        raise SpaceError(f"--chunk-size {args.chunk_size}: give a positive number of stimulus_ids per chunk")
     fit = load_fit(args.space)
     k = fit.k if args.k is None else args.k
     if not 1 <= k <= fit.k:
@@ -1560,7 +1563,7 @@ def _run_space_project(args: argparse.Namespace) -> None:
     else:
         df.to_csv(out, index=False)
     # `k` is the columns written (relate.read_scores checks it); `fit_k` names the fit's own when it differs
-    meta = {"space": str(args.space), "block": fit.block, "k": k, **({"fit_k": fit.k} if k != fit.k else {}),
+    meta = {"space": str(Path(args.space).resolve()), "block": fit.block, "k": k, **({"fit_k": fit.k} if k != fit.k else {}),
             "inputs": [str(p) for p in args.features],
             "key": args.key, "window": args.window, "rows": int(len(df)), "view": args.view, **chunked,
             "causal": bool(args.causal), "segments_units_per_table": seg_tables, "window_reads": reads}
@@ -1659,8 +1662,10 @@ def _run_space_view_apply(args: argparse.Namespace) -> None:
         views_rec = {"path": str(Path(args.views).resolve()),
                      "sha256": hashlib.sha256(Path(args.views).read_bytes()).hexdigest(),
                      "revision": doc["revision"]}
-        if any(getattr(args, a) for a in ("as_stored", "presence", "weights")) or args.alpha is not None:
-            raise SpaceError("--views reads the named view; drop the inline view flags")
+        if any(getattr(args, a) for a in ("as_stored", "presence", "weights", "source", "flag", "note")) \
+                or args.alpha is not None or args.k is not None:
+            raise SpaceError("--views reads the named view; drop the inline view flags "
+                             "(--as-stored, --presence, --weights, --alpha, --k, --source, --flag, --note)")
     else:
         spec = _view_spec_from_args(args)
     block_view = smeta.get("view", "covariance")

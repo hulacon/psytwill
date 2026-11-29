@@ -599,3 +599,71 @@ def test_target_features_table_never_feeds_a_member(two_corpora, tmp_path, capsy
     assert got["n_rows"] == p["n_rows"] == 2 * N_STIM * N_BINS
     assert np.allclose(got["block_eigenvalues"], p["block_eigenvalues"])
     assert got["per_target"]["b"]["rows_present"] == N_STIM * N_BINS
+
+
+def test_project_meta_names_the_fit_by_an_absolute_path(two_corpora, tmp_path, monkeypatch):
+    """A relative --space is recorded resolved, so `space view apply` run from
+    another directory still finds the fit."""
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "-o", str(out), "--stem", "T_r", *FIT_ARGS]) == 0
+    monkeypatch.chdir(tmp_path)
+    assert main(["space", "project", "--space", "space/T_r.json", "--features", *map(str, two_corpora),
+                 "--key", "stimulus_id,time", "--window", "0.5", "-o", "scores.parquet"]) == 0
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    assert main(["space", "view", "apply", "--scores", str(tmp_path / "scores.parquet"), "--name", "s",
+                 "--as-stored", "-o", "view.parquet"]) == 0
+
+
+def test_project_refuses_a_chunk_size_below_one(two_corpora, tmp_path, capsys):
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "-o", str(out), "--stem", "T_n", *FIT_ARGS]) == 0
+    capsys.readouterr()
+    assert main(["space", "project", "--space", str(out / "T_n.json"), "--features", *map(str, two_corpora),
+                 "--key", "stimulus_id,time", "--window", "0.5", "--chunk-size", "-1",
+                 "-o", str(tmp_path / "s.parquet")]) == 1
+    assert "--chunk-size" in capsys.readouterr().err
+    assert not (tmp_path / "s.parquet").exists()
+
+
+def test_view_apply_from_a_views_file_refuses_inline_view_settings(two_corpora, tmp_path, capsys):
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "-o", str(out), "--stem", "T_v", *FIT_ARGS]) == 0
+    assert main(["space", "project", "--space", str(out / "T_v.json"), "--features", *map(str, two_corpora),
+                 "--key", "stimulus_id,time", "--window", "0.5", "-o", str(tmp_path / "s.parquet")]) == 0
+    assert main(["space", "view", "add", "--space", str(out / "T_v.json"), "--name", "s", "--as-stored"]) == 0
+    views = out / "T_v.views.json"
+    assert views.exists()
+    base = ["space", "view", "apply", "--scores", str(tmp_path / "s.parquet"), "--views", str(views),
+            "--name", "s", "-o", str(tmp_path / "v.parquet")]
+    for extra in (["--k", "1"], ["--flag", "x"], ["--note", "x"], ["--source", "declared"]):
+        capsys.readouterr()
+        assert main([*base, *extra]) == 1, extra
+        assert "--views reads the named view" in capsys.readouterr().err
+    assert main(base) == 0
+
+
+def test_stacked_column_mismatch_names_the_right_tables_on_a_slice(two_corpora, tmp_path):
+    """On a slice read a table with no rows is skipped; the refusal must still
+    name the two tables whose columns disagree."""
+    import argparse
+
+    from psytwill.cli import _space_load
+    from psytwill.exceptions import SpaceError
+
+    df = pd.read_parquet(two_corpora[1])
+    df = df[(df["model"] == "a") & (df["feature"] != "a_05")].copy()
+    df["stimulus_id"] = df["stimulus_id"].str.replace("ext-musopen-", "ext-other-", regex=False)
+    third = tmp_path / "other_audio_frames_features.parquet"
+    df.to_parquet(third, index=False)
+    ids = {f"ext-{c}-{s:03d}" for c in ("musopen", "other") for s in range(N_STIM)}
+    ns = argparse.Namespace(features=[*map(str, two_corpora), str(third)], key="stimulus_id,time", window=0.5,
+                            exclude_ids=None, exclude_rows=None, include_ids=ids)
+    with pytest.raises(SpaceError) as e:
+        _space_load(ns, members=["a"], partial_features={"a": [f"a_{j:02d}" for j in range(6)]}, verbose=False)
+    msg = str(e.value)
+    assert f"5 feature columns in {third}" in msg and f"6 in {two_corpora[1]}" in msg
