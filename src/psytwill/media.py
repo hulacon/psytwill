@@ -2,7 +2,9 @@
 
 :mod:`psytwill.compose` writes the feature tables; this module writes what
 ``psytwill viz movies`` shows beside them: a frames/ directory rendering the
-display at each grid bin, an ``audio.m4a`` with each auditory item muxed at
+display at each grid bin (the image compose assigns that bin, by the same
+majority-coverage and one-owner rules, so a frame and its feature bin show
+one item), an ``audio.m4a`` with each auditory item muxed at
 its onset, and the transcript CSVs. None of it affects any measured number —
 it exists so a composed run can be *browsed* like a film.
 
@@ -118,6 +120,7 @@ def render_run_media(
     bg_gray: int = 191,
     fixation_frac: float = 0.01,
     scale: float = 0.5,
+    min_coverage: float = 0.5,
 ) -> dict[str, Any]:
     """Frames, muxed audio and transcript CSVs for one composed run.
 
@@ -125,6 +128,8 @@ def render_run_media(
     ``_onset``/``_dur`` columns). Items route by media suffix; an item with
     no media entry is counted, not guessed at — the count comes back in the
     summary so a caller can decide whether silence was expected.
+    ``min_coverage`` is compose's: frame ``t`` shows the image compose puts
+    on bin ``[t, t + window)``, one frame per bin of the run.
     """
     run_dir = Path(run_dir)
     rows = []
@@ -146,7 +151,7 @@ def render_run_media(
     n_frames = _render_frames(run_dir, images, run_end, window=window,
                               screen=screen, image_frac=image_frac,
                               bg_gray=bg_gray, fixation_frac=fixation_frac,
-                              scale=scale)
+                              scale=scale, min_coverage=min_coverage)
     if audio:
         _mux_audio(run_dir, audio, run_end)
         _write_transcript(run_dir, audio, run_dir.name)
@@ -156,7 +161,15 @@ def render_run_media(
 
 def _render_frames(run_dir: Path, images: list[dict], run_end: float, *,
                    window: float, screen: tuple[int, int], image_frac: float,
-                   bg_gray: int, fixation_frac: float, scale: float) -> int:
+                   bg_gray: int, fixation_frac: float, scale: float,
+                   min_coverage: float = 0.5) -> int:
+    """One frame per grid bin, ``ceil(run_end / window)`` of them. Frame ``t``
+    shows the image compose assigns bin ``[t, t + window)``: a bin the image
+    covers by ``min_coverage`` (its best bin when it covers none that much),
+    and of two such images the one covering the bin more, ties to the later
+    onset. Every other bin shows fixation."""
+    from psytwill.compose import _bin_coverage, _covered_bins
+
     try:
         from PIL import Image, ImageDraw
     except ImportError as exc:
@@ -173,11 +186,20 @@ def _render_frames(run_dir: Path, images: list[dict], run_end: float, *,
     d.ellipse([(W - fix_px) // 2, (H - fix_px) // 2,
                (W + fix_px) // 2, (H + fix_px) // 2], fill=(0, 0, 0))
 
-    windows = [(r["onset"], r["onset"] + r["dur"], r["file"]) for r in images]
+    onset = np.array([r["onset"] for r in images], dtype=float)
+    end = onset + np.array([r["dur"] for r in images], dtype=float)
+    rep, starts = _covered_bins(onset, end, window, min_coverage)
+    cov = np.round(_bin_coverage(starts, onset[rep], end[rep], window), 9)
+    owner: dict[int, tuple[tuple, Path]] = {}  # bin -> ((cov, onset, order), file)
+    for i, t0, c in zip(rep, starts, cov):
+        b, claim = int(round(t0 / window)), (c, onset[i], i)
+        if b not in owner or claim > owner[b][0]:
+            owner[b] = (claim, images[i]["file"])
     cache: dict[Path, Any] = {}
     n = 0
-    for t in np.arange(0.0, run_end + 1e-9, window):
-        shown = next((f for a, b, f in windows if a - 1e-9 <= t < b - 1e-9), None)
+    for b in range(int(np.ceil(run_end / window - 1e-9))):
+        t = b * window
+        shown = owner[b][1] if b in owner else None
         if shown is None:
             canvas = fixation
         else:

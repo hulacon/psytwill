@@ -295,6 +295,7 @@ def _compose_media(args: argparse.Namespace) -> dict:
             image_frac=args.image_frac,
             bg_gray=args.bg_gray,
             scale=args.media_scale,
+            min_coverage=args.min_coverage,
         )
     return out
 
