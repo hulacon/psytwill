@@ -1066,9 +1066,11 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
     size = max(1, int(getattr(args, "batch_items", None) or BATCH_ITEMS))
     for k in range(0, len(ready), size):
         chunk = ready[k:k + size]
-        # named by both ends, so a name always holds the same rows (concurrent array tasks)
+        # named by both ends and a hash of the rows: concurrent array tasks whose chunks differ
+        # (another task saw an input missing, say) never write one file, and equal chunks share it
+        rows_key = hashlib.sha1(json.dumps([r for _, r in chunk], sort_keys=True).encode()).hexdigest()[:8]
         manifest = (ROOTS.durable / src.corpus / "inputs" / "_batch"
-                    / f"{src.source}_{src.prefix}{model}_{chunk[0][0].id}_{chunk[-1][0].id}.csv")
+                    / f"{src.source}_{src.prefix}{model}_{chunk[0][0].id}_{chunk[-1][0].id}_{rows_key}.csv")
         cmd = [PY, "-m", "aud2psy.cli", model, "--inputs-from", str(manifest), "-o", str(features),
                "--hop", str(GRID_HOP)]
         head = f"{src.key}/{model}[{chunk[0][0].id} .. {chunk[-1][0].id}]"

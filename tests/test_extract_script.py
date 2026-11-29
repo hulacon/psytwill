@@ -718,7 +718,21 @@ def test_batch_manifests_are_named_by_their_first_and_last_unit(tmp_path, monkey
     monkeypatch.setattr(extract.subprocess, "run", fake)
     assert extract.cmd_run(_run_args(model="loudness", batch_items=3)) == 0
     names = sorted(p.name for p in (durable / "fma" / "inputs" / "_batch").iterdir())
-    assert names == ["audio_loudness_x-0_x-2.csv", "audio_loudness_x-3_x-3.csv"]
+    assert [n.rsplit("_", 1)[0] for n in names] == ["audio_loudness_x-0_x-2", "audio_loudness_x-3_x-3"]
+    fake.calls.clear()
+    assert extract.cmd_run(_run_args(model="loudness", batch_items=3, redo=True)) == 0
+    assert sorted(p.name for p in (durable / "fma" / "inputs" / "_batch").iterdir()) == names  # same rows, same name
+
+
+def test_batches_with_the_same_ends_but_other_rows_get_their_own_manifest(tmp_path, monkeypatch):
+    durable = _per_item_corpus(tmp_path, monkeypatch, n=3)
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy())
+    wav = tmp_path / "scratch" / "fma" / "items" / "x-1.wav"
+    wav.rename(wav.with_suffix(".gone"))  # one task sees x-1's input missing: its batch is x-0, x-2
+    extract.cmd_run(_run_args(model="loudness"))
+    wav.with_suffix(".gone").rename(wav)
+    extract.cmd_run(_run_args(model="loudness", redo=True))  # another sees x-0, x-1, x-2
+    assert len(list((durable / "fma" / "inputs" / "_batch").iterdir())) == 2
 
 
 # ---- transcript inputs built lazily by `run` -------------------------------------------------
