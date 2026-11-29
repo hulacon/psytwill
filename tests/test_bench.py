@@ -1307,7 +1307,7 @@ def test_cli_compare_and_select_refuse_runs_from_different_bench_schemas(tmp_pat
     assert main([*select, "--tag", "y"]) == 0
 
 
-def test_cli_select_and_compare_stamp_their_runs_schema_not_the_current_one(tmp_path, capsys):
+def test_cli_select_refuses_older_member_runs_and_compare_carries_their_schema(tmp_path, capsys):
     import json
 
     from psytwill.bench import BENCH_SCHEMA_VERSION
@@ -1328,19 +1328,23 @@ def test_cli_select_and_compare_stamp_their_runs_schema_not_the_current_one(tmp_
     assert older != BENCH_SCHEMA_VERSION
     for p in (a, b):  # both member runs written under an older schema
         p.write_text(json.dumps(json.loads(p.read_text()) | {"bench_schema_version": older}))
-    assert main(["bench", "select", str(a), str(b), "--statistic", "pct_beaten", "-o", str(out),
-                 "--tag", "b2"]) == 0
-    assert main(["bench", "compare", str(a), str(b), "-o", str(out), "--n-boot", "20", "--tag", "ab"]) == 0
-    b2 = out / "retrieval__b2.json"
-    assert json.loads(b2.read_text())["bench_schema_version"] == older
-    assert json.loads((out / "compare_retrieval__ab.json").read_text())["bench_schema_version"] == older
-    # so a B2 built from older runs cannot pass for a current-schema run
-    assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", "q", "--target-features",
-                 str(tp), "--target-model", "t", "-o", str(out), "--tag", "fresh", "--n-boot", "20"]) == 0
+    # select re-runs current fold logic, so older member runs are refused, not relabelled
     capsys.readouterr()
-    assert main(["bench", "compare", str(b2), str(out / "retrieval__fresh.json"), "-o", str(out),
-                 "--n-boot", "20", "--tag", "x"]) == 1
-    assert "rerun the older side (a)" in capsys.readouterr().err
+    assert main(["bench", "select", str(a), str(b), "--statistic", "pct_beaten", "-o", str(out),
+                 "--tag", "b2"]) == 1
+    assert "rerun the member runs" in capsys.readouterr().err
+    assert not (out / "retrieval__b2.json").exists()
+    # compare only reads its runs, so it carries their schema
+    assert main(["bench", "compare", str(a), str(b), "-o", str(out), "--n-boot", "20", "--tag", "ab"]) == 0
+    ab = out / "compare_retrieval__ab.json"
+    assert json.loads(ab.read_text())["bench_schema_version"] == older
+    # current member runs select fine, stamped current
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"c_{m}", "--n-boot", "20"]) == 0
+    assert main(["bench", "select", str(out / "retrieval__c_q.json"), str(out / "retrieval__c_qn.json"),
+                 "--statistic", "pct_beaten", "-o", str(out), "--tag", "b2c"]) == 0
+    assert json.loads((out / "retrieval__b2c.json").read_text())["bench_schema_version"] == BENCH_SCHEMA_VERSION
 
 
 def test_check_schema_names_every_older_run():

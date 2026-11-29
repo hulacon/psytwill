@@ -403,6 +403,12 @@ def _run_select(args) -> None:
     sides = {p: json.loads(Path(p).read_text()) for p in args.runs}
     C.check_schema(sides)
     first = next(iter(sides.values()))
+    # select re-runs fold logic of the current schema, so its members must be current too
+    from . import BENCH_SCHEMA_VERSION
+    if str(first.get("bench_schema_version")) != str(BENCH_SCHEMA_VERSION):
+        raise BenchError(f"the member runs were written under bench schema {first.get('bench_schema_version')}, "
+                         f"and select scores folds under {BENCH_SCHEMA_VERSION}; rerun the member runs "
+                         "with this psytwill before selecting")
     task = first["task"]
     for p, sd in sides.items():
         if sd["task"] != task:
