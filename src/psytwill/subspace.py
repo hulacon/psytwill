@@ -64,13 +64,21 @@ def route_share(X: np.ndarray, route: np.ndarray) -> float:
     X is recovered by least squares (route ≈ X B), so a route given as
     coordinates, not as a basis, is measured exactly when it is linear in X.
     The span is B's column space at its numerical rank: a route repeating a
-    direction counts it once, and a constant route captures nothing.
+    direction counts it once, and a constant route captures nothing. Each
+    centred coordinate is scaled to unit norm first, so the rank does not
+    depend on the coordinates' scales; a coordinate whose spread is within
+    rounding of its level is constant and dropped.
     """
     Xc = X - X.mean(0)
     route = np.asarray(route, dtype=float)
     if route.ndim == 1:
         route = route[:, None]
-    B, *_ = np.linalg.lstsq(Xc, route - route.mean(0), rcond=None)
+    rc = route - route.mean(0)
+    spread = np.linalg.norm(rc, axis=0)
+    live = spread > 1e-10 * np.linalg.norm(route, axis=0)
+    if not live.any():
+        return 0.0
+    B, *_ = np.linalg.lstsq(Xc, rc[:, live] / spread[live], rcond=None)
     U, sv, _ = np.linalg.svd(B, full_matrices=False)
     if not sv.size or sv[0] == 0:
         return 0.0

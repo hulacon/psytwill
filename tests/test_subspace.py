@@ -91,7 +91,12 @@ def test_route_share_counts_the_route_span_not_its_column_count(X):
     one = route_share(X, Xc @ q)
     # a route repeating one direction spans one dimension, however many columns
     assert route_share(X, np.hstack([Xc @ q, 2 * (Xc @ q)])) == pytest.approx(one, abs=1e-10)
-    # a constant route spans nothing
+    # a constant route spans nothing, at zero or at any other level
     assert route_share(X, np.zeros((N, K))) == 0.0
+    assert route_share(X, np.full((N, K), 0.7)) == 0.0
+    # the span does not depend on how each coordinate is scaled
+    two = route_share(X, Xc[:, :2])
+    for s in (1e3, 1e5, 1e6):
+        assert route_share(X, np.c_[Xc[:, 0] * s, Xc[:, 1] / s]) == pytest.approx(two, abs=1e-10)
     # one coordinate given as a vector is a one-column route
     assert route_share(X, (Xc @ q).ravel()) == pytest.approx(one, abs=1e-10)
