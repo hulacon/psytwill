@@ -163,6 +163,8 @@ def _pooled(t: ScoreTable, join: Sequence[str], pool: str) -> tuple[pd.DataFrame
     if n_null:
         raise SpaceError(f"{t.path.name}: {n_null} row(s) have a null join key {list(join)}; "
                          "they would drop out of the pairing uncounted")
+    if len(t.frame) == 0:
+        raise SpaceError(f"{t.path.name} has no rows to pair")
     sizes = t.frame.groupby(list(join), sort=False).size()
     per_key = int(sizes.max())
     if per_key > 1 and pool == "none":
@@ -238,6 +240,9 @@ class RelationFit:
         if given not in ("a", "b"):
             raise SpaceError(f"given must be 'a' or 'b', not {given!r}")
         m, k = self.registers[register], self.k
+        if m.n < 2:
+            raise SpaceError(f"relation {self.name}: register {register!r} has {m.n} fit row(s), so it has no "
+                             "covariance and no coupling is defined")
         if m.n <= 2 * k and not diagonal:
             raise SpaceError(f"relation {self.name}: register {register!r} has {m.n} fit rows <= 2k = {2 * k}, "
                              "so its joint covariance is singular; only the per-direction coupling "
@@ -245,11 +250,18 @@ class RelationFit:
         g, o = (slice(0, k), slice(k, 2 * k)) if given == "a" else (slice(k, 2 * k), slice(0, k))
         mu_g, mu_o = m.mean[g], m.mean[o]
         Cgg, Coo, Cog = m.cov[g, g], m.cov[o, o], m.cov[o, g]
+        if not (np.diag(Cgg) > 0).all():
+            raise SpaceError(f"relation {self.name}: register {register!r} has a side-{given} variate with zero "
+                             "variance on its fit rows, so nothing can be regressed on it")
         if diagonal:
             coef = np.diag(np.diag(Cog) / np.diag(Cgg))
             resid = np.diag(np.diag(Coo) - np.diag(Cog) ** 2 / np.diag(Cgg))
         else:
-            coef = np.linalg.solve(Cgg, Cog.T).T
+            try:
+                coef = np.linalg.solve(Cgg, Cog.T).T
+            except np.linalg.LinAlgError as e:
+                raise SpaceError(f"relation {self.name}: register {register!r} has a singular side-{given} "
+                                 "covariance, so the full coupling is undefined; use diagonal=True") from e
             resid = Coo - coef @ Cog.T
             resid = (resid + resid.T) / 2
         return coef, mu_o - coef @ mu_g, resid
@@ -284,6 +296,10 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
     map are fitted on all rows as before. ``register_key`` says how the labels
     were read and is recorded beside them.
     """
+    if len(X) != len(Y):
+        raise SpaceError(f"{name}: the sides must hold the same paired rows ({len(X)} != {len(Y)})")
+    if groups is not None and len(groups) != len(X):
+        raise SpaceError(f"{name}: groups must have one label per row ({len(groups)} != {len(X)})")
     keep = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
     if registers is not None and len(registers) != len(keep):
         raise SpaceError(f"{name}: registers must have one label per row ({len(registers)} != {len(keep)})")
@@ -301,8 +317,11 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
     if fixed_k is not None and not 1 <= k <= len(r_cv):
         raise SpaceError(f"{name}: fixed k {k} is outside 1..{len(r_cv)} canonical components")
     if k == 0:
+        why = (f"no component reaches held-out r >= {r_min:.3f} (first {r_cv[0]:.3f})" if r_cv[0] < r_min else
+               f"the first component's held-out r {r_cv[0]:.3f} does not clear the permutation null "
+               f"quantile {res.null_q[0]:.3f}")
         raise SpaceError(
-            f"{name}: no component reaches held-out r >= {r_min:.3f} (first {r_cv[0]:.3f}), so the "
+            f"{name}: {why}, so the "
             "measured shared k is 0. A relation is not saved for an absent pair; record the absence "
             "and its evidence in the space release (`psytwill space release --absent`)."
         )
@@ -473,6 +492,9 @@ def check_relation(fit: RelationFit, X: np.ndarray, Y: np.ndarray, *, n_perm: in
                    block_size: int | None = None, alpha: float = 0.01, random_state: int = 0) -> RelationCheck:
     """Per-component r of the FROZEN map on paired rows the fit may never have seen."""
     keep = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
+    if keep.sum() < 3:
+        raise SpaceError(f"relation {fit.name}: only {int(keep.sum())} paired row(s) are finite on both sides; "
+                         "a held-out correlation needs at least 3")
     Pa, Pb = fit.project(X[keep], "a"), fit.project(Y[keep], "b")
     r = _colwise_corr(Pa, Pb)
     rng = np.random.RandomState(random_state)

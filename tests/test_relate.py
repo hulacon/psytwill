@@ -532,3 +532,72 @@ def test_a_sidecar_naming_an_unknown_view_is_refused(tmp_path):
     path = _write_block(tmp_path, "P", np.zeros((2, 2)), {"stimulus_id": ["a", "b"]}, view="correlation")
     with pytest.raises(InputError, match="view"):
         read_scores(path)
+
+
+# --- degenerate inputs --------------------------------------------------------
+
+
+def _moment_fit(k, n, cov, mean=None):
+    from psytwill.relate import RegisterMoments, RelationFit
+
+    mean = np.zeros(2 * k) if mean is None else mean
+    return RelationFit(name="PQ", k=k, map=None, manifest={},
+                       registers={"r": RegisterMoments(n=n, mean=mean, cov=np.asarray(cov, dtype=float))})
+
+
+def test_conditional_refuses_a_register_with_fewer_than_two_rows():
+    fit = _moment_fit(1, 1, np.full((2, 2), np.nan))
+    with pytest.raises(SpaceError, match="fit row"):
+        fit.conditional("r", diagonal=True)
+
+
+def test_conditional_refuses_a_zero_variance_given_variate():
+    fit = _moment_fit(1, 10, [[0.0, 0.0], [0.0, 1.0]])
+    with pytest.raises(SpaceError, match="variance"):
+        fit.conditional("r", diagonal=True)
+    with pytest.raises(SpaceError, match="variance"):
+        fit.conditional("r")
+
+
+def test_conditional_names_a_singular_covariance():
+    cov = np.eye(4)
+    cov[:2, :2] = [[1.0, 1.0], [1.0, 1.0]]  # the two given variates are collinear
+    fit = _moment_fit(2, 50, cov)
+    with pytest.raises(SpaceError, match="singular"):
+        fit.conditional("r")
+
+
+def test_pairing_an_empty_table_is_refused():
+    from pathlib import Path
+
+    from psytwill.relate import ScoreTable, _pooled
+
+    t = ScoreTable(path=Path("P_scores.parquet"), frame=pd.DataFrame({"stimulus_id": [], "P_000": []}),
+                   block="P", key=["stimulus_id"], columns=["P_000"], manifest=Path("P.json"), manifest_sha256="0")
+    with pytest.raises(SpaceError, match="no rows"):
+        _pooled(t, ["stimulus_id"], "none")
+
+
+@pytest.mark.parametrize("n_rows", [0, 1, 2])
+def test_check_refuses_too_few_finite_rows(n_rows):
+    A, B, _ = _latents()
+    fit = fit_relation(A, B, name="PQ", n_perm=0)
+    Xh, Yh = A[:4].copy(), B[:4].copy()
+    Xh[n_rows:] = np.nan
+    with pytest.raises(SpaceError, match="finite"):
+        check_relation(fit, Xh, Yh, n_perm=10)
+
+
+def test_fit_refuses_sides_of_different_lengths():
+    A, B, _ = _latents()
+    with pytest.raises(SpaceError, match="rows"):
+        fit_relation(A, B[:-1], name="PQ", n_perm=0)
+    with pytest.raises(SpaceError, match="groups"):
+        fit_relation(A, B, name="PQ", n_perm=0, groups=np.arange(len(A) - 1))
+
+
+def test_k_zero_from_the_null_alone_says_so():
+    # r_min -1 passes every component on r alone; only the null can refuse them
+    rng = np.random.RandomState(1)
+    with pytest.raises(SpaceError, match="null"):
+        fit_relation(rng.randn(300, 8), rng.randn(300, 6), name="PQ", n_perm=100, r_min=-1.0)
