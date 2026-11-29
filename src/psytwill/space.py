@@ -1358,7 +1358,10 @@ class BlockFit:
 
         ``return_present`` adds a third value, {member: bool per returned row}:
         where each member was present. A metric view fixes its g from it
-        (rule 3e.2, :mod:`psytwill.views`).
+        (rule 3e.2, :mod:`psytwill.views`). Presence is read from the data,
+        before a legacy (schema <= 1.3) whitener's ``structural_fill``: a
+        sentinel cell places the row but is not presence, so its member reads
+        absent there.
         """
         aligned, labels = self.aligned(spaces, absent)
         k = self.k if k is None else int(k)

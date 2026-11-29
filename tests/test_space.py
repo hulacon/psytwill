@@ -1656,3 +1656,23 @@ def test_circular_flag_reads_only_the_columns_that_entered_the_fit(members):
     pm = fit.manifest["per_member"]["c"]
     assert "c_000" in pm["low_support_columns"]
     assert pm["circular_with"] == {}
+
+
+def test_legacy_structural_fill_places_the_row_but_is_not_presence(members):
+    # a schema <= 1.3 fit fills a structural column's NaN with a frozen sentinel;
+    # the row is placed through it, but the member is not present there
+    from dataclasses import replace
+
+    sp, _ = members
+    sp = {m: sp[m] for m in ("a", "b")}
+    fit = fit_block(sp, ["a", "b"], block="T", fixed_k=4, score=False, **_fit_kwargs())
+    fit.map.whiteners["b"] = replace(fit.map.whiteners["b"], structural_fill={"b_000": 0.0})
+    X = sp["b"].X.copy()
+    X[:20, 0] = np.nan
+    sp["b"] = SpaceMatrix(name="b", labels=sp["b"].labels, X=X, features=sp["b"].features)
+    S, labels, present = fit.project(sp, return_present=True)
+    assert len(labels) == N and np.isfinite(S).all()
+    filled = dict(sp, b=SpaceMatrix(name="b", labels=sp["b"].labels, X=np.nan_to_num(X, nan=0.0),
+                                    features=sp["b"].features))
+    np.testing.assert_allclose(S, fit.project(filled)[0], atol=1e-12)  # placed through the sentinel
+    assert not present["b"][:20].any() and present["b"][20:].all() and present["a"].all()
