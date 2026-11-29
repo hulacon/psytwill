@@ -64,6 +64,8 @@ def member_energy(block_map, k: int | None = None) -> pd.DataFrame:
     rescale). ``width`` is the member's whitened rank.
     """
     V = np.asarray(block_map.block_components, dtype=float)
+    if k is not None and int(k) < 1:
+        raise SpaceError(f"k must be >= 1 direction; got {k}")
     k = V.shape[0] if k is None else min(int(k), V.shape[0])
     sl = _member_slices(block_map)
     E = np.stack([(V[:k, s] ** 2).sum(axis=1) for s in sl.values()], axis=1)  # (k, M)

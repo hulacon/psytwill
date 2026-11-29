@@ -142,3 +142,12 @@ def test_refusals_name_the_problem(call, msg):
     with pytest.raises(SpaceError, match=msg):
         call()
 
+
+
+@pytest.mark.parametrize("k", [0, -1])
+def test_k_below_one_is_refused(k):
+    blk = _stub(np.eye(3), [2, 1])
+    with pytest.raises(SpaceError, match="k must be"):
+        member_energy(blk, k)
+    with pytest.raises(SpaceError, match="k must be"):
+        direction_table(blk, k)
