@@ -98,6 +98,20 @@ def segments_record(segments_dir: str | Path, stimulus_ids: Iterable[str]) -> di
     return {"dir": str(d), "files": files}
 
 
+def _features_meta(meta_path: Path) -> dict:
+    """A features table's sidecar, refused when it declares a schema major this
+    psytwill does not write (its fields could mean something else)."""
+    from psytwill.features import FEATURES_SCHEMA_VERSION
+
+    meta = json.loads(meta_path.read_text())
+    version = meta.get("schema_version")
+    major = FEATURES_SCHEMA_VERSION.split(".", 1)[0]
+    if version is not None and str(version).split(".", 1)[0] != major:
+        raise InputError(f"{meta_path} declares features schema_version {version!r}; this psytwill "
+                         f"reads major version {major} only. Upgrade psytwill or rebuild the table.")
+    return meta
+
+
 def table_segments(table: str | Path) -> dict[str, pd.DataFrame]:
     """``{stimulus_id: segments}`` recorded by a features table (empty when none).
 
@@ -108,7 +122,7 @@ def table_segments(table: str | Path) -> dict[str, pd.DataFrame]:
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         return {}
-    rec = json.loads(meta_path.read_text()).get("segments")
+    rec = _features_meta(meta_path).get("segments")
     if not rec:
         return {}
     out = {}
@@ -331,7 +345,7 @@ def record_table_segments(table: str | Path, segments_dir: str | Path) -> dict:
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         raise InputError(f"{table} has no sidecar ({meta_path}); build it with `psytwill features` first")
-    meta = json.loads(meta_path.read_text())
+    meta = _features_meta(meta_path)
     rec = segments_record(segments_dir, distinct_values(table, "stimulus_id"))
     if meta.get("segments") != rec:
         meta["segments"] = rec

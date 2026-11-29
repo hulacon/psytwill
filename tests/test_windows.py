@@ -182,6 +182,19 @@ def test_segments_are_recorded_and_checked(tmp_path):
         record_table_segments(table, tmp_path)
 
 
+def test_a_table_of_a_newer_schema_major_is_refused(tmp_path):
+    table, inputs = _packed_table(tmp_path)
+    record_table_segments(table, inputs)
+    side = table.with_suffix(".meta.json")
+    side.write_text(json.dumps({**json.loads(side.read_text()), "schema_version": "2.0"}))
+    before = side.read_text()
+    with pytest.raises(InputError, match="schema_version"):
+        table_segments(table)
+    with pytest.raises(InputError, match="schema_version"):
+        record_table_segments(table, inputs)
+    assert side.read_text() == before  # the refresh rewrites nothing
+
+
 def test_segment_ids_and_groups_that_look_like_missing_values_are_kept(tmp_path):
     from psytwill.windows import segments_record
 
