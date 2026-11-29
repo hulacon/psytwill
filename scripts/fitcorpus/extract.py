@@ -358,7 +358,8 @@ def _ensure_ava_ids(force: bool = False) -> int:
     """``ava/inputs/ids.csv``: native <-> YouTube id, and each film's declared clock.
 
     A frame at video time t sits at t + video_start_s - audio_start_s on the audio's
-    clock (V and A pair on that clock). Written once; ``--force`` rewrites it."""
+    clock (V and A pair on that clock). Written once, through a .part file;
+    ``--force`` rewrites it."""
     media = _ava_media()
     out = ROOTS.durable / "ava" / "inputs" / "ids.csv"
     if not media or (out.exists() and not force):
@@ -373,10 +374,12 @@ def _ensure_ava_ids(force: bool = False) -> int:
     natives = [r["native"] for r in rows]
     if len(set(natives)) != len(natives):
         sys.exit("ERROR: AVA native ids collide (sha1 prefix); widen ava_native")
-    with out.open("w", newline="") as f:
+    tmp = out.with_name(out.name + ".part")  # a table that exists is taken as written
+    with tmp.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
+    os.replace(tmp, out)
     return len(rows)
 
 

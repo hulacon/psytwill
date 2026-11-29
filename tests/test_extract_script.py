@@ -1,6 +1,7 @@
 """Offline checks on scripts/fitcorpus/extract.py's aggregate step (no extractors run)."""
 
 import argparse
+import csv
 import importlib.util
 import sys
 import types
@@ -844,3 +845,25 @@ def test_an_interrupted_caption_shard_is_rewritten_by_the_next_inputs_run(tmp_pa
     monkeypatch.setattr(pd.DataFrame, "to_csv", real)
     extract.cmd_inputs(argparse.Namespace(force=False))
     assert len(pd.read_csv(inputs / "captions" / "audio-000.csv")) == 2
+
+
+def test_an_interrupted_ava_ids_table_is_rewritten_by_the_next_run(tmp_path, monkeypatch):
+    durable = tmp_path / "durable"
+    (durable / "ava" / "inputs").mkdir(parents=True)
+    media = [(f"yid{i}", tmp_path / f"yid{i}.mp4", tmp_path / f"yid{i}.wav") for i in range(3)]
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    monkeypatch.setattr(extract, "_ava_media", lambda: media)
+    monkeypatch.setattr(extract, "_video_start_s", lambda path: 0.0)
+    real = csv.DictWriter.writerows
+
+    def dies(self, rows):
+        self.writerow(next(iter(rows)))  # one row lands, then the job is killed
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(csv.DictWriter, "writerows", dies)
+    with pytest.raises(KeyboardInterrupt):
+        extract._ensure_ava_ids()
+    monkeypatch.setattr(csv.DictWriter, "writerows", real)
+    assert extract._ensure_ava_ids() == 3
+    with open(durable / "ava" / "inputs" / "ids.csv", newline="") as f:
+        assert len(list(csv.DictReader(f))) == 3
