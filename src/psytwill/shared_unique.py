@@ -36,8 +36,9 @@ on each half of the fit-corpus units (:func:`unit_halves`: sha256 parity of
 the mean squared canonical correlation (:func:`span_overlap`; 1 = one span).
 An object **passes** when msc ``>= msc_min`` and msc exceeds by ``>= margin``
 the mean msc of ``n_random`` pairs of random spans of the same dimension in
-the block's coordinates (:func:`random_span_msc`), so overlap that comes from
-dimensionality alone is not read as reproduction (:func:`reproducibility`).
+the block's coordinates on the same rows (:func:`random_span_msc`), so overlap
+that comes from dimensionality alone, or from few rows, is not read as
+reproduction (:func:`reproducibility`).
 
 ``psytwill space subspaces --like <frozen manifest> -o DIR`` runs all of it
 (the frozen fit's objects, both half fits, the gate) and writes them
@@ -63,8 +64,14 @@ import pandas as pd
 from psytwill import __version__
 from psytwill.exceptions import SpaceError
 
-#: version of the files :func:`save_subspaces` writes
-SUBSPACES_SCHEMA_VERSION = "1.0"
+#: version of the files :func:`save_subspaces` writes.
+#: 1.1: the gate records each half's effective dimension (`eff_dim_h0`,
+#: `eff_dim_h1`: the rank of its span on the rows compared) beside its raw
+#: weight columns (`dim_h0`, `dim_h1`), and its random baseline is drawn on
+#: those same rows (before 1.1, on every finite reference row). It records
+#: the baseline's row count (`random_n_rows`, beside `n_rows`) and says in
+#: `reason` when the reference covers only some of the compared rows.
+SUBSPACES_SCHEMA_VERSION = "1.1"
 #: shared floor: S keeps directions with eigenvalue >= 1 + c
 DEFAULT_SHARED_C = 0.5
 #: a direction of m is unique when >= this share of its variance is residual
@@ -366,7 +373,7 @@ def block_subspaces(block_map, W: np.ndarray, *, c: float = DEFAULT_SHARED_C, un
 def _haar(rng: np.random.Generator, p: int, d: int) -> np.ndarray:
     """A uniformly random (p x d) matrix with orthonormal columns."""
     Q, R = np.linalg.qr(rng.normal(size=(p, d)))
-    return Q * np.sign(np.diag(R))
+    return Q * np.where(np.diag(R) >= 0, 1.0, -1.0)  # np.sign gives 0 on an exact 0, zeroing a column
 
 
 def draw_subspaces(objects: dict[str, Subspace], block_map, W: np.ndarray, *, n: int = DEFAULT_N_RANDOM,
@@ -433,9 +440,16 @@ def draw_subspaces(objects: dict[str, Subspace], block_map, W: np.ndarray, *, n:
 
 
 def _orth(A: np.ndarray) -> np.ndarray:
+    # Columns constant over the rows centre to rounding noise, not to exact zeros.
+    # A second centring pass removes the summation error of the first mean (which
+    # grows with n); what is left is about eps * |column mean| per entry, so a centred
+    # top singular value within a margin of that is no span, and variation above it is kept.
+    mean = A.mean(axis=0)
+    floor = 1e2 * np.finfo(float).eps * np.sqrt(A.shape[0]) * np.linalg.norm(mean)
+    A = A - mean
     A = A - A.mean(axis=0)
     U, s, _ = np.linalg.svd(A, full_matrices=False)
-    return U[:, s > s[0] * 1e-8] if s.size and s[0] > 0 else U[:, :0]
+    return U[:, s > s[0] * 1e-8] if s.size and s[0] > floor else U[:, :0]
 
 
 def span_overlap(A: np.ndarray, B: np.ndarray) -> dict:
@@ -456,7 +470,10 @@ def span_overlap(A: np.ndarray, B: np.ndarray) -> dict:
 
 
 def random_span_msc(X: np.ndarray, d: int, n: int = DEFAULT_N_RANDOM, seed: int = 0) -> float | None:
-    """Mean msc of ``n`` pairs of independent random ``d``-dimensional spans of ``X``'s columns."""
+    """Mean msc of ``n`` pairs of independent random ``d``-dimensional spans of ``X``'s columns.
+
+    None when ``d <= 0`` or ``X`` has no span on its rows (fewer than two rows, or constant).
+    """
     X = np.asarray(X, dtype=float)
     if d <= 0:
         return None
@@ -466,7 +483,10 @@ def random_span_msc(X: np.ndarray, d: int, n: int = DEFAULT_N_RANDOM, seed: int 
     vals = []
     for _ in range(n):
         Ra, Rb = rng.normal(size=(X.shape[1], d)), rng.normal(size=(X.shape[1], d))
-        vals.append(span_overlap(X @ Ra, X @ Rb)["msc"])
+        msc = span_overlap(X @ Ra, X @ Rb)["msc"]
+        if msc is None:
+            return None
+        vals.append(msc)
     return float(np.mean(vals))
 
 
@@ -494,10 +514,18 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
     ``halves`` is two ``(objects, block_map, W)``: a half's objects (from
     :func:`block_subspaces` on its own rows), its map, and the **same common
     rows** concatenated through that map. ``reference`` holds the block's
-    coordinates on common rows for the random-span pairs. One row per object
-    present in either half, in half 0's order: dims, msc, share ``>= .9``,
-    the random msc at the smaller dimension, and ``passed`` (None for an
-    object with no dimensions in either half).
+    coordinates on those same common rows, row for row (NaN where a row has
+    none), for the random-span pairs. One row per object present in either
+    half, in half 0's order: raw dims (``dim_h0``, ``dim_h1``: weight
+    columns), effective dims (``eff_dim_h0``, ``eff_dim_h1``: the rank of each
+    half's span on the rows compared), msc, share ``>= .9``, the random msc at
+    the smaller effective dimension, and ``passed`` (None for an object with
+    no dimensions in either half). The random spans are drawn on the rows the
+    object's halves are compared on (those of them where ``reference`` is
+    finite), so an object read on few rows is held to a baseline on as few.
+    ``random_n_rows`` counts those baseline rows beside ``n_rows`` (the rows
+    compared); when it is smaller, because the reference is not finite on
+    some compared rows, ``reason`` says so (after any failure reason).
     """
     if len(halves) != 2:
         raise SpaceError(f"the gate compares two halves; got {len(halves)}")
@@ -505,15 +533,18 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
     if np.asarray(W0).shape[0] != np.asarray(W1).shape[0]:
         raise SpaceError("both halves must be read on the same common rows")
     ref = np.asarray(reference, dtype=float)
-    ref = ref[np.isfinite(ref).all(axis=1)]
+    if ref.shape[0] != np.asarray(W0).shape[0]:
+        raise SpaceError(f"the reference must hold the halves' {np.asarray(W0).shape[0]} common rows, row for "
+                         f"row; got {ref.shape[0]}")
+    ref_ok = np.isfinite(ref).all(axis=1)
     names = list(o0) + [k for k in o1 if k not in o0]
     rows = []
     for i, name in enumerate(names):
         a, b = o0.get(name), o1.get(name)
         kind = (a or b).kind
         d0, d1 = (a.raw_dim if a else 0), (b.raw_dim if b else 0)
-        row = {"object": name, "kind": kind, "dim_h0": d0, "dim_h1": d1, "msc": None, "share_ge_90": None,
-               "random_msc": None, "n_rows": 0, "passed": None, "reason": ""}
+        row = {"object": name, "kind": kind, "dim_h0": d0, "dim_h1": d1, "eff_dim_h0": None, "eff_dim_h1": None,
+               "msc": None, "share_ge_90": None, "random_msc": None, "n_rows": 0, "random_n_rows": 0, "passed": None, "reason": ""}
         if d0 == 0 and d1 == 0:
             row["reason"] = "no dimensions in either half"
         elif d0 == 0 or d1 == 0:
@@ -523,12 +554,25 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
             ok = np.isfinite(A).all(axis=1) & np.isfinite(B).all(axis=1)
             ov = span_overlap(A[ok], B[ok])
             d = min(ov["dim_a"], ov["dim_b"])
-            rnd = random_span_msc(ref, d, n_random, seed + i)
-            passed = ov["msc"] is not None and ov["msc"] >= msc_min and ov["msc"] - rnd >= margin
-            row.update(msc=ov["msc"], share_ge_90=ov["share_ge_90"], random_msc=rnd, n_rows=int(ok.sum()),
-                       passed=bool(passed),
-                       reason="" if passed else (f"msc < {msc_min}" if ov["msc"] < msc_min
-                                                 else f"msc - random < {margin}"))
+            on_ref = ok & ref_ok
+            rnd = random_span_msc(ref[on_ref], d, n_random, seed + i)
+            if ov["msc"] is None:
+                passed, reason = False, "no span on the common rows in one half"
+            elif rnd is None:
+                passed, reason = False, "no random baseline: the reference has no span"
+            elif ov["msc"] < msc_min:
+                passed, reason = False, f"msc < {msc_min}"
+            elif ov["msc"] - rnd < margin:
+                passed, reason = False, f"msc - random < {margin}"
+            else:
+                passed, reason = True, ""
+            n_cmp, n_rnd = int(ok.sum()), int(on_ref.sum())
+            if n_rnd < n_cmp:
+                note = (f"random baseline on {n_rnd} of {n_cmp} compared rows "
+                        "(the reference is not finite on the rest)")
+                reason = f"{reason}; {note}" if reason else note
+            row.update(eff_dim_h0=ov["dim_a"], eff_dim_h1=ov["dim_b"], msc=ov["msc"], share_ge_90=ov["share_ge_90"],
+                       random_msc=rnd, n_rows=n_cmp, random_n_rows=n_rnd, passed=passed, reason=reason)
         rows.append(row)
     return pd.DataFrame(rows)
 

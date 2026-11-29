@@ -401,3 +401,21 @@ def test_table_arg_parses_optional_prefix(arg, expected):
     from psytwill.cli import _parse_table_arg
 
     assert _parse_table_arg(arg) == expected
+
+
+def test_same_size_spaces_in_a_different_row_order_are_refused(inventory):
+    b = inventory["b"]
+    shuffled = SpaceMatrix(name="b", labels=b.labels[::-1], X=b.X[::-1].copy(), features=b.features)
+    with pytest.raises(SpaceError, match="labels"):
+        compare_spaces({"a": inventory["a"], "b": shuffled}, measures=["cka_linear"])
+
+
+def test_a_measure_named_twice_runs_once(inventory):
+    res = compare_spaces(inventory, measures=["cka_linear", "cka_linear"])
+    assert len(res.pairs) == 3
+    assert res.config["measures"] == ["cka_linear"]
+
+
+def test_negative_permutation_count_is_refused(inventory):
+    with pytest.raises(SpaceError, match="n_permutations"):
+        compare_spaces(inventory, measures=["neighbor_overlap"], n_permutations=-5, k=5)

@@ -328,3 +328,104 @@ def test_space_project_writes_subspace_coordinates_whole_or_chunked(tmp_path, ca
     assert main(["space", "project", "--features", str(table), *key, "--space", str(out / "T2.json"),
                  "--subspaces", str(sub / "T_subspaces.json"), "-o", str(tmp_path / "x.parquet")]) == 1
     assert "not on" in capsys.readouterr().err
+
+
+def test_the_gate_fails_an_object_with_no_span_on_the_common_rows_rather_than_crashing():
+    sp, _ = _planted(7)
+    halves = _halves(sp)
+    W = halves[0][2]
+    flat = su.Subspace(name="flat", kind="unique", reads=["a", "b", "c"], weights=np.zeros((W.shape[1], 2)),
+                       center=np.zeros(W.shape[1]))
+    for objs, _, _ in halves:
+        objs["flat"] = flat
+    g = su.reproducibility(halves, W, n_random=5).set_index("object")
+    assert g.loc["flat", "passed"] is False and pd.isna(g.loc["flat", "msc"])
+    assert "span" in g.loc["flat", "reason"]
+
+
+@pytest.mark.parametrize("ref", [np.ones((1, 4)), np.ones((10, 4))])
+def test_random_span_msc_is_none_on_a_degenerate_reference(ref):
+    assert su.random_span_msc(ref, 2, n=3) is None
+
+
+def test_haar_keeps_columns_orthonormal_when_r_has_an_exact_zero_diagonal():
+    class Stub:  # a draw whose first column is exactly zero, so R[0, 0] == 0
+        def normal(self, size):
+            M = np.random.default_rng(0).normal(size=size)
+            M[:, 0] = 0.0
+            return M
+
+    Q = su._haar(Stub(), 5, 3)
+    np.testing.assert_allclose(Q.T @ Q, np.eye(3), atol=1e-12)
+
+
+def test_span_overlap_reads_constant_columns_as_no_span():
+    rng = np.random.default_rng(0)
+    const = np.full((50, 2), 3.7) @ rng.normal(size=(2, 3))  # constant per column, centres to rounding noise
+    ov = su.span_overlap(const, rng.normal(size=(50, 3)))
+    assert ov["dim_a"] == 0 and ov["msc"] is None
+
+
+def test_span_overlap_keeps_small_variation_on_a_large_offset():
+    # sd 1e-6 on means of 1e6 is ~5000x the centring rounding error: a real span
+    rng = np.random.default_rng(0)
+    A = 1e6 + 1e-6 * rng.normal(size=(100, 3))
+    ov = su.span_overlap(A, rng.normal(size=(100, 3)))
+    assert ov["dim_a"] == 3
+
+
+def test_span_overlap_reads_constant_columns_as_no_span_on_many_rows():
+    # the first mean's summation error grows with n; it must not read as a span
+    rng = np.random.default_rng(1)
+    const = np.tile(3.7 * rng.normal(size=8), (200_000, 1))
+    assert su.span_overlap(const, rng.normal(size=(200_000, 3)))["dim_a"] == 0
+
+
+def test_the_gate_records_effective_dims_and_draws_its_baseline_on_the_compared_rows():
+    sp, _ = _planted(7)
+    halves = _halves(sp)
+    bm, W = halves[0][1], halves[0][2]
+    V = np.linalg.svd(W - W.mean(0), full_matrices=False)[2].T  # the block's 5 identified directions
+    rng = np.random.default_rng(0)
+    # 4 weight columns spanning 2 directions: compared at dimension 2, recorded as raw 4 and effective 2
+    thin = su.Subspace(name="thin", kind="unique", reads=["a", "b", "c"], weights=V[:, :2] @ rng.normal(size=(2, 4)),
+                       center=np.zeros(W.shape[1]))
+    # 3 dims read through member a, which is present on 4 common rows only: any 3-dim span of 4 centred
+    # rows is the whole of them, so the halves agree trivially, and so do random spans on those rows
+    sparse = su.Subspace(name="sparse", kind="unique", reads=["a"], weights=V[:, :3], center=np.zeros(W.shape[1]))
+    Wn = W.copy()
+    Wn[4:, su.member_slices(bm)["a"]] = np.nan
+    g = pd.concat([su.reproducibility([(objs, bm, Wh), (objs, bm, Wh)], W, n_random=20)
+                   for objs, Wh in (({"thin": thin}, W), ({"sparse": sparse}, Wn))]).set_index("object")
+    assert (g.loc["thin", ["dim_h0", "dim_h1", "eff_dim_h0", "eff_dim_h1"]] == [4, 4, 2, 2]).all()
+    assert bool(g.loc["thin", "passed"]) and g.loc["thin", "n_rows"] == W.shape[0]
+    assert g.loc["sparse", "n_rows"] == 4 and g.loc["sparse", "eff_dim_h0"] == 3
+    assert g.loc["sparse", "msc"] == pytest.approx(1.0)
+    assert g.loc["sparse", "random_msc"] == pytest.approx(1.0)  # baseline on the same 4 rows
+    assert not bool(g.loc["sparse", "passed"]) and g.loc["sparse", "reason"] == "msc - random < 0.25"
+    # thin's baseline is unchanged: its rows are every common row
+    assert g.loc["thin", "random_msc"] == su.random_span_msc(W, 2, 20, 0)
+    with pytest.raises(SpaceError, match="row for row"):
+        su.reproducibility(halves, W[:-1], n_random=5)
+
+
+def test_the_gate_records_the_baseline_row_count_and_says_when_it_is_short():
+    sp, _ = _planted(7)
+    halves = _halves(sp)
+    W = halves[0][2]
+    full = su.reproducibility(halves, W, n_random=5).set_index("object")
+    assert (full["random_n_rows"] == full["n_rows"]).all()
+    assert not full["reason"].str.contains("random baseline on").any()
+    # the reference has no coordinates on 10 of the compared rows: the baseline is drawn on the rest
+    ref = W.copy()
+    ref[:10] = np.nan
+    short = su.reproducibility(halves, ref, n_random=5).set_index("object")
+    read = short["n_rows"] > 0
+    assert read.any()
+    assert (short.loc[read, "random_n_rows"] == short.loc[read, "n_rows"] - 10).all()
+    for name, r in short[read].iterrows():
+        note = f"random baseline on {r['random_n_rows']} of {r['n_rows']} compared rows"
+        assert note in r["reason"], name
+        # the note is added after any failure reason, which stays first
+        if full.loc[name, "reason"]:
+            assert r["reason"].startswith(full.loc[name, "reason"]), name

@@ -91,7 +91,7 @@ def test_prefix_rule_stops_at_first_failure():
 def test_nan_rows_are_dropped_and_counted(rng):
     Xa, Xb = planted_pair(rng, k=2)
     Xb[5, 0] = np.nan
-    res = cv_cca(Xa, Xb, n_perm=50)
+    res = cv_cca(Xa, Xb, n_perm=100)
     assert res.n_used == Xa.shape[0] - 1
     assert res.n_dropped == 1
 
@@ -99,7 +99,7 @@ def test_nan_rows_are_dropped_and_counted(rng):
 def test_grouped_folds_hold_whole_groups_out(rng):
     Xa, Xb = planted_pair(rng, n=600, k=2)
     groups = np.repeat(np.arange(10), 60)
-    res = cv_cca(Xa, Xb, groups=groups, n_perm=50, block_size=20)
+    res = cv_cca(Xa, Xb, groups=groups, n_perm=100, block_size=20)
     assert res.grouped
     assert res.shared_dims == 2
 
@@ -119,8 +119,8 @@ def test_rank_cap_bounds_the_component_count(rng):
 
 def test_deterministic_under_a_seed(rng):
     Xa, Xb = planted_pair(rng, k=2)
-    a = cv_cca(Xa, Xb, n_perm=50, random_state=7)
-    b = cv_cca(Xa, Xb, n_perm=50, random_state=7)
+    a = cv_cca(Xa, Xb, n_perm=100, random_state=7)
+    b = cv_cca(Xa, Xb, n_perm=100, random_state=7)
     assert a.r_cv == b.r_cv and a.null_q == b.null_q
 
 
@@ -154,7 +154,7 @@ def inventory(rng):
 
 
 def test_driver_runs_source_against_every_other_space(inventory):
-    res = decompose_spaces(inventory, "ebind", n_perm=50)
+    res = decompose_spaces(inventory, "ebind", n_perm=100)
     assert sorted(res.summary["target"]) == ["alien", "twin"]
     assert set(res.summary["source"]) == {"ebind"}
     by_target = res.summary.set_index("target")["shared_dims"]
@@ -163,7 +163,7 @@ def test_driver_runs_source_against_every_other_space(inventory):
 
 
 def test_driver_component_rows_match_summary_counts(inventory):
-    res = decompose_spaces(inventory, "ebind", n_perm=50)
+    res = decompose_spaces(inventory, "ebind", n_perm=100)
     for row in res.summary.itertuples():
         comp = res.components[res.components["target"] == row.target]
         assert len(comp) == row.n_components
@@ -176,7 +176,7 @@ def test_driver_refuses_an_unloaded_source(inventory):
 
 
 def test_columns_are_the_declared_schema(inventory):
-    res = decompose_spaces(inventory, "ebind", n_perm=10)
+    res = decompose_spaces(inventory, "ebind", n_perm=100)
     assert tuple(res.components.columns) == COMPONENT_COLUMNS
     assert tuple(res.summary.columns) == SUMMARY_COLUMNS
 
@@ -214,7 +214,7 @@ def test_cli_decompose_writes_all_three_outputs(tmp_path):
             "--source",
             "image:ebind",
             "--permutations",
-            "10",
+            "100",
             "--n-splits",
             "3",
         ]
@@ -230,7 +230,7 @@ def test_cli_decompose_writes_all_three_outputs(tmp_path):
 def test_write_round_trips_with_a_versioned_sidecar(inventory, tmp_path):
     import pandas as pd
 
-    res = decompose_spaces(inventory, "ebind", n_perm=10)
+    res = decompose_spaces(inventory, "ebind", n_perm=100)
     paths = write_decomposition(
         res, tmp_path, name="t", inputs=["a.parquet"], labels=["0", "1"]
     )
@@ -242,3 +242,71 @@ def test_write_round_trips_with_a_versioned_sidecar(inventory, tmp_path):
     summ = pd.read_parquet(paths["summary"])
     assert tuple(comp.columns) == COMPONENT_COLUMNS
     assert tuple(summ.columns) == SUMMARY_COLUMNS
+
+
+def test_driver_refuses_spaces_whose_rows_are_in_a_different_order(inventory):
+    t = inventory["twin"]
+    flipped = SpaceMatrix(name="twin", labels=t.labels[::-1], X=t.X[::-1].copy(), features=t.features)
+    with pytest.raises(SpaceError, match="labels"):
+        decompose_spaces({"ebind": inventory["ebind"], "twin": flipped}, "ebind", n_perm=0)
+
+
+@pytest.mark.parametrize("rank_cap", [0, -1])
+def test_rank_cap_below_one_is_refused(rng, rank_cap):
+    X, Y = rng.randn(60, 4), rng.randn(60, 3)
+    with pytest.raises(SpaceError, match="rank_cap"):
+        cv_cca(X, Y, rank_cap=rank_cap, n_perm=0)
+
+
+def test_a_space_with_no_columns_is_refused(rng):
+    with pytest.raises(SpaceError, match="column"):
+        cv_cca(np.empty((60, 0)), rng.randn(60, 3), n_perm=0)
+
+
+# --- the gate is the reported p ----------------------------------------------
+
+
+def _boundary_pair(seed=7, n=200):
+    """One weak shared latent whose held-out r sits within a null draw of the q99."""
+    rng = np.random.RandomState(seed)
+    z = rng.randn(n, 1)
+    a = np.hstack([z + 4.5 * rng.randn(n, 1), rng.randn(n, 3)])
+    b = np.hstack([z + 4.5 * rng.randn(n, 1), rng.randn(n, 3)])
+    return a, b
+
+
+def test_shared_is_gated_on_the_reported_p():
+    """r_cv clears the interpolated q99 but two null draws reach it: p = 2/101 > .01."""
+    a, b = _boundary_pair()
+    res = cv_cca(a, b, n_perm=100, rank_cap=4)
+    assert res.r_cv[0] > res.null_q[0]  # the quantile alone would have called it shared
+    assert res.p_values[0] > res.prefix_alpha
+    assert res.shared_dims == 0
+    for seed in range(5):
+        r = cv_cca(*planted_pair(np.random.RandomState(seed), k=2), n_perm=100)
+        ok = np.asarray(r.p_values) <= r.prefix_alpha
+        assert r.shared_dims == int(np.argmin(np.append(ok, False)))
+
+
+def test_perm_floor_above_alpha_is_refused(rng):
+    Xa, Xb = planted_pair(rng, k=2)
+    with pytest.raises(SpaceError, match="minimum permutation p"):
+        cv_cca(Xa, Xb, n_perm=50)  # 1/51 > .01
+    with pytest.raises(SpaceError, match="minimum permutation p"):
+        cv_cca(Xa, Xb, n_perm=19, prefix_alpha=0.04)
+    assert cv_cca(Xa, Xb, n_perm=99).shared_dims == 2  # 1/100 = .01 can reach alpha
+    assert cv_cca(Xa, Xb, n_perm=19, prefix_alpha=0.05).shared_dims == 2
+    assert cv_cca(Xa, Xb, n_perm=0).shared_dims == -1  # no null, nothing to floor
+
+
+def test_cli_help_describes_the_p_gate_and_the_permutation_floor():
+    import argparse
+
+    from psytwill.cli import build_parser
+
+    sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    opts = {o: a.help for a in sub.choices["decompose"]._actions for o in a.option_strings}
+    assert "p <= alpha" in opts["--prefix-alpha"]
+    assert "permutation floor" in opts["--prefix-alpha"]
+    assert "ceil(1/alpha) - 1" in opts["--permutations"]
+    assert "refused" in opts["--permutations"]

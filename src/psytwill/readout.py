@@ -196,7 +196,8 @@ def readout(
     over the read's out-of-fold predictions, no refit. It needs ``groups``.
     Control draws and per-member reads carry no interval.
 
-    ``n_control=0`` skips the control (the reads are then unreferenced).
+    ``n_control=0`` skips the control (the reads are then unreferenced);
+    ``n_perm=0`` skips the k-NN null (``knn_p`` and ``knn_null_mean`` are then None).
     ``n_pool`` defaults to ``max(20 * n_control, 2000)``.
     """
     names = list(battery)
@@ -215,6 +216,10 @@ def readout(
             raise SpaceError(f"strict member(s) not among the nameable: {', '.join(outside)}")
         if not strict:
             raise SpaceError("strict is empty; pass None to skip the strict read")
+        if len(set(strict)) != len(strict):
+            raise SpaceError("strict lists a member twice")
+    if n_perm < 0:
+        raise SpaceError(f"n_perm must be >= 0 (0 skips the k-NN null); got {n_perm}")
 
     mats = {m: _as_matrix(f"battery[{m!r}]", battery[m]) for m in names}
     Y = _as_matrix("target", target)
@@ -272,10 +277,13 @@ def readout(
             lo, hi, _ = group_bootstrap_r2(fit.y, fit.oof, fit.groups, n_boot=n_boot, level=boot_level,
                                            random_state=random_state)
             out.r2_ci = (lo, hi)
-        if knn:
+        if knn and n_perm:
             nr = neighbor_overlap_null(P, Y, k=k_nn, metric=metric, n_perm=n_perm, block_size=block_size,
                                        random_state=random_state, knn_y=knn_y)
             out.knn_overlap, out.knn_p, out.knn_null_mean = float(nr.observed), float(nr.p_value), float(nr.null_mean)
+            out.knn_metric = metric
+        elif knn:  # no null: the observed overlap alone, as compare_spaces reports it
+            out.knn_overlap = _overlap_from_knn(knn_indices(P, k=k_nn, metric=metric), knn_y)
             out.knn_metric = metric
         if control and n_control > 0:
             if k >= d:
