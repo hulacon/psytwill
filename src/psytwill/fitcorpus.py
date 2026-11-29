@@ -36,6 +36,7 @@ read) is the consumer's usage file, not code.
 
 from __future__ import annotations
 
+import numbers
 import re
 from dataclasses import dataclass, field
 
@@ -43,8 +44,9 @@ from psytwill.exceptions import CorpusError
 
 EXT_PREFIX = "ext-"
 
-_KEY_RE = re.compile(r"^[a-z][a-z0-9-]*$")
-_NATIVE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# \Z, not $: `$` also matches before a trailing newline
+_KEY_RE = re.compile(r"^[a-z][a-z0-9-]*\Z")
+_NATIVE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 
 # --------------------------------------------------------------------------
 # typed declarations (bookkeeping, not permission)
@@ -507,12 +509,17 @@ def ext_id(corpus: str, native_id: str | int) -> str:
             "New corpora enter via the ledger "
             "(fit-corpus-pipeline.md) and this registry together."
         )
-    if isinstance(native_id, int):
+    if isinstance(native_id, bool):
+        raise CorpusError(f"native id must be an integer or a string, not bool ({native_id!r})")
+    if isinstance(native_id, numbers.Integral):  # numpy integers too
+        native_id = int(native_id)
         if native_id < 0:
             raise CorpusError(f"native id must be non-negative, got {native_id}")
         native = f"{native_id:0{spec.id_width or 0}d}"
-    else:
+    elif isinstance(native_id, str):
         native = native_id
+    else:
+        raise CorpusError(f"native id must be an integer or a string, got {type(native_id).__name__}")
     if not _NATIVE_RE.match(native):
         raise CorpusError(
             f"native id {native!r} must be lowercase [a-z0-9-] and start "
