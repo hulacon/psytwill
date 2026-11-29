@@ -422,11 +422,10 @@ def _page_script(index=(), media_root=".."):
     """The viewer's <script> body, placeholders filled as the build does."""
     from importlib import resources
 
-    template = (resources.files("psytwill.viz") / "template_movies.html").read_text("utf-8")
-    html = (template.replace("__PSYTWILL_INDEX__", json.dumps(list(index)))
-            .replace('"__MEDIA_ROOT__"', json.dumps(media_root))
-            .replace("__MEDIA_ROOT__", json.dumps(media_root))
-            .replace("__PSYTWILL_VERSION__", "0"))
+    from psytwill.viz.build import TEMPLATE, render_page
+
+    template = (resources.files("psytwill.viz") / TEMPLATE).read_text("utf-8")
+    html = render_page(template, list(index), media_root, "0")
     return re.search(r"<script>(.*)</script>", html, re.S).group(1)
 
 
@@ -507,3 +506,33 @@ def test_registry_empty_cells_stay_none_on_all_text_rows(tmp_path):
     row = M.load_registry(reg)["f1"]
     assert row["style"] is None and row["duration_s"] is None
     json.dumps(row, allow_nan=False)
+
+
+def _registry_with_title(tmp_path, slug, title):
+    reg = tmp_path / "movies.tsv"
+    pd.DataFrame({"stimulus_id": [slug], "movie_name": [title], "style": [None],
+                  "duration_s": [None]}).to_csv(reg, sep="\t", index=False)
+    return reg
+
+
+def test_build_page_escapes_injected_title_and_media_root(features_dir, films_dir, tmp_path):
+    title = "</script><script>window.pwned = 1</script> __MEDIA_ROOT__ & more"
+    reg = _registry_with_title(tmp_path, "film-a", title)
+    weird = tmp_path / 'fi"lm\\s'
+    films_dir.rename(weird)
+    page = build_movies_bundle(features_dir, weird, out_dir=tmp_path / "bundle",
+                               registry=reg, projections={})
+    html = page.read_text()
+    assert html.count("</script") == 1
+    index = json.loads(re.search(r"const INDEX = (.*);\n", html).group(1))
+    assert index[0]["title"] == title
+    media_root = json.loads(re.search(r"const MEDIA_ROOT = (.*);\n", html).group(1))
+    assert media_root == '../fi"lm\\s'
+    import shutil
+
+    node = shutil.which("node")
+    if node:   # the filled-in page script must still parse
+        import subprocess
+        script = tmp_path / "page.js"
+        script.write_text(re.search(r"<script>(.*)</script>", html, re.S).group(1))
+        assert subprocess.run([node, "--check", str(script)]).returncode == 0
