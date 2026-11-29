@@ -209,8 +209,15 @@ def detect_embedding_spaces(columns: Iterable[str]) -> dict[str, SpaceConfig]:
 
 
 def detect_profile_spaces(columns: Iterable[str]) -> dict[str, SpaceConfig]:
-    """Tier 2: match the named-profile registry against columns."""
-    columns = list(columns)
+    """Tier 2: match the named-profile registry against columns.
+
+    Reserved columns and prefixed provenance columns (``emotion_n_pooled``)
+    match a wildcard by name but are not dimensions, so they are left out.
+    """
+    from psytwill.store import RESERVED_FEATURE_SUFFIXES
+
+    columns = [c for c in columns
+               if c not in INDEX_COLUMNS and not c.endswith(RESERVED_FEATURE_SUFFIXES)]
     spaces = {}
     for name, (patterns, description) in PROFILE_REGISTRY.items():
         matched: list[str] = []
