@@ -11,9 +11,11 @@ judgements alone:
 - ``upper``: each participant against the mean of all participants
 
 The means are of rank-transformed RDMs (Nili et al. 2014, for rank-correlation
-RSA): each participant's dissimilarities are ranked over the pairs that
-participant judged, and only then averaged, so no participant's response
-scale weighs in the mean. Ranks are retaken on every item draw.
+RSA): each participant's dissimilarities are ranked over the m pairs that
+participant judged and scaled to (0, 1) as rank / (m + 1), and only then
+averaged. So neither a participant's response scale nor how many pairs they
+judged weighs in the mean; exact ties are kept exact (:func:`_rank_means`).
+Ranks are retaken on every item draw.
 
 The CI resamples **items**, not pairs: each draw takes the item set with
 replacement and rebuilds every RDM from the drawn items, dropping the pairs
@@ -106,37 +108,75 @@ def _pair_index(idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return a[keep], b[keep]
 
 
-def _ranked(h: np.ndarray) -> np.ndarray:
-    """Each row ranked over its judged (non-NaN) entries; NaN stays NaN."""
+def _rank_means(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per pair, the mean over participants of each one's ranks scaled to (0, 1), and each leave-one-out mean.
+
+    Participant k's dissimilarities are ranked over the m_k pairs k judged
+    (average ranks on ties) and divided by m_k + 1, so every participant's
+    ranks span (0, 1) whatever m_k is and no one weighs more in the mean for
+    having judged more pairs. With equal m_k (complete RDMs) the means are the
+    plain-rank means up to one constant.
+
+    Exact ties must survive the mean: two pairs whose mean scaled ranks are
+    equal as fractions must get the same float, or the Spearman that ranks the
+    mean splits them. Float sums do not guarantee that: 1/5 + 3/5 + 3/5 and
+    1/5 + 2/5 + 4/5 are both 7/5 but differ in the last bit. So each scaled
+    rank is held as an integer over one common denominator 2L (L the lcm of
+    the m_k + 1; average ranks are multiples of 1/2), the sums are exact, and
+    each mean is a single division, which is correctly rounded. Integers stay
+    in float64 while every value stays below 2**53, and become Python ints
+    otherwise.
+
+    Returns ``(mean_all, others)``, shapes (pairs,) and (participants, pairs);
+    NaN where no participant (no other participant) judged the pair.
+    """
+    from math import lcm
+
     from scipy.stats import rankdata
 
-    r = np.full_like(h, np.nan)
-    for k in range(h.shape[0]):
-        ok = ~np.isnan(h[k])
-        r[k, ok] = rankdata(h[k, ok])
-    return r
+    judged = ~np.isnan(h)
+    m = judged.sum(axis=1)
+    L = lcm(*(int(x) + 1 for x in m))
+    n_p = h.shape[0]
+    exact_float = 2 * L * n_p < 2**53  # bounds every numerator and denominator below
+    s = np.zeros(h.shape, dtype=float if exact_float else object)
+    for k in range(n_p):
+        ok = judged[k]
+        twice = np.rint(2 * rankdata(h[k, ok])).astype(np.int64)
+        w = L // (int(m[k]) + 1)
+        s[k, ok] = twice * w if exact_float else [int(v) * w for v in twice]
+    count = judged.sum(axis=0)
+    if not exact_float:
+        count = count.astype(object)
+    total = s.sum(axis=0)
+
+    def ratio(num, n):
+        out = np.full(len(num), np.nan)
+        ok = np.asarray(n != 0, dtype=bool)
+        if exact_float:
+            out[ok] = num[ok] / (2 * L * n[ok])
+        else:  # Python ints: int / int is correctly rounded
+            out[ok] = [a / (2 * L * c) for a, c in zip(num[ok], n[ok])]
+        return out
+
+    mean_all = ratio(total, count)
+    others = np.stack([ratio(total - s[k], count - judged[k].astype(int)) for k in range(n_p)]) if n_p else \
+        np.empty((0, h.shape[1]))
+    return mean_all, others
 
 
 def _scores(models: list[np.ndarray], H: np.ndarray, a: np.ndarray, b: np.ndarray) -> dict:
     """Per-participant Spearman of each model, and both ceiling bounds, on one set of pairs.
 
-    The bounds average rank-transformed RDMs, ranked on these pairs (:func:`_ranked`).
+    The bounds average each participant's ranks scaled to (0, 1), ranked on these pairs (:func:`_rank_means`).
     """
     n_p = H.shape[0]
     h = H[:, a, b]  # (participants, pairs)
-    r = _ranked(h)
-    total = np.nansum(r, axis=0)
-    count = np.sum(~np.isnan(h), axis=0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        mean_all = total / count
+    mean_all, others = _rank_means(h)
     out = {"model": [np.array([_rank_corr(M[a, b], h[k]) for k in range(n_p)]) for M in models]}
     lower, upper = np.empty(n_p), np.empty(n_p)
     for k in range(n_p):
-        hk = np.nan_to_num(r[k])
-        own = (~np.isnan(h[k])).astype(int)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            others = (total - hk) / (count - own)
-        lower[k] = _rank_corr(others, h[k])
+        lower[k] = _rank_corr(others[k], h[k])
         upper[k] = _rank_corr(mean_all, h[k])
     out["lower"], out["upper"] = lower, upper
     return out

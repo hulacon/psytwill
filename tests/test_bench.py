@@ -1414,6 +1414,26 @@ def test_rdm_ceilings_ignore_each_participants_response_scale():
     assert s2["rho"] == s["rho"]
 
 
+def _exact_scaled_rank_mean(rows: pd.DataFrame, cols: list, full: pd.DataFrame | None = None) -> np.ndarray:
+    """Per row of a (pair x participant) table, the mean over ``cols`` of rank / (m + 1), as the float of the
+    exact fraction. Ranks are taken over each participant's judged pairs in ``full`` (default ``rows``).
+
+    A float mean (pandas) is not a reference here: r0/46 + r1/46 can split pairs whose exact means tie.
+    """
+    from fractions import Fraction
+
+    full = rows if full is None else full
+    sc = {}
+    for c in cols:
+        x = full[c].dropna()
+        sc[c] = {i: Fraction(int(round(2 * v)), 2 * (len(x) + 1)) for i, v in x.rank().items()}
+    out = []
+    for i in rows.index:
+        v = [sc[c][i] for c in cols if i in sc[c]]
+        out.append(float(sum(v) / len(v)) if v else np.nan)
+    return np.array(out)
+
+
 def test_rdm_ceilings_rank_each_participant_over_the_pairs_they_judged():
     from scipy.stats import spearmanr
 
@@ -1426,9 +1446,53 @@ def test_rdm_ceilings_rank_each_participant_over_the_pairs_they_judged():
     _, s = rdm(_sm("g", ids, Z), part, n_boot=10)
     w = part.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity")
     r = w.rank()  # each participant ranked over the pairs they judged; unjudged stay NaN
+    moved = 0
     for c in w.columns:
         ok = w[c].notna()
-        up = spearmanr(w[c][ok], r[ok].mean(axis=1))[0]
-        loo = spearmanr(w[c][ok], r[ok].drop(columns=c).mean(axis=1))[0]
+        # ... and scaled to (0, 1) over those m pairs, r / (m + 1)
+        up = spearmanr(w[c][ok], _exact_scaled_rank_mean(w[ok], list(w.columns), full=w))[0]
+        loo = spearmanr(w[c][ok], _exact_scaled_rank_mean(w[ok], [q for q in w.columns if q != c], full=w))[0]
         assert s["per_participant"][c]["ceiling_upper"] == pytest.approx(up)
         assert s["per_participant"][c]["ceiling_lower"] == pytest.approx(loo)
+        # plain ranks would let p0 and p1, with about twice p2's pairs, weigh about twice as much
+        plain_up = spearmanr(w[c][ok], r[ok].mean(axis=1))[0]
+        moved += abs(up - plain_up) > 1e-3
+    assert moved  # the pair-count weighting moved a ceiling, and it is gone
+
+
+def test_rdm_ceilings_on_complete_rdms_are_the_plain_rank_ceilings_with_ties_kept():
+    from scipy.stats import spearmanr
+
+    from psytwill.bench.rdm import rdm
+
+    # coarse ratings: many tied ranks within a participant, and equal rank sums across participants
+    rng = np.random.default_rng(60)
+    ids = [f"i{k}" for k in range(7)]
+    ii, jj = np.triu_indices(7, k=1)
+    pairs = pd.DataFrame([(f"p{p}", ids[a], ids[b], float(rng.integers(1, 4))) for p in range(4)
+                          for a, b in zip(ii, jj)], columns=["participant", "image_a", "image_b", "dissimilarity"])
+    _, s = rdm(_sm("g", ids, rng.normal(size=(7, 3))), pairs, n_boot=5)
+    w = pairs.pivot_table(index=["image_a", "image_b"], columns="participant", values="dissimilarity")
+    # every participant judged all 21 pairs: scaling by 1/22 is one common constant (and not a power of two,
+    # so a float sum of the scaled ranks would split exact ties)
+    r = w.rank()
+    for c in w.columns:
+        up = spearmanr(w[c], r.mean(axis=1))[0]
+        loo = spearmanr(w[c], r.drop(columns=c).mean(axis=1))[0]
+        assert s["per_participant"][c]["ceiling_upper"] == pytest.approx(up, abs=1e-12)
+        assert s["per_participant"][c]["ceiling_lower"] == pytest.approx(loo, abs=1e-12)
+
+
+@pytest.mark.parametrize("sizes", [(15, 15, 12), (430, 426, 420, 418, 412, 400)])  # float64 path; Python-int path
+def test_rdm_rank_means_are_the_exact_fraction_means(sizes):
+    from psytwill.bench.rdm import _rank_means
+
+    rng = np.random.default_rng(61)
+    h = np.full((len(sizes), max(sizes)), np.nan)
+    for k, m in enumerate(sizes):
+        h[k, rng.permutation(h.shape[1])[:m]] = rng.integers(1, 5, size=m)  # coarse: ties everywhere
+    mean_all, others = _rank_means(h)
+    w = pd.DataFrame(h.T)
+    np.testing.assert_array_equal(mean_all, _exact_scaled_rank_mean(w, list(w.columns)))  # bit for bit
+    for k in w.columns:
+        np.testing.assert_array_equal(others[k], _exact_scaled_rank_mean(w, [q for q in w.columns if q != k]))
