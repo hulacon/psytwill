@@ -58,7 +58,7 @@ def normalise(text: object) -> str:
 
 def is_lower_style(text: object) -> bool:
     """Starts with a lowercase letter and carries no sentence punctuation."""
-    s = str(text)
+    s = str(text).lstrip()
     return bool(re.match(r"[a-z]", s)) and not _SENTENCE_PUNCT.search(s)
 
 
@@ -98,20 +98,21 @@ def attach_asr(flags: pd.DataFrame, asr: pd.DataFrame, *, text_column: str = "te
                columns: tuple[str, ...] = ()) -> pd.DataFrame:
     """Join decoder columns (e.g. confidences) back onto flagged chunks.
 
-    The join is on ``(stimulus_id, onset, offset, text)``, with the decoder's
-    text stripped, because the transcript input drops empty segments and so
+    The join is on ``(stimulus_id, onset, offset, text)``, with both texts
+    stripped for the comparison (the chunks keep their own text), because the transcript input drops empty segments and so
     shares no index with the decoder's table. Row count and order are kept;
     a chunk with no match gets NaN. A decoder table with two rows on one join
     key is refused rather than guessed between.
     """
     cols = list(columns)
     right = asr[["stimulus_id", "onset", "offset", text_column, *cols]].copy()
-    right["text"] = right.pop(text_column).fillna("").astype(str).str.strip()
-    on = ["stimulus_id", "onset", "offset", "text"]
+    right["_text_key"] = right.pop(text_column).fillna("").astype(str).str.strip()
+    on = ["stimulus_id", "onset", "offset", "_text_key"]
     dup = right.duplicated(on, keep=False)
     if dup.any():
         raise ValueError(f"decoder table has {int(dup.sum())} rows sharing a (stimulus_id, onset, offset, text) key")
-    merged = flags.merge(right, on=on, how="left", validate="m:1")
+    left = flags.assign(_text_key=flags["text"].fillna("").astype(str).str.strip())
+    merged = left.merge(right, on=on, how="left", validate="m:1").drop(columns="_text_key")
     assert len(merged) == len(flags)
     return merged
 

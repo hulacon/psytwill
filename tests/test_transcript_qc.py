@@ -79,3 +79,17 @@ def test_attach_asr_refuses_an_ambiguous_decoder_table():
                         "text": ["Yes.", "Yes."]})
     with pytest.raises(ValueError, match="sharing"):
         tq.attach_asr(f, asr)
+
+
+def test_attach_asr_matches_unstripped_transcript_text():
+    """Whisper text carries a leading space; a transcript table that kept it still joins."""
+    f = tq.flag_chunks(_tx([" Yes.", " No."]))
+    asr = pd.DataFrame({"stimulus_id": ["ext-c-a"] * 2, "onset": [0.0, 2.0], "offset": [1.0, 3.0],
+                        "text": [" Yes.", " No."], "conf": [.9, .8]})
+    m = tq.attach_asr(f, asr, columns=("conf",))
+    assert m["conf"].tolist() == [.9, .8]
+    assert m["text"].tolist() == [" Yes.", " No."]  # the transcript's own text is kept as given
+
+
+def test_style_flag_ignores_leading_whitespace():
+    assert tq.is_lower_style(" so we went") and not tq.is_lower_style(" So we went.")
