@@ -407,3 +407,25 @@ def test_the_gate_records_effective_dims_and_draws_its_baseline_on_the_compared_
     assert g.loc["thin", "random_msc"] == su.random_span_msc(W, 2, 20, 0)
     with pytest.raises(SpaceError, match="row for row"):
         su.reproducibility(halves, W[:-1], n_random=5)
+
+
+def test_the_gate_records_the_baseline_row_count_and_says_when_it_is_short():
+    sp, _ = _planted(7)
+    halves = _halves(sp)
+    W = halves[0][2]
+    full = su.reproducibility(halves, W, n_random=5).set_index("object")
+    assert (full["random_n_rows"] == full["n_rows"]).all()
+    assert not full["reason"].str.contains("random baseline on").any()
+    # the reference has no coordinates on 10 of the compared rows: the baseline is drawn on the rest
+    ref = W.copy()
+    ref[:10] = np.nan
+    short = su.reproducibility(halves, ref, n_random=5).set_index("object")
+    read = short["n_rows"] > 0
+    assert read.any()
+    assert (short.loc[read, "random_n_rows"] == short.loc[read, "n_rows"] - 10).all()
+    for name, r in short[read].iterrows():
+        note = f"random baseline on {r['random_n_rows']} of {r['n_rows']} compared rows"
+        assert note in r["reason"], name
+        # the note is added after any failure reason, which stays first
+        if full.loc[name, "reason"]:
+            assert r["reason"].startswith(full.loc[name, "reason"]), name

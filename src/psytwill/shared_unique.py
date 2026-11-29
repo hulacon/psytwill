@@ -68,7 +68,9 @@ from psytwill.exceptions import SpaceError
 #: 1.1: the gate records each half's effective dimension (`eff_dim_h0`,
 #: `eff_dim_h1`: the rank of its span on the rows compared) beside its raw
 #: weight columns (`dim_h0`, `dim_h1`), and its random baseline is drawn on
-#: those same rows (before 1.1, on every finite reference row).
+#: those same rows (before 1.1, on every finite reference row). It records
+#: the baseline's row count (`random_n_rows`, beside `n_rows`) and says in
+#: `reason` when the reference covers only some of the compared rows.
 SUBSPACES_SCHEMA_VERSION = "1.1"
 #: shared floor: S keeps directions with eigenvalue >= 1 + c
 DEFAULT_SHARED_C = 0.5
@@ -521,6 +523,9 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
     no dimensions in either half). The random spans are drawn on the rows the
     object's halves are compared on (those of them where ``reference`` is
     finite), so an object read on few rows is held to a baseline on as few.
+    ``random_n_rows`` counts those baseline rows beside ``n_rows`` (the rows
+    compared); when it is smaller, because the reference is not finite on
+    some compared rows, ``reason`` says so (after any failure reason).
     """
     if len(halves) != 2:
         raise SpaceError(f"the gate compares two halves; got {len(halves)}")
@@ -539,7 +544,7 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
         kind = (a or b).kind
         d0, d1 = (a.raw_dim if a else 0), (b.raw_dim if b else 0)
         row = {"object": name, "kind": kind, "dim_h0": d0, "dim_h1": d1, "eff_dim_h0": None, "eff_dim_h1": None,
-               "msc": None, "share_ge_90": None, "random_msc": None, "n_rows": 0, "passed": None, "reason": ""}
+               "msc": None, "share_ge_90": None, "random_msc": None, "n_rows": 0, "random_n_rows": 0, "passed": None, "reason": ""}
         if d0 == 0 and d1 == 0:
             row["reason"] = "no dimensions in either half"
         elif d0 == 0 or d1 == 0:
@@ -549,7 +554,8 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
             ok = np.isfinite(A).all(axis=1) & np.isfinite(B).all(axis=1)
             ov = span_overlap(A[ok], B[ok])
             d = min(ov["dim_a"], ov["dim_b"])
-            rnd = random_span_msc(ref[ok & ref_ok], d, n_random, seed + i)
+            on_ref = ok & ref_ok
+            rnd = random_span_msc(ref[on_ref], d, n_random, seed + i)
             if ov["msc"] is None:
                 passed, reason = False, "no span on the common rows in one half"
             elif rnd is None:
@@ -560,8 +566,13 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
                 passed, reason = False, f"msc - random < {margin}"
             else:
                 passed, reason = True, ""
+            n_cmp, n_rnd = int(ok.sum()), int(on_ref.sum())
+            if n_rnd < n_cmp:
+                note = (f"random baseline on {n_rnd} of {n_cmp} compared rows "
+                        "(the reference is not finite on the rest)")
+                reason = f"{reason}; {note}" if reason else note
             row.update(eff_dim_h0=ov["dim_a"], eff_dim_h1=ov["dim_b"], msc=ov["msc"], share_ge_90=ov["share_ge_90"],
-                       random_msc=rnd, n_rows=int(ok.sum()), passed=passed, reason=reason)
+                       random_msc=rnd, n_rows=n_cmp, random_n_rows=n_rnd, passed=passed, reason=reason)
         rows.append(row)
     return pd.DataFrame(rows)
 
