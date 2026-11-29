@@ -183,7 +183,8 @@ def read_runs(
     at a time so nothing about cross-file ordering matters here. Returns
     ``(presentations, runs)`` where presentations has one row per resolved
     stimulus row with columns ``_slug, _sid, _voice, _onset, _dur, _ord``
-    and runs maps slug -> {events, entities, n_presentations, run_end}.
+    and runs maps slug -> {events, entities, n_presentations, n_zero_duration,
+    run_end}.
     """
     frames = []
     runs: dict[str, dict[str, Any]] = {}
@@ -211,11 +212,13 @@ def read_runs(
                 f"{p.name}: {n} stimulus row(s) have no usable {onset_column!r}; "
                 "a presentation without an onset cannot be placed on the grid."
             )
-        bad_dur = ~np.isfinite(dur[pres.index].to_numpy(dtype=float)) | (dur[pres.index] <= 0).to_numpy()
+        pdur = dur[pres.index].to_numpy(dtype=float)
+        bad_dur = ~np.isfinite(pdur) | (pdur < 0)
         if bad_dur.any():
             raise InputError(
-                f"{p.name}: {int(bad_dur.sum())} stimulus row(s) have no positive, "
-                "finite duration; a presentation's window is [onset, onset + duration)."
+                f"{p.name}: {int(bad_dur.sum())} stimulus row(s) have a missing, "
+                "non-finite or negative duration; a presentation's window is "
+                "[onset, onset + duration)."
             )
         span = (onset + dur).dropna()
         run_end = float(span.max()) + lead_out if len(span) else lead_out
@@ -233,6 +236,8 @@ def read_runs(
             "entities": {k: (None if pd.isna(v) else str(v)) for k, v in
                          zip(("subject", "session", "task", "run"), ents)},
             "n_presentations": int(len(pres)),
+            # impulse events (duration 0, legal in BIDS) cover no bin
+            "n_zero_duration": int((pdur == 0).sum()),
             "run_end": run_end,
         }
     if not frames:

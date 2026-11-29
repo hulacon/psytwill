@@ -710,12 +710,32 @@ def test_gridded_coverage_is_judged_per_model(tmp_path):
     assert set(t["model"]) == {"long", "short"}
 
 
-@pytest.mark.parametrize("dur", ["n/a", "-1.0", "0"])
+@pytest.mark.parametrize("dur", ["n/a", "-1.0", "inf"])
 def test_a_presentation_without_a_usable_duration_is_refused(visual_store, tmp_path, dur):
     ev = tmp_path / "sub-01_ses-10_task-T_run-01_events.tsv"
     ev.write_text(f"onset\tduration\tstimulus_id\n0.0\t1.0\timgA\n2.0\t{dur}\timgB\n")
     with pytest.raises(InputError, match="duration"):
         read_runs([ev], None)
+
+
+def test_a_zero_duration_presentation_is_kept_and_counted(tmp_path):
+    # an impulse event (duration 0, legal in BIDS) beside a positive-duration
+    # showing of the same id: read, covering no bin, and counted per run
+    ev = tmp_path / "sub-01_ses-10_task-T_run-01_events.tsv"
+    ev.write_text("onset\tduration\tstimulus_id\n10.0\t0.0\tclip-a\n20.0\t30.0\tclip-a\n")
+    pres, runs = read_runs([ev], None)
+    assert len(pres) == 2
+    (info,) = runs.values()
+    assert info["n_presentations"] == 2 and info["n_zero_duration"] == 1
+    rows = [{"stimulus_id": "clip-a", "time": t, "model": "m", "feature": "m_000",
+             "value": 1.0, "modality": "audio", "extractor": "aud2psy"} for t in (0.25, 0.75)]
+    store = _store(tmp_path / "aud.parquet", rows)
+    build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
+    feat = tmp_path / "out" / "features"
+    t = pd.read_parquet(feat / "movies_audio_frames_features.parquet")
+    assert len(t) and (t["time"] >= 20.0).all()  # the impulse row covers no bin
+    meta = json.loads((feat / "movies_audio_frames_features.meta.json").read_text())
+    assert meta["runs"][next(iter(runs))]["n_zero_duration"] == 1
 
 
 def test_an_edit_that_keeps_the_size_recomposes(img_events, visual_store, tmp_path):
