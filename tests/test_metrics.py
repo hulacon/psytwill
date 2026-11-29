@@ -106,3 +106,12 @@ def test_euclidean_self_keeps_nan_rows_nan():
     D = euclidean(X, X)
     assert np.isnan(D[1]).all() and np.isnan(D[:, 1]).all()
     assert D[0, 0] == 0.0 and D[0, 2] == pytest.approx(np.sqrt(5.0))
+
+
+def test_correlation_infinite_constant_row_stays_nan():
+    # inf == inf, but an all-inf row is not a constant one: it must propagate
+    # NaN as before, not be zeroed into r = 0.
+    X = np.array([[np.inf, np.inf, np.inf], [-np.inf, -np.inf, -np.inf], [1.0, 2.0, 3.0]])
+    M = correlation(X, X)
+    assert np.isnan(M[0]).all() and np.isnan(M[1]).all()
+    assert M[2, 2] == pytest.approx(1.0)
