@@ -1036,6 +1036,19 @@ def _mtime_ns(path: Path) -> int | None:
         return None
 
 
+def _sidecar_problem(meta: Path) -> str | None:
+    """Why a freshly written sidecar does not count (printing the detail), or None."""
+    try:
+        sidecar = json.loads(meta.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"      UNREADABLE {meta}: {exc}")
+        return "unreadable sidecar"
+    bad = check_sidecar(sidecar, source=str(meta))
+    for line in bad:
+        print(f"      VIOLATION {line}")
+    return "battery" if bad else None
+
+
 def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Namespace) -> tuple[int, int, list[str]]:
     """One model over many per-item units, ``--batch-items`` units per aud2psy call.
 
@@ -1099,19 +1112,10 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
                 n_fail += 1
                 failures.append(label)
                 continue
-            try:
-                sidecar = json.loads(meta.read_text())
-            except (OSError, ValueError) as exc:
-                print(f"      UNREADABLE {meta}: {exc}")
+            why = _sidecar_problem(meta)
+            if why:
                 n_fail += 1
-                failures.append(f"{label} (unreadable sidecar)")
-                continue
-            bad = check_sidecar(sidecar, source=str(meta))
-            if bad:
-                for line in bad:
-                    print(f"      VIOLATION {line}")
-                n_fail += 1
-                failures.append(f"{label} (battery)")
+                failures.append(f"{label} ({why})")
                 continue
             n_ok += 1
             ok_here += 1
@@ -1184,25 +1188,26 @@ def cmd_run(args: argparse.Namespace) -> int:
             failures.append(f"{label} (missing input)")
             continue
         stem.parent.mkdir(parents=True, exist_ok=True)
+        meta = sidecar_for(stem)
+        before = _mtime_ns(meta)  # as in a batch: under --redo an earlier run's sidecar is still there
         t0 = time.time()
         print(f"  [{i}/{len(todo)}] {label} ...", flush=True)
         r = subprocess.run(cmd)
         dt = time.time() - t0
-        meta = sidecar_for(stem)
-        if r.returncode == 0 and meta.exists():
-            bad = check_sidecar(json.loads(meta.read_text()), source=str(meta))
-            if bad:
-                for line in bad:
-                    print(f"      VIOLATION {line}")
+        now = _mtime_ns(meta)
+        if r.returncode == 0 and now is not None and now != before:
+            why = _sidecar_problem(meta)
+            if why:
                 n_fail += 1
-                failures.append(f"{label} (battery)")
+                failures.append(f"{label} ({why})")
                 if args.fail_fast:
                     break
             else:
                 print(f"      ok  {dt:.1f}s", flush=True)
                 n_ok += 1
         else:
-            print(f"      FAIL rc={r.returncode} after {dt:.1f}s", flush=True)
+            print(f"      FAIL rc={r.returncode} after {dt:.1f}s"
+                  + (" (no new sidecar written)" if r.returncode == 0 else ""), flush=True)
             n_fail += 1
             failures.append(label)
             if args.fail_fast:

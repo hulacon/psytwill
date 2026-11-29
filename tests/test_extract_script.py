@@ -712,6 +712,38 @@ def test_a_clean_exit_that_rewrote_nothing_is_not_done_under_redo(tmp_path, monk
     assert extract.cmd_run(_run_args(model="loudness", redo=True)) == 1
 
 
+def _packed_cells(tmp_path, monkeypatch):
+    """The per-item fixture read as packed (one call per cell); returns its loudness sidecars."""
+    durable = _per_item_corpus(tmp_path, monkeypatch)
+    (durable / "fma" / "inputs" / "layout.json").unlink()
+    extract._per_item_layout.cache.clear()
+    return [extract.sidecar_for(extract.stem_for(s, u, m)) for s, u, m in extract._filtered(_run_args(model="loudness"))]
+
+
+def test_a_torn_sidecar_from_a_single_cell_counts_one_failure(tmp_path, monkeypatch, capsys):
+    metas = _packed_cells(tmp_path, monkeypatch)
+
+    def torn(cmd, **kw):
+        for meta in metas:
+            meta.parent.mkdir(parents=True, exist_ok=True)
+            meta.write_text("{")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(extract.subprocess, "run", torn)
+    assert extract.cmd_run(_run_args(model="loudness")) == 1
+    assert "unreadable sidecar" in capsys.readouterr().out
+
+
+def test_a_single_cell_that_exits_clean_without_rewriting_is_not_done_under_redo(tmp_path, monkeypatch, capsys):
+    metas = _packed_cells(tmp_path, monkeypatch)
+    for meta in metas:  # an earlier run's sidecars
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text("{}")
+    monkeypatch.setattr(extract.subprocess, "run", lambda cmd, **k: types.SimpleNamespace(returncode=0))
+    assert extract.cmd_run(_run_args(model="loudness", redo=True)) == 1
+    assert "Done: 0 extracted, 3 failed" in capsys.readouterr().out
+
+
 def test_batch_manifests_are_named_by_their_first_and_last_unit(tmp_path, monkeypatch):
     durable = _per_item_corpus(tmp_path, monkeypatch, n=4)
     fake = _FakeAud2psy()
