@@ -1372,3 +1372,22 @@ def test_oddoneout_tie_gives_fractional_credit_whatever_the_column_order():
     X = np.array([[1.0, 0.0], [1.0, 0.1], [0.0, 1.0]])
     items, _ = oddoneout(_sm("u", ["a", "b", "c"], X), two, n_boot=10)
     assert items["correct"].tolist() == [0.0, 0.0, 1.0] and not items["tied"].any()
+
+
+# ------------------------------------------------ prototypes keep their rows' magnitude
+
+
+def test_prototypes_average_directions_and_keep_the_rows_mean_norm():
+    from psytwill.bench.core import prototypes
+
+    # a 1-D model with one row per item is its rows, not their signs
+    one = _sm("k", ["a", "b", "c", "d"], np.array([[0.1], [3.0], [-2.0], [0.0]]))
+    ids, P, n = prototypes(one)
+    assert ids == ["a", "b", "c", "d"] and n.tolist() == [1, 1, 1, 1]
+    np.testing.assert_allclose(P[:, 0], [0.1, 3.0, -2.0, 0.0])
+    # replicates: the mean of unit directions (a long row does not steer it), times the rows' mean norm
+    rep = _sm("r", ["x|0", "x|1", "y|0"], np.array([[3.0, 4.0], [0.0, 1.0], [0.0, -2.0]]))
+    ids, P, n = prototypes(rep)
+    assert ids == ["x", "y"] and n.tolist() == [2, 1]
+    np.testing.assert_allclose(P[0], np.array([0.3, 0.9]) * 3.0)
+    np.testing.assert_allclose(P[1], [0.0, -2.0])

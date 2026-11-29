@@ -142,9 +142,11 @@ def prototypes(sm: SpaceMatrix, id_of=stimulus_of) -> tuple[list[str], np.ndarra
     """Collapse replicate rows (e.g. 5 captions per image) to one per item.
 
     Each row is unit-normalised before averaging, so a long caption with a
-    large-norm embedding does not dominate its image's prototype. ``id_of``
-    maps a row label to its item: the stimulus by default; the whole label
-    when each row is already one item (a film segment). Returns
+    large-norm embedding does not dominate its image's prototype; the mean
+    direction is then rescaled by the mean norm of the item's rows, so a
+    prototype keeps its rows' magnitude (an item with one row is its row).
+    ``id_of`` maps a row label to its item: the stimulus by default; the whole
+    label when each row is already one item (a film segment). Returns
     (ids, prototypes, n_rows_per_id).
     """
     ids = np.array([id_of(lab) for lab in sm.labels])
@@ -153,7 +155,9 @@ def prototypes(sm: SpaceMatrix, id_of=stimulus_of) -> tuple[list[str], np.ndarra
     Xn = sm.X / np.where(norms == 0, 1.0, norms)
     P = np.zeros((len(uniq), sm.dim))
     np.add.at(P, inv, Xn)
-    P /= counts[:, None]
+    scale = np.zeros(len(uniq))
+    np.add.at(scale, inv, norms[:, 0])
+    P *= (scale / counts)[:, None] / counts[:, None]  # mean direction times mean norm
     return list(uniq), P, counts
 
 
