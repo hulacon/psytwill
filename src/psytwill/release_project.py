@@ -419,19 +419,26 @@ def _table_path(stem: Path, table: str) -> Path:
 
 
 def _archive_previous(stem: Path, release: Release) -> str | None:
-    """Move an earlier release's family out of the way (P6); same release = rewrite."""
+    """Move an earlier release's family out of the way (P6); same release = rewrite.
+
+    A release is its name and version. The tables sit beside the sidecar, so
+    they are found there by name (a recorded path may be relative to another
+    working directory).
+    """
     side = stem.parent / f"{stem.name}.meta.json"
     if not side.exists():
         return None
     old = json.loads(side.read_text())
-    old_version = (old.get("input") or {}).get("release_version")
-    if old_version == release.meta["version"]:
+    old_input = old.get("input") or {}
+    old_version = old_input.get("release_version")
+    if old_version == release.meta["version"] and old_input.get("release_name", release.meta["name"]) == \
+            release.meta["name"]:
         return None
     dest = stem.parent / f"{stem.name}_{old_version}"
     if dest.exists():
         raise SpaceError(f"{dest} already exists; move it before writing release {release.meta['version']}")
     dest.mkdir()
-    for f in [side, *[Path(o["path"]) for o in (old.get("output") or {}).values()]]:
+    for f in [side, *[stem.parent / Path(o["path"]).name for o in (old.get("output") or {}).values()]]:
         if f.exists():
             shutil.move(str(f), dest / f.name)
     return str(dest)

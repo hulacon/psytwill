@@ -9,6 +9,7 @@ release moves the earlier family aside instead of overwriting it.
 """
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -375,3 +376,29 @@ def test_relation_leak_guard_honours_the_fit_exclusion_list(tmp_path):
     assert out["exclude_ids_file"] == str(ex)
     with pytest.raises(SpaceError, match="a leak"):
         relation_leak_guard({**manifest, "exclude_ids_file": str(ex)}, {"001", "002"})
+
+
+def test_a_release_of_another_name_moves_the_family_aside(space, tmp_path):
+    rels = tmp_path / "other_releases"
+    sp = space["sp"]
+    assert main(["space", "release", "write", "--name", "baseline", "--version", "0.1.0", "--model-prefix", "pspace",
+                 "--blocks", str(sp / "V_t.json"), str(sp / "L_t.json"), "--relations", str(sp / "rel" / "VL_t.json"),
+                 "--data-root", str(space["tmp"]), "-o", str(rels)]) == 0
+    out = tmp_path / "named" / "psytwill_space"
+    assert main(_argv(space, out)) == 0
+    argv = _argv(space, out)
+    argv[argv.index("--release") + 1] = str(rels / "baseline_0.1.0.json")
+    assert main(argv) == 0
+    meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
+    assert meta["input"]["release_name"] == "baseline" and meta["input"]["archived_previous"]
+    assert (Path(meta["input"]["archived_previous"]) / "psytwill_space_chunks.csv").exists()
+
+
+def test_archiving_finds_tables_written_from_another_directory(space, tmp_path, monkeypatch):
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert main(_argv(space, Path("rel") / "psytwill_space")) == 0
+    monkeypatch.chdir(tmp_path / "sub")
+    assert main(_argv(space, Path("..") / "rel" / "psytwill_space", version="0.2.0")) == 0
+    old = tmp_path / "rel" / "psytwill_space_0.1.0"
+    assert (old / "psytwill_space.csv").exists() and (old / "psytwill_space_chunks.csv").exists()
