@@ -108,3 +108,53 @@ def test_mux_audio_decodes_same_named_files_separately(tmp_path, monkeypatch):
              for i, v in enumerate(("male", "female"))]
     media._mux_audio(tmp_path / "run", audio, run_end=2.0)
     assert sorted(decoded_from) == sorted(str(f) for f in files.values())
+
+
+@pytest.mark.parametrize("onset, n", [(1.5, 3 * 48000), (-0.5, 48000)])
+def test_mux_audio_clips_items_that_run_past_either_end(tmp_path, monkeypatch, onset, n):
+    """An item whose audio runs past run_end + 1 s, or starts before 0, is clipped."""
+    import subprocess
+    import sys
+    import types
+    from pathlib import Path
+
+    import numpy as np
+
+    from psytwill import media
+
+    written = {}
+
+    def fake_run(cmd, check):
+        Path(cmd[-1]).touch()
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def fake_read(path, dtype, always_2d):
+        return np.full((n, 2), 0.25, dtype=np.float32), media.AUDIO_SR
+
+    def fake_write(path, data, sr):
+        written["mix"] = data
+
+    monkeypatch.setitem(sys.modules, "soundfile",
+                        types.SimpleNamespace(read=fake_read, write=fake_write))
+    monkeypatch.setattr(media.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    audio = [{"sid": "w", "voice": None, "onset": onset, "dur": 0.5,
+              "file": tmp_path / "w.wav", "kind": "audio"}]
+    media._mux_audio(tmp_path / "run", audio, run_end=1.0)
+    mix = written["mix"]
+    assert len(mix) == 2 * media.AUDIO_SR
+    if onset < 0:  # the half second before 0 is dropped, the rest starts at 0
+        assert mix[0, 0] == 0.25 and mix[int(0.5 * media.AUDIO_SR), 0] == 0.0
+    else:
+        assert mix[-1, 0] == 0.25 and mix[0, 0] == 0.0
+
+
+def test_media_maps_keep_ids_that_look_like_missing_values(tmp_path):
+    tsv = tmp_path / "map.tsv"
+    tsv.write_text("stimulus_id\tfile\tvoice\nNA\ta.png\t\nnone\tb.mp3\tnova\n")
+    m = media_map_from_tsv(tsv)
+    assert set(m) == {("NA", None), ("none", "nova")}
+    reg = tmp_path / "reg"
+    reg.mkdir()
+    (reg / "twp1000.tsv").write_text("stimulus_id\taudio_file_nova\nnull\taudio/null.mp3\n")
+    assert set(media_map_from_registry(reg, tmp_path / "stimuli")) == {("null", "nova")}

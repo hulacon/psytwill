@@ -38,6 +38,10 @@ AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
 
 AUDIO_SR = 48000
 
+#: Missing-value spellings in a media map or registry table; pandas' default
+#: list would turn ids such as "NA" or "null" into missing values.
+_NA_VALUES = ["", "n/a"]
+
 
 def _need(what: str, hint: str) -> "Exception":
     return InputError(
@@ -49,7 +53,7 @@ def _need(what: str, hint: str) -> "Exception":
 def media_map_from_tsv(path: str | Path) -> dict[tuple[str, Optional[str]], Path]:
     """(stimulus_id, voice|None) -> media file, from a generic TSV."""
     p = Path(path)
-    df = pd.read_csv(p, sep="\t", dtype=str)
+    df = pd.read_csv(p, sep="\t", dtype=str, keep_default_na=False, na_values=_NA_VALUES)
     if not {"stimulus_id", "file"} <= set(df.columns):
         raise InputError(
             f"{p.name} is not a media map: needs columns stimulus_id, file "
@@ -78,7 +82,7 @@ def media_map_from_registry(
     root = Path(stimuli_root)
     out: dict[tuple[str, Optional[str]], Path] = {}
     for table in sorted(reg.glob("*.tsv")):
-        df = pd.read_csv(table, sep="\t", dtype=str)
+        df = pd.read_csv(table, sep="\t", dtype=str, keep_default_na=False, na_values=_NA_VALUES)
         if "stimulus_id" not in df.columns:
             continue
         set_dir = root / table.stem
@@ -213,6 +217,9 @@ def _mux_audio(run_dir: Path, audio: list[dict], run_end: float) -> None:
                                check=True)
             data, _ = sf.read(wav, dtype="float32", always_2d=True)
             start = int(r["onset"] * AUDIO_SR)
+            if start < 0:  # audio before the run's clock starts is not in the mix
+                data, start = data[-start:], 0
+            data = data[:max(0, len(mix) - start)]  # nor is audio past its end
             mix[start:start + len(data)] += data
         mix_wav = Path(td) / "mix.wav"
         sf.write(mix_wav, np.clip(mix, -1, 1), AUDIO_SR)
