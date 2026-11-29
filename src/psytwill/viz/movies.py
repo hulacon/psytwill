@@ -271,18 +271,16 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
         df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
                                                           ("model", "==", model)])
         if word_grain:
-            # the chunk/word rebase comes from every model's rows, as the
-            # lanes' does, so tokens this model drops (OOV) cannot move it
-            keys = pd.read_parquet(
-                path, columns=["stimulus_id", "chunk_idx", "word_idx"],
-                filters=[("stimulus_id", "in", list(slug_media))]).dropna()
+            # the chunk/word rebase comes from the lanes' rows, so tokens
+            # this model drops (OOV) cannot move it
+            keys = _film_keys(path, slug_media, ["chunk_idx", "word_idx"])
         for slug, media in slug_media.items():
             sub = df[df["stimulus_id"] == slug]
             if sub.empty:
                 continue
             if word_grain:
                 entry = _project_words(sub, modality, model, media,
-                                       keys[keys["stimulus_id"] == slug])
+                                       keys.get(slug))
             else:
                 entry = _project_times(sub, modality, model)
             if entry is not None:
@@ -291,6 +289,20 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
                       f"({len(entry['xy'])} points)")
         del df
     return out
+
+
+def _film_keys(path: Path, slugs, columns: list[str]) -> dict[str, pd.DataFrame]:
+    """Distinct ``columns`` per film over one table's scalar-feature rows —
+    the rows the lanes are built from (:func:`load_scalar_table`), so a
+    trajectory's chunk/word rebase and the lanes' share one reference."""
+    keep = scalar_features(path)
+    if not keep:
+        return {}
+    df = pd.read_parquet(path, columns=["stimulus_id", *columns],
+                         filters=[("stimulus_id", "in", list(slugs)),
+                                  ("feature", "in", keep)])
+    df = df.dropna().drop_duplicates()
+    return {slug: grp for slug, grp in df.groupby("stimulus_id", sort=False)}
 
 
 def discover_families(features_dir: Path) -> list[tuple[str, str, Path]]:
@@ -360,12 +372,22 @@ def compute_family_projections(features_dir: Path,
         shift = _stamp_shift(features_dir, stream, df["time"]) if grain == "time" else 0.0
         if shift:
             df["time"] = df["time"] + shift
+        if grain == "chunk":
+            # the film's first chunk comes from the battery table's rows (the
+            # lanes' reference), else from every model of the family — never
+            # one model's rows, which may lack it
+            battery = features_dir / f"movies_{stream}_features.parquet"
+            ref = (_film_keys(battery, slug_media, ["chunk_idx"])
+                   if battery.exists() else {})
+            chunk0 = {slug: int((ref[slug] if slug in ref else grp)["chunk_idx"].min())
+                      for slug, grp in df.groupby("stimulus_id", sort=False)}
         for model, mdf in df.groupby("model", sort=True):
             for slug, sub in mdf.groupby("stimulus_id", sort=True):
                 if grain == "time":
                     entry = _project_times(sub, modality, model)
                 else:
-                    entry = _project_chunks(sub, modality, model, slug_media[slug])
+                    entry = _project_chunks(sub, modality, model, slug_media[slug],
+                                            chunk0.get(slug))
                 if entry is None:
                     continue
                 entry["family"] = family
@@ -377,10 +399,13 @@ def compute_family_projections(features_dir: Path,
 
 
 def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
-                    media: dict) -> dict | None:
-    """Chunk-grain trajectory placed at each transcript chunk's midpoint."""
-    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int)
-                     - int(sub["chunk_idx"].min()))
+                    media: dict, chunk0: int | None = None) -> dict | None:
+    """Chunk-grain trajectory placed at each transcript chunk's midpoint.
+    ``chunk0`` is the film's first global chunk index (the rebase); without
+    it, this model's own first row is."""
+    if chunk0 is None:
+        chunk0 = int(sub["chunk_idx"].min())
+    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int) - chunk0)
     wide = sub.pivot_table(index="chunk_idx", columns="feature",
                            values="value", sort=True).dropna()
     mid = {c[2]: (c[0] + c[1]) / 2 for c in media["chunks"]}
@@ -408,8 +433,8 @@ def _project_words(sub: pd.DataFrame, modality: str, model: str,
                    media: dict, keys: pd.DataFrame | None = None) -> dict | None:
     """Word-grain trajectory, aligned to the payload's words like any
     word series (same corpus-global chunk/word rebase). ``keys`` holds the
-    film's ``chunk_idx``/``word_idx`` over every model of the table — the
-    rebase reference; without it, this model's own rows are."""
+    film's ``chunk_idx``/``word_idx`` over the lanes' rows of the table —
+    the rebase reference; without it, this model's own rows are."""
     ref = sub if keys is None or keys.empty else keys
     chunk0 = int(ref["chunk_idx"].min())
     ref = ref.assign(chunk_idx=ref["chunk_idx"].astype(int) - chunk0)

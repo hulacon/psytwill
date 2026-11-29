@@ -312,6 +312,30 @@ def test_family_trajectories_stamp_and_chunk_alignment(family_dir, films_three_c
     assert proj["fam_l"]["m"] == "text"
 
 
+@pytest.mark.parametrize("reference", ["battery", "family"])
+def test_family_chunk_trajectory_rebases_on_the_film_not_its_own_rows(
+        features_dir, films_three_chunks, reference):
+    # the family model has no row for the film's first chunk (100): its
+    # points must still sit on chunks 1-3, not slide back to 0-2
+    path = films_three_chunks / "film-a" / "transcribe_transcript.csv"
+    path.write_text(path.read_text() + "film-a,3,3.00,4.00,more,0.9\n")
+    fam = _family_rows("film-a", "fam_l", 3, 3, chunk0=101, modality="text")
+    if reference == "battery":   # the lanes' table names chunk 100
+        lane = _rows("film-a", "sentiment", "sentiment_score",
+                     [(None, float(i)) for i in range(4)], modality="text",
+                     chunk_idx=[100, 101, 102, 103])
+        pd.DataFrame(lane, columns=COLUMNS).to_parquet(
+            features_dir / "movies_transcript_chunks_features.parquet")
+    else:   # no battery table: another model of the family names it
+        fam += _family_rows("film-a", "fam_m", 3, 4, chunk0=100, modality="text")
+    pd.DataFrame(fam, columns=COLUMNS).to_parquet(
+        features_dir / "movies_fam_transcript_chunks_features.parquet")
+    media = {"film-a": M.film_media(films_three_chunks / "film-a")}
+    proj = {e["model"]: e for e in
+            M.compute_family_projections(features_dir, media)["film-a"]}
+    assert proj["fam_l"]["t"] == [1.4, 2.5, 3.5]
+
+
 def test_family_tables_never_become_lanes(family_dir, films_three_chunks):
     tables = M.load_tables(family_dir)
     assert not any("fam" in stem for stem in tables)
