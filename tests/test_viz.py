@@ -555,3 +555,14 @@ def test_word_projection_rebases_on_every_model_not_its_own_rows(features_dir, f
     # word 41 -> "there" (chunk 0, pos 1); word 42 -> the extra token, no
     # CSV word; word 43 -> "friend"; "hello" (word 40) has no point
     assert xy[0] is None and xy[1] is not None and xy[2] is not None
+
+
+def test_projection_reads_only_the_named_model(features_dir, films_dir):
+    media = {"film-a": M.film_media(films_dir / "film-a")}
+    before = M.compute_projections(features_dir, {"visual": "clip"}, media)["film-a"]
+    # a second model whose features happen to carry the clip_NNN names
+    path = features_dir / "movies_frames_features.parquet"
+    extra = _rows("film-a", "other", "clip_000", [(i * 0.5, float(i % 3)) for i in range(6)])
+    pd.concat([pd.read_parquet(path), pd.DataFrame(extra, columns=COLUMNS)]).to_parquet(path)
+    after = M.compute_projections(features_dir, {"visual": "clip"}, media)["film-a"]
+    assert after == before

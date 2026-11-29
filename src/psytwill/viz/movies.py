@@ -248,7 +248,8 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
             continue
         word_grain = stem == "movies_transcript_words"
         cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
-        df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims)])
+        df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
+                                                          ("model", "==", model)])
         if word_grain:
             # the chunk/word rebase comes from every model's rows, as the
             # lanes' does, so tokens this model drops (OOV) cannot move it
