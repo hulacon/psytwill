@@ -527,7 +527,9 @@ def test_group_bootstrap_r2_drops_nan_rows():
     ref = group_bootstrap_r2(y, pred, g, n_boot=200)
     yn, pn = np.vstack([y, [[np.nan, 0.0]]]), np.vstack([pred, [[0.0, 0.0]]])
     got = group_bootstrap_r2(yn, pn, np.append(g, 0), n_boot=200)
-    assert np.isfinite(got[0]) and np.isfinite(got[1])
+    # after the drop the rows are the clean input's, so the draws are too
+    assert got[0] == ref[0] and got[1] == ref[1]
+    assert np.array_equal(got[2], ref[2])
 
 
 @pytest.mark.parametrize("k", [0, -1])
@@ -552,3 +554,20 @@ def test_knn_indices_refuses_nan_rows():
     X[4] = np.nan
     with pytest.raises(SpaceError, match="NaN"):
         knn_indices(X, k=3)
+
+
+@pytest.mark.parametrize("which", ["participation_ratio", "split_half", "bootstrap"])
+def test_infinite_values_are_refused_not_dropped_or_zeroed(which):
+    from psytwill.compare import group_bootstrap_r2, participation_ratio, split_half_reliability
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(60, 3))
+    X[5, 1] = np.inf
+    g = np.repeat(np.arange(20), 3)
+    with pytest.raises(SpaceError, match="infinite"):
+        if which == "participation_ratio":
+            participation_ratio(X)
+        elif which == "split_half":
+            split_half_reliability(X, g)
+        else:
+            group_bootstrap_r2(X, np.zeros_like(X), g, n_boot=20)

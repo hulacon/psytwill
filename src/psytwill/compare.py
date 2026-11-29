@@ -78,6 +78,13 @@ def _as_2d(X, name: str) -> np.ndarray:
     return A
 
 
+def _refuse_inf(A: np.ndarray, name: str) -> None:
+    # NaN marks a missing row and is dropped; inf is a broken value, not a missing
+    # one, and would otherwise surface as a NaN read or a failed SVD
+    if np.isinf(A).any():
+        raise SpaceError(f"'{name}' has infinite values; fix or drop those rows first.")
+
+
 def _align(X, Y, groups=None) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int]:
     """Check row alignment, drop rows with NaN in either space."""
     A, B = _as_2d(X, "X"), _as_2d(Y, "Y")
@@ -136,6 +143,7 @@ def participation_ratio(X) -> float:
     # Drop NaN rows *before* centering: a column mean taken over a NaN is NaN,
     # which would propagate across the whole matrix and leave nothing to drop.
     A = A[~np.isnan(A).any(axis=1)]
+    _refuse_inf(A, "X")
     if A.shape[0] < 2:
         raise SpaceError("Participation ratio needs at least 2 rows.")
     A = _column_center(A)
@@ -282,8 +290,8 @@ def group_bootstrap_r2(y, pred, groups, *, n_boot: int = 2000, level: float = 0.
     refitting noise). Groups (e.g. films) are drawn with replacement, ``n``
     of ``n`` groups per resample, and R^2 = 1 - sum SSE / sum SST is
     recomputed with each resample's own column means, as ``r2_score``'s
-    variance-weighted form. Rows with a NaN in ``y`` or ``pred`` are dropped.
-    Returns ``(lo, hi, draws)``.
+    variance-weighted form. Rows with a NaN in ``y`` or ``pred`` are dropped;
+    an infinite value is refused. Returns ``(lo, hi, draws)``.
     """
     Y = _as_2d(y, "y").astype(float)
     P = _as_2d(pred, "pred").astype(float)
@@ -299,6 +307,8 @@ def group_bootstrap_r2(y, pred, groups, *, n_boot: int = 2000, level: float = 0.
     # NaN rows are dropped, not propagated (module docstring).
     finite = ~(np.isnan(Y).any(axis=1) | np.isnan(P).any(axis=1))
     Y, P, g = Y[finite], P[finite], g[finite]
+    _refuse_inf(Y, "y")
+    _refuse_inf(P, "pred")
     # Centre first: SST below is one-pass (SYY - SY^2 / N), which cancels
     # catastrophically on a large column offset. A common shift of y and pred
     # leaves every residual and every resample's SST unchanged.
@@ -369,7 +379,8 @@ def split_half_reliability(
 
     Groups with a single replicate cannot be split and are excluded rather than
     silently counted as perfectly reliable; the count is returned. Replicate
-    rows with a NaN are dropped first, so a group counts its finite replicates.
+    rows with a NaN are dropped first, so a group counts its finite replicates;
+    an infinite value is refused.
     """
     A = _as_2d(X, "X")
     g = np.asarray(groups)
@@ -382,6 +393,7 @@ def split_half_reliability(
     # would otherwise make its group's half-mean NaN and the reliability with it.
     finite = ~np.isnan(A).any(axis=1)
     A, g = A[finite], g[finite]
+    _refuse_inf(A, "X")
     order = {lab: i for i, lab in enumerate(pd.unique(g))}
     members = {lab: np.flatnonzero(g == lab) for lab in order}
     singletons = [lab for lab, idx in members.items() if len(idx) < 2]
