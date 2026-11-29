@@ -284,3 +284,15 @@ class TestBatteryGates:
     def test_a_cycle_is_refused(self):
         with pytest.raises(BatteryError, match="cycle"):
             _gate_order({"x": Gate("x", "d", implies=("y",)), "y": Gate("y", "d", implies=("x",))})
+
+
+def test_k_prime_at_k_zero_is_json_safe_and_negative_k_is_refused():
+    rng = np.random.default_rng(3)
+    Z = rng.normal(size=(200, 3))
+    sp = {"a": _member("a", rng, Z, 6), "b": _member("b", rng, Z, 5)}
+    bm = fit_block_map(sp, ["a", "b"], np.arange(200))
+    kp = k_prime(bm, ["a"], k=0)
+    assert kp["k_prime_exists"] == 0 and kp["cond_at_k"] is None
+    json.dumps(kp, allow_nan=False)
+    with pytest.raises(SpaceError, match="k"):
+        k_prime(bm, ["a"], k=-1)

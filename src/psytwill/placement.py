@@ -175,6 +175,8 @@ def k_prime(bm, present: Sequence[str], k: int | None = None, *, cond_max: float
     (the largest at which also cond <= ``cond_max``), the cond at each, and
     cond at the block's k (None where the solve does not exist there).
     """
+    if k is not None and int(k) < 0:
+        raise SpaceError(f"k {k} must be >= 0")
     k = bm.k_max if k is None else min(int(k), bm.k_max)
     present = [m for m in bm.members if m in set(present)]
     rank_sum = int(sum(int(bm.whiteners[m].rank) for m in present))
@@ -189,7 +191,7 @@ def k_prime(bm, present: Sequence[str], k: int | None = None, *, cond_max: float
     hi = min(k, rank_sum)
     k_exists = _largest(lambda j: cond_at(j) < 1.0 / EXISTS_REL_TOL, hi)
     k_stable = _largest(lambda j: cond_at(j) <= cond_max, k_exists)
-    at_k = cond_at(k) if k <= k_exists else None
+    at_k = cond_at(k) if 0 < k <= k_exists else None
     return {"rank_sum": rank_sum, "k": int(k), "k_prime_exists": int(k_exists),
             "k_prime_stable": int(k_stable),
             "cond_at_k_prime_exists": cond_at(k_exists) if k_exists else None,
