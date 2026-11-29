@@ -5,8 +5,13 @@ members it has (:meth:`psytwill.space.BlockMap.scores_from_concat`). Two
 questions decide how many block coordinates such a row can carry:
 
 - **existence**: the solve is determined at k when the present members'
-  whitened ranks sum to at least k (and V[present, :k] has full column rank);
-- **stability**: the solve amplifies the members' error by cond(V[present, :k]).
+  whitened ranks sum to at least k and the smallest singular value of
+  V[present, :k] exceeds :data:`EXISTS_TOL`;
+- **stability**: the solve amplifies the members' error by up to
+  ``cond = max(s_max / s_min, 1 / s_min)`` over the singular values of
+  V[present, :k]. V has orthonormal columns, so s_max <= 1 and the gate is
+  absolute: a one-column or uniformly small slice has s_max / s_min ~1 but
+  amplifies by 1 / s_min.
   MEASURED on the scoping effort's A curve (2026-11-25), masked placement kept
   >= .80 of the complete-row truth up to cond ~2.3 and fell apart beyond it;
   at 0.2.1's A k of 64 cond was ~50.
@@ -34,9 +39,11 @@ Two things need the fit's rows and are written by ``fit_block``:
   A pattern that is no declared class (a `missing` null, or a row breaking a
   declared implication) is listed with its own k'.
 
-``cond(V[present, :k])`` is non-decreasing in k (adding a column never raises
-the smallest singular value or lowers the largest), so each k' is found by
-bisection.
+While V[present, :j] is tall, adding a column never raises its smallest
+singular value or lowers its largest (interlacing), so s_min is
+non-increasing and both terms of cond are non-decreasing in j: existence and
+stability each hold up to some j and fail beyond, and each k' is found
+exactly by bisection.
 """
 
 from __future__ import annotations
@@ -54,9 +61,10 @@ PLACEMENT_RULE = "psytwill-space 0.3.0 rule 5.4"
 #: rule 5.4's c, frozen from the scoping effort's A masked-agreement curve
 #: (2026-11-25: agreement >= .80 at cond 1.85 / 2.27, failed at 2.34 / 2.59)
 STABLE_COND_MAX = 2.3
-#: the smallest singular value, relative to the largest, below which the
-#: least-squares solve does not exist (as in ``BlockMap.scores_from_concat``)
-EXISTS_REL_TOL = 1e-8
+#: the smallest singular value of V[present, :k] at or below which the
+#: least-squares solve does not exist (as in ``BlockMap.scores_from_concat``);
+#: absolute, since V's orthonormal columns bound every singular value by 1
+EXISTS_TOL = 1e-8
 #: more gates than this would enumerate too many classes to read
 MAX_GATES = 12
 
@@ -151,11 +159,16 @@ def _column_mask(bm, present: Sequence[str]) -> np.ndarray:
     return np.asarray(mask, dtype=bool)
 
 
+def _sv_min(Vp: np.ndarray) -> float:
+    return float(np.linalg.svd(Vp, compute_uv=False)[-1]) if Vp.size else 0.0
+
+
 def _cond(Vp: np.ndarray) -> float:
+    """Rule 5.4's cond: ``max(s_max / s_min, 1 / s_min)``, the solve's error amplification."""
     if Vp.size == 0:
         return math.inf
     sv = np.linalg.svd(Vp, compute_uv=False)
-    return float(sv[0] / sv[-1]) if sv[-1] > 0 else math.inf
+    return float(max(sv[0], 1.0) / sv[-1]) if sv[-1] > 0 else math.inf
 
 
 def _largest(pred, hi: int) -> int:
@@ -176,9 +189,10 @@ def k_prime(bm, present: Sequence[str], k: int | None = None, *, cond_max: float
     """Rule 5.4 for one presence pattern on block map ``bm`` cut at ``k`` (default: its k_max).
 
     Returns the present members' whitened rank sum, ``k_prime_exists`` (the
-    largest k at which least squares on them is determined), ``k_prime_stable``
-    (the largest at which also cond <= ``cond_max``), the cond at each, and
-    cond at the block's k (None where the solve does not exist there).
+    largest k at which least squares on them is determined: s_min > :data:`EXISTS_TOL`),
+    ``k_prime_stable`` (the largest at which also cond <= ``cond_max``, cond =
+    ``max(s_max / s_min, 1 / s_min)``), the cond at each, and cond at the
+    block's k (None where the solve does not exist there).
     """
     if k is not None and int(k) < 0:
         raise SpaceError(f"k {k} must be >= 0")
@@ -187,14 +201,20 @@ def k_prime(bm, present: Sequence[str], k: int | None = None, *, cond_max: float
     rank_sum = int(sum(int(bm.whiteners[m].rank) for m in present))
     Vp = np.asarray(bm.block_components[:k], dtype=float).T[_column_mask(bm, present)]
     conds: dict[int, float] = {}
+    sv_mins: dict[int, float] = {}
 
     def cond_at(j: int) -> float:
         if j not in conds:
             conds[j] = _cond(Vp[:, :j])
         return conds[j]
 
+    def exists_at(j: int) -> bool:
+        if j not in sv_mins:
+            sv_mins[j] = _sv_min(Vp[:, :j])
+        return sv_mins[j] > EXISTS_TOL
+
     hi = min(k, rank_sum)
-    k_exists = _largest(lambda j: cond_at(j) < 1.0 / EXISTS_REL_TOL, hi)
+    k_exists = _largest(exists_at, hi)
     k_stable = _largest(lambda j: cond_at(j) <= cond_max, k_exists)
     at_k = cond_at(k) if 0 < k <= k_exists else None
     return {"rank_sum": rank_sum, "k": int(k), "k_prime_exists": int(k_exists),

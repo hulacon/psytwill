@@ -61,6 +61,7 @@ from psytwill.exceptions import SpaceError
 from psytwill.labels import (BOOKKEEPING, WINDOW_TOKENS, admits, circular_with, needs_windows, parse_select,
                              resolve, select_text)
 from psytwill.linalg import thin_svd
+from psytwill.placement import EXISTS_TOL as PLACEMENT_EXISTS_TOL
 from psytwill.store import SpaceMatrix, align_spaces
 
 DEFAULT_K_SCHEDULE: tuple[int, ...] = (8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256)
@@ -293,8 +294,9 @@ def split_members(models: Sequence[str]) -> list[str]:
 # 1.24: `placement` (psytwill-space 0.3.0 rule 5.4, :mod:`psytwill.placement`):
 # the gates and each member's gates (battery 0.5, or given), and per gate class
 # its present / absent members, rank sum, `k_prime_exists`, `k_prime_stable`
-# (cond(V[present, :k]) <= `cond_max`) and the conds; under variance kept,
-# `keeps` ({member: worst var kept at the class's k'}). `census`: the fit rows
+# (cond(V[present, :k]) <= `cond_max`, cond = max(s_max / s_min, 1 / s_min);
+# 1.24 manifests from psytwill <= 0.81 read s_max / s_min, and existence
+# relative to s_max) and the conds; under variance kept, `keeps` ({member: worst var kept at the class's k'}). `census`: the fit rows
 # per class, pooled and per corpus, and every undeclared presence pattern with
 # its own k'. Older manifests lack it; `placement_contract(fit.map, fit.k)`
 # recomputes the data-free part.
@@ -601,8 +603,8 @@ class BlockMap:
                 continue
             Vp = V[pat]
             sv = np.linalg.svd(Vp, compute_uv=False) if Vp.size else np.zeros(0)
-            if sv.size < k or sv[-1] <= sv[0] * 1e-8:
-                continue  # the present members cannot place this row at k
+            if sv.size < k or sv[-1] <= PLACEMENT_EXISTS_TOL:
+                continue  # the present members cannot place this row at k (absolute: V's columns are orthonormal)
             S[rows] = np.linalg.lstsq(Vp, Wc[np.ix_(rows, pat)].T, rcond=None)[0].T
         return S
 
