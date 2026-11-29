@@ -566,3 +566,32 @@ def test_projection_reads_only_the_named_model(features_dir, films_dir):
     pd.concat([pd.read_parquet(path), pd.DataFrame(extra, columns=COLUMNS)]).to_parquet(path)
     after = M.compute_projections(features_dir, {"visual": "clip"}, media)["film-a"]
     assert after == before
+
+
+def test_non_finite_values_and_times_never_reach_the_strict_payload(tmp_path):
+    feats = tmp_path / "feats"
+    feats.mkdir()
+    audio = _rows("film-a", "loudness", "loudness_db",
+                  [(0.25, -20.0), (0.75, float("-inf")), (1.25, -18.0),
+                   (float("nan"), -17.0), (1.75, float("inf"))], modality="audio")
+    pd.DataFrame(audio, columns=COLUMNS).to_parquet(
+        feats / "movies_audio_frames_features.parquet")
+    words = _rows("film-a", "surprise", "surprise_bits",
+                  [(None, 1.0), (None, float("inf")), (None, 3.0)],
+                  modality="text", chunk_idx=[0, 0, 1], word_idx=[0, 1, 2])
+    pd.DataFrame(words, columns=COLUMNS).to_parquet(
+        feats / "movies_transcript_words_features.parquet")
+    film = tmp_path / "movies" / "film-a"
+    film.mkdir(parents=True)
+    (film / "transcribe_transcript_words.csv").write_text(
+        "stimulus_id,chunk_idx,word_idx,word,onset,offset\n"
+        "film-a,0,0,hello,0.10,0.50\n"
+        "film-a,0,1,there,,\n"
+        "film-a,1,0,friend,1.20,1.60\n")
+    with pytest.warns(UserWarning, match="non-finite"):
+        p = M.film_payload("film-a", M.load_tables(feats), tmp_path / "movies")
+    body = json.loads(re.search(r"= (\{.*\});", M.payload_js(p), re.S).group(1))
+    loud = next(s for s in body["series"] if s["f"] == "loudness_db")
+    assert loud["align"] == "times"
+    assert loud["t"] == [0.25, 1.25] and loud["v"] == [-20.0, -18.0]
+    assert [w[4] for w in body["media"]["words"]] == ["hello", "friend"]

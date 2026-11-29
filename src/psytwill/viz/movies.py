@@ -141,15 +141,27 @@ def film_slugs(tables: dict[str, pd.DataFrame]) -> list[str]:
     return sorted(slugs)
 
 
-def _series_from_times(sub: pd.DataFrame, modality: str) -> list[dict]:
-    """Time-aligned series dicts for one film from one table."""
+def _series_from_times(sub: pd.DataFrame, modality: str,
+                       dropped: dict[str, int] | None = None) -> list[dict]:
+    """Time-aligned series dicts for one film from one table.
+
+    Rows with a missing value are absent; rows with a non-finite value or
+    time (``±inf`` loudness of digital silence, a ``NaN`` time) cannot be
+    placed or drawn, are left out too, and are counted in ``dropped``.
+    """
     out = []
     for (model, feature), grp in sub.groupby(["model", "feature"], sort=True):
-        grp = grp.dropna(subset=["value"]).sort_values("time")
-        if grp.empty:
-            continue
+        grp = grp.dropna(subset=["value"])
         t = grp["time"].to_numpy(dtype=float)
-        v = [_round5(x) for x in grp["value"].to_numpy(dtype=float)]
+        vals = grp["value"].to_numpy(dtype=float)
+        ok = np.isfinite(t) & np.isfinite(vals)
+        if dropped is not None:
+            dropped["values"] += int((~ok).sum())
+        order = np.argsort(t[ok], kind="stable")
+        t, vals = t[ok][order], vals[ok][order]
+        if not t.size:
+            continue
+        v = [_round5(x) for x in vals]
         entry = {"m": modality, "model": model, "f": feature}
         dt = np.diff(t)
         if len(t) > 2 and dt.size and np.ptp(dt) < GRID_TOLERANCE:
@@ -163,7 +175,8 @@ def _series_from_times(sub: pd.DataFrame, modality: str) -> list[dict]:
 def _series_from_index(sub: pd.DataFrame, modality: str, grain: str,
                        index: dict[tuple[int, int], int] | dict[int, int],
                        n: int,
-                       chunk_base: dict[int, int] | None = None) -> list[dict]:
+                       chunk_base: dict[int, int] | None = None,
+                       dropped: dict[str, int] | None = None) -> list[dict]:
     """Index-aligned series (values in words/chunks order, null where absent).
 
     Word-grain rows carry word2psy's *global* running ``word_idx`` over its
@@ -189,6 +202,10 @@ def _series_from_index(sub: pd.DataFrame, modality: str, grain: str,
         else:
             keys = grp["chunk_idx"].astype(int)
         for key, value in zip(keys, grp["value"].to_numpy(dtype=float)):
+            if not np.isfinite(value):   # cannot be drawn; counted, left null
+                if dropped is not None:
+                    dropped["values"] += 1
+                continue
             pos = index.get(key)
             if pos is not None:
                 v[pos] = _round5(value)
@@ -198,10 +215,13 @@ def _series_from_index(sub: pd.DataFrame, modality: str, grain: str,
     return out
 
 
-def _captions(sub: pd.DataFrame) -> list[list]:
+def _captions(sub: pd.DataFrame, dropped: dict[str, int] | None = None) -> list[list]:
     """[[time, text], ...] change-points from the per-frame caption model."""
     cap = sub[(sub["model"] == CAPTION_MODEL) & sub["value_str"].notna()]
-    cap = cap.sort_values("time")
+    timed = np.isfinite(cap["time"].to_numpy(dtype=float))
+    if dropped is not None:
+        dropped["values"] += int((~timed).sum())
+    cap = cap[timed].sort_values("time")
     out: list[list] = []
     for t, text in zip(cap["time"], cap["value_str"]):
         if not out or out[-1][1] != text:
@@ -441,6 +461,17 @@ def _read_csv(path: Path, required: list[str]) -> pd.DataFrame | None:
     return df
 
 
+def _timed(df: pd.DataFrame | None, dropped: list[int]) -> pd.DataFrame | None:
+    """Rows with finite onset and offset; the rest cannot sit on the
+    timeline (and the payload is strict JSON), so they are counted out."""
+    if df is None:
+        return None
+    ok = (np.isfinite(df["onset"].to_numpy(dtype=float))
+          & np.isfinite(df["offset"].to_numpy(dtype=float)))
+    dropped[0] += int((~ok).sum())
+    return df[ok]
+
+
 def film_media(film_dir: Path) -> dict:
     """Frames, audio, transcript words/chunks and speaker turns for one film.
 
@@ -466,8 +497,10 @@ def film_media(film_dir: Path) -> dict:
     if (film_dir / "audio.m4a").exists():
         media["audio"] = f"{slug}/audio.m4a"
 
-    words_df = _read_csv(film_dir / "transcribe_transcript_words.csv",
-                         ["word", "onset", "offset", "chunk_idx", "word_idx"])
+    untimed = [0]
+    words_df = _timed(_read_csv(film_dir / "transcribe_transcript_words.csv",
+                                ["word", "onset", "offset", "chunk_idx", "word_idx"]),
+                      untimed)
     words: list[list] = []
     if words_df is not None:
         for r in words_df.itertuples():
@@ -475,8 +508,9 @@ def film_media(film_dir: Path) -> dict:
                           int(r.chunk_idx), int(r.word_idx), str(r.word)])
     media["words"] = words
 
-    chunks_df = _read_csv(film_dir / "transcribe_transcript.csv",
-                          ["onset", "offset", "chunk_idx", "transcribe_text"])
+    chunks_df = _timed(_read_csv(film_dir / "transcribe_transcript.csv",
+                                 ["onset", "offset", "chunk_idx", "transcribe_text"]),
+                       untimed)
     chunks: list[list] = []
     if chunks_df is not None:
         for r in chunks_df.itertuples():
@@ -484,14 +518,17 @@ def film_media(film_dir: Path) -> dict:
                            int(r.chunk_idx), str(r.transcribe_text)])
     media["chunks"] = chunks
 
-    spk_df = _read_csv(film_dir / "diarize_speakers.csv",
-                       ["speaker", "onset", "offset"])
+    spk_df = _timed(_read_csv(film_dir / "diarize_speakers.csv",
+                              ["speaker", "onset", "offset"]), untimed)
     speakers: list[list] = []
     if spk_df is not None:
         for r in spk_df.itertuples():
             speakers.append([_round5(float(r.onset)), _round5(float(r.offset)),
                              str(r.speaker)])
     media["speakers"] = speakers
+    if untimed[0]:
+        warnings.warn(f"{slug}: {untimed[0]} transcript/speaker row(s) with a "
+                      "non-finite onset or offset left out of the viewer")
     return media
 
 
@@ -513,6 +550,7 @@ def film_payload(slug: str, tables: dict[str, pd.DataFrame],
 
     series: list[dict] = []
     captions: list[list] = []
+    dropped = {"values": 0}
     for stem, (modality, grain) in TABLES.items():
         df = tables.get(stem)
         if df is None or df.empty:
@@ -521,10 +559,10 @@ def film_payload(slug: str, tables: dict[str, pd.DataFrame],
         if sub.empty:
             continue
         if stem == "movies_frames":
-            captions = _captions(sub)
+            captions = _captions(sub, dropped)
             sub = sub[sub["model"] != CAPTION_MODEL]
         if grain == "time":
-            series.extend(_series_from_times(sub, modality))
+            series.extend(_series_from_times(sub, modality, dropped))
             continue
         # word2psy numbers chunks GLOBALLY over the whole concatenated
         # transcript corpus (film N's first chunk is not 0), while the
@@ -539,10 +577,14 @@ def film_payload(slug: str, tables: dict[str, pd.DataFrame],
                           .min().astype(int).to_dict())
             series.extend(_series_from_index(sub, modality, "word",
                                              word_index, len(media["words"]),
-                                             chunk_base))
+                                             chunk_base, dropped))
         else:
             series.extend(_series_from_index(sub, modality, "chunk",
-                                             chunk_index, len(media["chunks"])))
+                                             chunk_index, len(media["chunks"]),
+                                             dropped=dropped))
+    if dropped["values"]:
+        warnings.warn(f"{slug}: {dropped['values']} feature row(s) with a "
+                      "non-finite value or time left out of the viewer")
 
     duration = 0.0
     for entry in series:
