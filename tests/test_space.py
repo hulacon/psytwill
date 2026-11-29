@@ -1544,3 +1544,20 @@ def test_ridge_record_reads_the_walked_k_when_the_final_map_has_fewer_directions
         assert len(pm["r2_per_fold"]) == 3
         assert pm["passed_all_folds"]
 
+
+def test_unweighted_whitener_survives_a_gesdd_failure(members, monkeypatch):
+    # a gesdd non-convergence is retried with gesvd by thin_svd; nothing in the
+    # unweighted whitener may run a bare SVD ahead of it
+    sp, _ = members
+    real = np.linalg.svd
+
+    def failing(M, *a, **kw):
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    monkeypatch.setattr(np.linalg, "svd", failing)
+    with pytest.warns(RuntimeWarning, match="gesvd"):
+        w = fit_whitener(sp["b"], sp["b"].X)
+    monkeypatch.setattr(np.linalg, "svd", real)
+    ref = fit_whitener(sp["b"], sp["b"].X)
+    assert w.rank == ref.rank
+    assert w.participation_ratio == pytest.approx(ref.participation_ratio, rel=1e-10)

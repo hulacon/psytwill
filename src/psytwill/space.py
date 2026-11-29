@@ -55,7 +55,6 @@ from psytwill.compare import (
     DEFAULT_ALPHAS,
     DEFAULT_K,
     neighbor_overlap_null,
-    participation_ratio,
     ridge_predictivity,
 )
 from psytwill.exceptions import SpaceError
@@ -433,9 +432,11 @@ def fit_whitener(space: SpaceMatrix, X: np.ndarray, *, rank: int | None = None,
         std = np.nanstd(X, axis=0)
         std = np.where(std > 0, std, 1.0)  # constant columns pass through as zeros
         Z = (X - mean) / std
-        pr = float(participation_ratio(Z))
-        # eigendecomposition of the covariance via SVD of Z
+        # eigendecomposition of the covariance via SVD of Z; PR from the same
+        # singular values (one SVD, through thin_svd's gesvd fallback)
         _, s, vt = thin_svd(Z)
+        lam = s ** 2
+        pr = float(lam.sum() ** 2 / (lam ** 2).sum()) if lam.sum() > 0 else 0.0
     else:
         w = _normalized_weights(weights, X.shape[0])
         mean = (w[:, None] * X).sum(axis=0) / w.sum()
