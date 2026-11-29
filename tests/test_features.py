@@ -672,3 +672,45 @@ def test_a_table_of_a_newer_schema_major_is_refused(tmp_path, reader):
     side.write_text(json.dumps(meta))
     with pytest.raises(InputError, match="schema_version"):
         getattr(features, reader)(out)
+
+
+def test_csv_key_columns_round_trip_and_values_keep_six_digits(tmp_path):
+    """Keys past 6 significant digits stay distinct; values stay %.6g."""
+    times = [1000.125, 100000.0, 100000.5, 12345.678901]
+    df = pd.DataFrame({
+        "stimulus_id": ["movie"] * 4,
+        "time": times,
+        "onset": [t - 0.25 for t in times],
+        "offset": [t + 1234.5678901 for t in times],
+        **{f"ebind_audio_{i:04d}": [1.0 / 3, 2.0 / 3, 1234567.89, 0.5]
+           for i in range(2)},
+    })
+    sidecar = {
+        "schema_version": "1.0", "extractor": "aud2psy",
+        "extractor_version": "0.13.1",
+        "models": {"ebind_audio": {"checkpoint": "encord-team/ebind-full"}},
+    }
+    path = _write(tmp_path / "long_movie.csv", df, sidecar)
+    out = tmp_path / "features.csv"
+    build_features([path], out)
+
+    # The reference is the key the build checked for uniqueness in memory.
+    from psytwill.features import MODALITY_MAP, _coerce, _melt_input
+    held = _coerce(_melt_input(path, MODALITY_MAP)[0])
+    held = held[held["feature"] == "ebind_audio_0000"]
+    text = pd.read_csv(out, dtype=str, keep_default_na=False)
+    for col in ("time", "onset", "offset"):
+        written = text[text["feature"] == "ebind_audio_0000"][col].map(float).tolist()
+        assert written == held[col].tolist()        # exact, not merely close
+    table = pd.read_csv(out)
+    assert not table.duplicated(subset=KEY_COLUMNS).any()
+    # Value columns are unchanged: six significant digits, as before.
+    vals = text[text["feature"] == "ebind_audio_0000"]["value"].tolist()
+    assert vals == ["0.333333", "0.666667", "1.23457e+06", "0.5"]
+
+
+def test_csv_null_keys_stay_empty(tmp_path):
+    out = tmp_path / "features.csv"
+    build_features([image_fixture(tmp_path)], out)
+    text = pd.read_csv(out, dtype=str, keep_default_na=False)
+    assert (text[["time", "onset", "offset"]] == "").all().all()

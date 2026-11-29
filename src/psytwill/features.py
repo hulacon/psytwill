@@ -16,7 +16,9 @@ The table carries its own ``schema_version`` (FEATURES_SCHEMA_VERSION),
 independent of the §4.1 extractor-sidecar schema the inputs declare.
 Output format follows the output suffix: ``.parquet`` (preferred — §4.1's
 CSV-only rule binds extractors, not this aggregate surface) or ``.csv``.
-A ``<stem>.meta.json`` sidecar is always written alongside.
+A CSV writes its key columns at full round-trip precision, so keys read
+back exactly, and ``value`` at ``%.6g``. A ``<stem>.meta.json`` sidecar is
+always written alongside.
 """
 
 from __future__ import annotations
@@ -701,6 +703,21 @@ def _coerce(long: pd.DataFrame) -> pd.DataFrame:
     return long[OUTPUT_COLUMNS].astype(OUTPUT_DTYPES)
 
 
+# CSV output: key columns are written at full round-trip precision (Python
+# repr, the shortest text that reads back as the same float), so a key never
+# rounds into another key or off its grid; value columns keep %.6g.
+CSV_VALUE_FORMAT = "%.6g"
+
+
+def _csv_keys_exact(table: pd.DataFrame) -> pd.DataFrame:
+    """``table`` with its float key columns as repr text (null stays empty)."""
+    out = table.copy()
+    for col in KEY_COLUMNS:
+        if pd.api.types.is_float_dtype(out[col]):
+            out[col] = [None if pd.isna(v) else repr(float(v)) for v in out[col]]
+    return out
+
+
 def build_features(
     inputs: list[str | Path],
     output: str | Path,
@@ -715,7 +732,9 @@ def build_features(
         sidecar-less inputs are legacy: warned, null provenance).
     output : path
         Output table; ``.parquet`` or ``.csv`` decides the format.
-        ``<stem>.meta.json`` is written alongside.
+        ``<stem>.meta.json`` is written alongside. A CSV writes its key
+        columns (``time``, ``onset``, ``offset``) at full round-trip
+        precision and ``value`` at ``%.6g``.
     modality_map : dict or None
         Extractor-package -> modality overrides, merged over the default
         {viz2psy: visual, aud2psy: audio, word2psy: text}.
@@ -794,8 +813,8 @@ def build_features(
                 writer.write_table(batch)
                 del batch
             else:
-                table.to_csv(
-                    partial, index=False, float_format="%.6g",
+                _csv_keys_exact(table).to_csv(
+                    partial, index=False, float_format=CSV_VALUE_FORMAT,
                     mode="a" if wrote_csv_header else "w",
                     header=not wrote_csv_header,
                 )
