@@ -17,7 +17,9 @@ from psytwill.spaces import SpaceConfig
 def _space_entry(space: SpaceConfig) -> dict[str, Any]:
     entry: dict[str, Any] = {"kind": space.kind, "n_dims": space.n_dims}
     if space.kind == "embedding":
-        entry["pattern"] = f"{space.name}_{{NNN}}"
+        # one N per index digit, as the producers write it (ebind_{NNNN})
+        width = len(space.columns[0]) - len(space.name) - 1
+        entry["pattern"] = f"{space.name}_{{{'N' * width}}}"
         entry["range"] = [0, space.n_dims - 1]
     else:
         entry["columns"] = list(space.columns)
@@ -52,6 +54,7 @@ def build_metadata(
             "file": matrix_files[r.key],
             "metric": r.metric,
             "form": r.form,
+            "column_zscore": r.column_zscore,
             "shape": [int(r.frame.shape[0]), int(r.frame.shape[1])],
             "space": _space_entry(r.space_a) | {"name": r.space_a.name},
         }

@@ -218,3 +218,13 @@ class TestMatchSpaces:
         a = detect_spaces(_cols(("minilm", 3)))
         b = detect_spaces(_cols(("gist", 3)))
         assert match_spaces(a, b) == []
+
+
+def test_profiles_exclude_provenance_counts():
+    # word2psy names its pooling count {prefix}_n_pooled: attributed to the
+    # model, but a bookkeeping column, never a profile dimension.
+    cols = ["emotion_joy", "emotion_fear", "emotion_n_pooled",
+            "sentiment_negative", "sentiment_positive", "sentiment_n_pooled"]
+    spaces = detect_profile_spaces(cols)
+    assert spaces["emotion"].columns == ["emotion_joy", "emotion_fear"]
+    assert spaces["sentiment"].columns == ["sentiment_negative", "sentiment_positive"]

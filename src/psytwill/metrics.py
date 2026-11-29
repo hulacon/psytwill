@@ -35,7 +35,12 @@ def cosine(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
 
 
 def _center_rows(X: np.ndarray) -> np.ndarray:
-    return X - np.mean(X, axis=1, keepdims=True)
+    C = X - np.mean(X, axis=1, keepdims=True)
+    # A constant row centres to exactly zero only when its value is exact in
+    # binary; [0.1, 0.1, 0.1] leaves a uniform ~1e-17 residue, which the
+    # normalisation would turn into a unit vector (r = +-1, not 0).
+    C[np.all(X == X[:, :1], axis=1) & np.isfinite(X[:, :1]).all(axis=1)] = 0.0  # inf == inf: keep it NaN
+    return C
 
 
 def correlation(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
@@ -54,13 +59,29 @@ def spearman(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
 
 
 def euclidean(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    """Euclidean distance (a distance, not a similarity — see form)."""
+    """Euclidean distance (a distance, not a similarity — see form).
+
+    The expansion ``|x|^2 + |y|^2 - 2 x.y`` cancels catastrophically far from
+    the origin (d(x, x) ~ 1e-4 at an offset of 1000), so both sides are first
+    shifted by one shared centre, which leaves every distance unchanged. A
+    self matrix (``Y is X``) gets an exact zero diagonal on its finite rows.
+    """
+    same = Y is X
+    both = X if same else np.vstack([X, Y])
+    finite = np.isfinite(both).all(axis=1)
+    centre = both[finite].mean(axis=0) if finite.any() else 0.0
+    Xc = X - centre
+    Yc = Xc if same else Y - centre
     sq = (
-        (X**2).sum(axis=1)[:, None]
-        + (Y**2).sum(axis=1)[None, :]
-        - 2.0 * (X @ Y.T)
+        (Xc**2).sum(axis=1)[:, None]
+        + (Yc**2).sum(axis=1)[None, :]
+        - 2.0 * (Xc @ Yc.T)
     )
-    return np.sqrt(np.clip(sq, 0.0, None))
+    D = np.sqrt(np.clip(sq, 0.0, None))
+    if same:
+        idx = np.flatnonzero(finite)
+        D[idx, idx] = 0.0
+    return D
 
 
 @dataclass

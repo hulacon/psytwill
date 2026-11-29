@@ -80,6 +80,10 @@ class SpaceConfig:
     default_metric: str
     source: Literal["detected", "registry"]
     description: str = ""
+    # A profile whose columns share one unit (a probability profile). Its
+    # raw shape is compared by correlation/spearman; every other profile is
+    # z-scored per column first (see matrices.compute_matrix).
+    homogeneous: bool = False
 
     @property
     def n_dims(self) -> int:
@@ -175,6 +179,13 @@ PROFILE_REGISTRY: dict[str, tuple[list[str], str]] = {
     ),
 }
 
+# Profiles whose columns share one unit: probabilities (sentiment's softmax,
+# emotion's per-label sigmoids). Correlation/spearman compare their raw
+# shape; z-scoring would up-weight rare categories. Every other profile
+# mixes units and is z-scored per column before every metric. A new
+# profile is heterogeneous unless it is listed here.
+HOMOGENEOUS_PROFILES = frozenset({"emotion", "sentiment"})
+
 DEFAULT_METRICS = {"embedding": "cosine", "profile": "correlation"}
 
 
@@ -209,8 +220,15 @@ def detect_embedding_spaces(columns: Iterable[str]) -> dict[str, SpaceConfig]:
 
 
 def detect_profile_spaces(columns: Iterable[str]) -> dict[str, SpaceConfig]:
-    """Tier 2: match the named-profile registry against columns."""
-    columns = list(columns)
+    """Tier 2: match the named-profile registry against columns.
+
+    Reserved columns and prefixed provenance columns (``emotion_n_pooled``)
+    match a wildcard by name but are not dimensions, so they are left out.
+    """
+    from psytwill.store import RESERVED_FEATURE_SUFFIXES
+
+    columns = [c for c in columns
+               if c not in INDEX_COLUMNS and not c.endswith(RESERVED_FEATURE_SUFFIXES)]
     spaces = {}
     for name, (patterns, description) in PROFILE_REGISTRY.items():
         matched: list[str] = []
@@ -226,6 +244,7 @@ def detect_profile_spaces(columns: Iterable[str]) -> dict[str, SpaceConfig]:
                 default_metric=DEFAULT_METRICS["profile"],
                 source="registry",
                 description=description,
+                homogeneous=name in HOMOGENEOUS_PROFILES,
             )
     return spaces
 
