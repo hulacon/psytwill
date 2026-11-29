@@ -72,11 +72,19 @@ def _interval_index(path: Path) -> pd.DataFrame:
     iv = _read(path, [*INTERVAL_KEY, "onset", "offset"])
     for c in INTERVAL_KEY:
         iv[c] = iv[c].astype(str) if c == "stimulus_id" else iv[c]
-    iv = iv.drop_duplicates(subset=list(INTERVAL_KEY)).reset_index(drop=True)
+    iv = iv.drop_duplicates(subset=[*INTERVAL_KEY, "onset", "offset"]).reset_index(drop=True)
     if iv["chunk_idx"].isna().any():
         raise InputError(
             f"'{path.name}' has rows with a null chunk_idx; an interval index "
             "needs every interval identified."
+        )
+    dup = iv.duplicated(subset=list(INTERVAL_KEY), keep=False)
+    if dup.any():
+        ex = iv.loc[dup, list(INTERVAL_KEY)].iloc[0].tolist()
+        raise InputError(
+            f"'{path.name}': {int(dup.sum())} rows give one (stimulus_id, chunk_idx) "
+            f"more than one span (e.g. {ex}); an interval index needs one span per "
+            "chunk_idx (a words table is not a chunk index)."
         )
     iv["chunk_idx"] = iv["chunk_idx"].astype("int64")
     iv["onset"] = iv["onset"].astype(float)
@@ -166,6 +174,8 @@ def project_onto_intervals(
     ``bins`` selects all bins (the measurement), or the odd/even-ranked bins
     within each interval (the two halves of a split-half stability ceiling).
     """
+    if not window > 0:
+        raise InputError(f"window must be positive seconds, got {window}")
     gpath, ipath = Path(gridded), Path(intervals)
     names = _schema_names(gpath)
     if "time" not in names:
@@ -185,6 +195,14 @@ def project_onto_intervals(
     frame["t"] = np.floor(frame["time"].to_numpy() / window + 1e-9) * window
 
     iv = _interval_index(ipath)
+    # every model read, with its features and meta, before any filter below:
+    # a model with no bins in an interval, no non-NaN value or no bins in this
+    # odd/even half still emits a (NaN) row per interval and its _n_pooled
+    feats = frame[["model", "feature"]].drop_duplicates()
+    meta_first = (
+        frame[["model"] + [c for c in META_COLUMNS if c in frame.columns]]
+        .drop_duplicates(subset=["model"])
+    )
 
     bin_index = frame[["stimulus_id", "t"]].drop_duplicates()
     assigned, n_overlap = _assign_bins(bin_index, iv)
@@ -217,13 +235,12 @@ def project_onto_intervals(
 
     # every interval x every (model, feature) — absence must be a NaN row,
     # not a missing label, or alignment shrinks every other space
-    feats = frame[["model", "feature"]].drop_duplicates()
     full = iv.assign(_k=1).merge(feats.assign(_k=1), on="_k").drop(columns="_k")
     out = full.merge(pooled, on=key, how="left")
 
     counts["feature"] = counts["model"].astype(str) + "_n_pooled"
     prov = iv.assign(_k=1).merge(
-        counts[["model"]].drop_duplicates().assign(_k=1), on="_k"
+        feats[["model"]].drop_duplicates().assign(_k=1), on="_k"
     ).drop(columns="_k")
     prov["feature"] = prov["model"].astype(str) + "_n_pooled"
     prov = prov.merge(
@@ -232,10 +249,6 @@ def project_onto_intervals(
     prov["value"] = prov["value"].fillna(0.0)
     out = pd.concat([out, prov], ignore_index=True)
 
-    meta_first = (
-        frame[["model"] + [c for c in META_COLUMNS if c in frame.columns]]
-        .drop_duplicates(subset=["model"])
-    )
     out = out.merge(meta_first, on="model", how="left")
     # full store schema: readers select value_str unconditionally
     out["value_str"] = pd.Series(pd.NA, index=out.index, dtype="string")
