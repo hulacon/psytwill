@@ -844,13 +844,16 @@ def _apply_like(args: argparse.Namespace) -> dict:
     args.block = m["block"]
     declared = list(m.get("members_declared") or m["members"])
     out = [x.strip() for x in (args.leave_out or "").split(",") if x.strip()]
-    unknown = [x for x in out if x not in declared]
+    drop = [x for x in _split(getattr(args, "drop_members", None)) if x not in out]
+    unknown = [x for x in out + drop if x not in declared]
     if unknown:
-        raise SpaceError(f"--leave-out {unknown}: not members of {path.name} ({', '.join(declared)})")
-    if out and len(out) == len(declared):
-        raise SpaceError("--leave-out would leave the block no members")
-    args.members = ",".join(x for x in declared if x not in out)
-    args.defer_members = ",".join(x for x in (m.get("deferred_members") or []) if x not in out)
+        raise SpaceError(f"--leave-out / --drop-members {unknown}: not members of {path.name} "
+                         f"({', '.join(declared)})")
+    if (out or drop) and len(set(out + drop)) == len(declared):
+        raise SpaceError("--leave-out / --drop-members would leave the block no members")
+    gone = set(out) | set(drop)
+    args.members = ",".join(x for x in declared if x not in gone)
+    args.defer_members = ",".join(x for x in (m.get("deferred_members") or []) if x not in gone)
     # a left-out member is scored as an outside target (leave-one-member-out coverage)
     args.targets = ",".join(dict.fromkeys(out + _split(args.targets)))
     args.key = m["key"]
@@ -895,7 +898,7 @@ def _apply_like(args: argparse.Namespace) -> dict:
     # at a fixed k the variant is the source's block: what its walk moved out
     # stays out; a walk (--k-schedule, or another criterion) re-derives it
     moved = list(m.get("attached_given") or []) + [a["member"] for a in m.get("auto_attached") or []]
-    args.attach = ([x for x in moved if x not in out]
+    args.attach = ([x for x in moved if x not in gone]
                    if args.fixed_k is not None and not switched and args.criterion == "variance_kept" else [])
     # the label selection is part of what the source fit was (an arm is rebuilt
     # from its manifest); a --select given here replaces it
@@ -905,7 +908,7 @@ def _apply_like(args: argparse.Namespace) -> dict:
         args.select = [source_sel]
     return {"manifest": str(path.resolve()), "manifest_sha256": hashlib.sha256(raw).hexdigest(),
             "block": m["block"], "k": m["k"], "member_scaling": m.get("member_scaling", "pr"),
-            "left_out": out, "added_per_corpus": added_per_corpus, "selection_from": selection_from,
+            "left_out": out, "dropped": drop, "added_per_corpus": added_per_corpus, "selection_from": selection_from,
             "criterion": args.criterion, "source_criterion": source_criterion, "attached": list(args.attach)}
 
 
@@ -939,15 +942,11 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
         raise SpaceError("space fit needs --features and --block (or --like MANIFEST)")
     if args.no_criterion and args.fixed_k is None:
         raise SpaceError("--no-criterion leaves nothing to choose k: give --fixed-k (or --like)")
+    if getattr(args, "drop_members", None) and not args.like:
+        raise SpaceError("--drop-members takes members out of a --like fit; without one, list --members")
     if args.leave_out and not args.like:
         raise SpaceError("--leave-out takes members out of a --like fit; without one, list --members")
     targets = _split(args.targets)
-    if vk and targets and not args.no_criterion:
-        # refused before the tables load, not after
-        raise SpaceError(f"{'--leave-out / ' if args.leave_out else ''}--targets {','.join(targets)}: the "
-                         "variance-kept criterion reads no outside target (a target's coverage is the block "
-                         "without it at its k, psytwill-space 0.3.0 rule 6.4, read by the membership pass). "
-                         "Score it with --criterion ridge (the 0.2.x reading), or fit without it.")
     if args.target_features and not targets:
         raise SpaceError("--target-features holds outside targets: name them with --targets")
     if args.target_rows == "block" and not targets:
@@ -1030,7 +1029,9 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
               select=args.select, label_sources=rep.label_sources, absent=absent,
               target_rows=args.target_rows, criterion=args.criterion,
               var_kept_floor=VAR_KEPT_FLOOR if getattr(args, "var_kept_floor", None) is None else args.var_kept_floor,
-              attach=getattr(args, "attach", None) or ())
+              attach=getattr(args, "attach", None) or (), cap_fixed_k=bool(getattr(args, "cap_k_at_rank", False)),
+              **({"target_rows_per_param": args.target_rows_per_param}
+                 if getattr(args, "target_rows_per_param", None) is not None else {}))
     ctx = {"like": like, "windows": windows, "item_record": item_record, "rep": rep, "n_excl": n_excl,
            "partial": partial}
     return spaces, members, kw, ctx
@@ -1705,6 +1706,28 @@ def _run_space_view_apply(args: argparse.Namespace) -> None:
     gtxt = ", ".join(f"{m} {v:g}" for m, v in rv.g.items() if v != 1.0) or "1 on every member"
     print(f"psytwill space view apply [{fit.block}] {spec.name}: alpha {rv.alpha:g}, k' {rv.k}, g {gtxt} "
           f"-> {out}  ({n} rows x {r} columns, model {model})")
+
+
+def _run_space_membership_plan(args: argparse.Namespace) -> None:
+    from psytwill.membership import plan
+
+    path = plan(args.prereg)
+    doc = json.loads(path.read_text())
+    kinds = {}
+    for f in doc["fits"]:
+        kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
+    print(f"psytwill space membership plan [{doc['base']['block']}, k {doc['base']['k']}]: "
+          + ", ".join(f"{n} {k}" for k, n in kinds.items()) + f" fits -> {path}")
+    print(f"  run each line of {path.parent / 'fits.txt'}; file evidence under {doc['evidence_dir']}")
+
+
+def _run_space_membership_decide(args: argparse.Namespace) -> None:
+    from psytwill.membership import decide
+
+    path = decide(args.plan, args.output)
+    doc = json.loads(path.read_text())
+    print(f"psytwill space membership decide [{doc['block']}]: pruned {doc['pruned'] or 'none'}; "
+          f"admitted {doc['admitted'] or 'none'}; {len(doc['members_after'])} members -> {path}")
 
 
 def _run_space_check(args: argparse.Namespace) -> None:
@@ -2472,7 +2495,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "undefinable -- a candidate on part of a mix scored against the unchanged block")
     f.add_argument("--leave-out",
                    help="with --like: drop these members from the block and score each as an outside "
-                        "target at the source's k (leave-one-member-out coverage)")
+                        "target at the source's k (leave-one-member-out coverage, rule 6.4)")
+    f.add_argument("--drop-members",
+                   help="with --like: drop these members from the block without scoring them (the "
+                        "nameable guard's block: the nameable rest, rule 6.5)")
+    f.add_argument("--target-rows-per-param", type=float,
+                   help="rule 6.4: an outside target's map is fitted only with this many placed training rows "
+                        "per parameter (default 10); thinner folds are too_few_rows")
+    f.add_argument("--cap-k-at-rank", action="store_true",
+                   help="a fixed k above the block's concatenation rank is lowered to that rank and "
+                        "recorded (`fixed_k_capped`), instead of refused")
     f.add_argument("--defer-members",
                    help="comma-separated members that are scored but do not decide k; the manifest "
                         "records them as not subsumed when they fail (a future version's work)")
@@ -2591,6 +2623,17 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--objects", help="with --subspaces: only these objects (comma-separated; default all)")
     pr.add_argument("-o", "--output", required=True, help="scores table (.parquet or .csv)")
     pr.set_defaults(func=_run_space_project)
+
+    mb = spsub.add_parser("membership", help="the membership pass (rules 6.1-6.10): plan its fits from one prereg, "
+                                             "then decide dispositions from them and the filed evidence")
+    mbsub = mb.add_subparsers(dest="membership_command", required=True)
+    mp = mbsub.add_parser("plan", help="freeze the prereg + base fit by sha and write plan.json and fits.txt")
+    mp.add_argument("--prereg", required=True, help="the pass's prereg (.toml), written before any number")
+    mp.set_defaults(func=_run_space_membership_plan)
+    md = mbsub.add_parser("decide", help="apply rule 6.2 to the fitted pass and its evidence; write membership.json")
+    md.add_argument("--plan", required=True, help="plan.json from `space membership plan`")
+    md.add_argument("-o", "--output", help="output path (default membership.json beside the plan)")
+    md.set_defaults(func=_run_space_membership_decide)
 
     vw = spsub.add_parser("view", help="read-time metric views (rules 4.2-4.4, 9.4-9.5): add a named view to a "
                                        "block's views file | apply one to a `space project` table")
