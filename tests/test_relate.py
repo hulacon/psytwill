@@ -149,6 +149,21 @@ def test_check_scores_held_out_rows_without_refit():
 # --- pairing and provenance -------------------------------------------------
 
 
+def test_check_counts_only_components_that_clear_the_null():
+    """On 4 held-out rows the null quantile reaches r: components at r >= r_min that do not
+    exceed it are not counted, as the fit's k rule would not count them."""
+    A, B, _ = _latents()
+    fit = fit_relation(A[4:], B[4:], name="PQ", n_perm=0)
+    assert fit.k == K_SHARED
+    res = check_relation(fit, A[:4], B[:4], n_perm=200)
+    rm = fit.manifest["r_min"]
+    assert (res.r[:2] >= rm).all() and res.r[2] < rm
+    assert not (res.r > res.null_q).any()
+    assert res.count == 0 and res.prefix == 0
+    plain = check_relation(fit, A[:4], B[:4], n_perm=0)  # no null: r_min alone, as before
+    assert plain.count == 2 and plain.prefix == 2
+
+
 def test_repeated_keys_need_a_declared_pool(tables):
     a, b, _, _ = tables
     with pytest.raises(SpaceError, match="Declare how they pool"):
@@ -182,7 +197,12 @@ def test_cli_fit_check_project_and_provenance(tables, tmp_path, capsys):
     capsys.readouterr()
     assert main(["space", "relate", "check", "--relation", str(out / "PQ_v0.1.json"), "--a", str(a), "--b", str(b),
                  "--n-perm", "20", "--alpha", "0.05", "-o", str(out / "check95.csv")]) == 0
-    assert "null q95 max" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "null q95 max" in printed
+    assert f"components at r >= {m['r_min']:.3f} and > null q95, prefix" in printed  # the rule count uses
+    assert main(["space", "relate", "check", "--relation", str(out / "PQ_v0.1.json"), "--a", str(a), "--b", str(b),
+                 "--n-perm", "0"]) == 0
+    assert f"components at r >= {m['r_min']:.3f}, prefix" in capsys.readouterr().out  # no null, r_min alone
     q95, q99 = pd.read_csv(out / "check95.csv"), pd.read_csv(out / "check.csv")
     assert (q95.alpha == 0.05).all() and (q99.alpha == 0.01).all()
     assert (q95.null_q <= q99.null_q + 1e-12).all()

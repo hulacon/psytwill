@@ -495,13 +495,20 @@ class RelationCheck:
     r: np.ndarray
     null_q: np.ndarray
     count: int
+    """Components at ``r >= r_min`` and, when ``n_perm > 0``, ``r > null_q``."""
     prefix: int
+    """The leading run of such components."""
     n: int
 
 
 def check_relation(fit: RelationFit, X: np.ndarray, Y: np.ndarray, *, n_perm: int = 200,
                    block_size: int | None = None, alpha: float = 0.01, random_state: int = 0) -> RelationCheck:
-    """Per-component r of the FROZEN map on paired rows the fit may never have seen."""
+    """Per-component r of the FROZEN map on paired rows the fit may never have seen.
+
+    A component reproduces when its r reaches the fit's ``r_min`` and, when
+    ``n_perm > 0``, exceeds its permutation null quantile at ``1 - alpha``;
+    ``count`` and ``prefix`` count those, as the fit's k rule counts the fit's.
+    """
     keep = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
     if keep.sum() < 3:
         raise SpaceError(f"relation {fit.name}: only {int(keep.sum())} paired row(s) are finite on both sides; "
@@ -512,7 +519,10 @@ def check_relation(fit: RelationFit, X: np.ndarray, Y: np.ndarray, *, n_perm: in
     null = np.array([_colwise_corr(Pa, Pb[block_permutation(len(Pb), rng, block_size)]) for _ in range(n_perm)])
     q = np.quantile(null, 1 - alpha, axis=0) if n_perm else np.full(len(r), np.nan)
     rm = fit.manifest["r_min"]
-    return RelationCheck(r=r, null_q=q, count=int((r >= rm).sum()), prefix=_prefix(r >= rm), n=int(keep.sum()))
+    ok = r >= rm
+    if n_perm:
+        ok &= r > q
+    return RelationCheck(r=r, null_q=q, count=int(ok.sum()), prefix=_prefix(ok), n=int(keep.sum()))
 
 
 # --------------------------------------------------------------------------

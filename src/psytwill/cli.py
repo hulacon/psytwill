@@ -1856,7 +1856,8 @@ def _run_relate_check(args: argparse.Namespace) -> None:
     rm = fit.manifest["r_min"]
     q = f"q{100 * (1 - args.alpha):g}"
     print(f"psytwill space relate check [{fit.name}, k={fit.k}] on {res.n} paired rows: "
-          f"{res.count} of {fit.k} components at r >= {rm:.3f}, prefix {res.prefix} "
+          f"{res.count} of {fit.k} components at r >= {rm:.3f}{f' and > null {q}' if args.n_perm else ''}, "
+          f"prefix {res.prefix} "
           f"(fit: k = {fit.k}); first r {res.r[0]:.3f}, k-th {res.r[-1]:.3f}, null {q} max {res.null_q.max():.3f}")
     if args.output:
         cv = fit.manifest["r_cv"][: fit.k]
