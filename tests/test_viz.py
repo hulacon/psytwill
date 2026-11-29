@@ -595,3 +595,28 @@ def test_non_finite_values_and_times_never_reach_the_strict_payload(tmp_path):
     assert loud["align"] == "times"
     assert loud["t"] == [0.25, 1.25] and loud["v"] == [-20.0, -18.0]
     assert [w[4] for w in body["media"]["words"]] == ["hello", "friend"]
+
+
+@pytest.mark.parametrize("source", ["words", "chunks", "speakers", "proj"])
+def test_duration_covers_every_timed_payload_part(features_dir, films_dir, source):
+    film = films_dir / "film-a"
+    proj = None
+    if source == "words":   # the last CSV row is not the latest word
+        (film / "transcribe_transcript_words.csv").write_text(
+            "stimulus_id,chunk_idx,word_idx,word,onset,offset\n"
+            "film-a,0,0,hello,39.0,40.0\n"
+            "film-a,1,0,there,1.20,1.60\n")
+    elif source == "chunks":
+        (film / "transcribe_transcript.csv").write_text(
+            "stimulus_id,chunk_idx,onset,offset,transcribe_text\n"
+            "film-a,0,0.10,40.0,hello there\n")
+    elif source == "speakers":
+        (film / "diarize_speakers.csv").write_text(
+            "stimulus_id,turn_idx,speaker,onset,offset\n"
+            "film-a,0,SPEAKER_00,0.0,40.0\n")
+    else:
+        proj = [{"m": "visual", "model": "x", "align": "times",
+                 "t": [0.0, 20.0, 40.0], "xy": [[0, 0], [1, 1], [2, 0]]}]
+    p = M.film_payload("film-a", M.load_tables(features_dir), films_dir,
+                       projections=proj)
+    assert p["duration"] == 40.0

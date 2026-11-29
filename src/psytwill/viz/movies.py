@@ -586,16 +586,21 @@ def film_payload(slug: str, tables: dict[str, pd.DataFrame],
         warnings.warn(f"{slug}: {dropped['values']} feature row(s) with a "
                       "non-finite value or time left out of the viewer")
 
-    duration = 0.0
+    # the latest time anything in the payload reaches (the view and seek
+    # range); no list is assumed sorted
+    ends = [0.0]
     for entry in series:
         if entry["align"] == "grid":
-            duration = max(duration, entry["t0"] + entry["dt"] * (len(entry["v"]) - 1))
+            ends.append(entry["t0"] + entry["dt"] * (len(entry["v"]) - 1))
         elif entry["align"] == "times":
-            duration = max(duration, entry["t"][-1])
-    if media["frames"]:
-        duration = max(duration, media["frames"][-1])
-    if media["words"]:
-        duration = max(duration, media["words"][-1][1])
+            ends.append(max(entry["t"]))
+    for entry in projections or []:
+        if entry.get("align") == "times" and entry.get("t"):
+            ends.append(max(entry["t"]))
+    ends += media["frames"]
+    ends += [c[0] for c in captions]
+    ends += [row[1] for key in ("words", "chunks", "speakers") for row in media[key]]
+    duration = max(ends)
 
     payload = {
         "slug": slug,
