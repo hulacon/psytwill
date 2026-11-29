@@ -2472,7 +2472,7 @@ def fit_block(
                [r for r in curve if r["walk"] == final_walk and r["k"] == walked])
     for m in members:
         if ridge:
-            at_k = [r for r in curve if r["member"] == m and r["k"] == chosen]
+            at_k = [r for r in curve if r["member"] == m and r["k"] == walked]
             rows = [r for r in at_k if r["corpus"] == "all"]
             deciding = [r for r in at_k if r["corpus"] != "all"] if per_corpus else rows
             scored = [r for r in deciding if r["passed"] is not None]

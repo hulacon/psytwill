@@ -1517,3 +1517,30 @@ class TestLabelWindows:
             label_windows(self.cols(a="grid", b=2.0), {"window_sec": "grid", "window_source": "battery"})
         with pytest.raises(SpaceError, match="contradict the sidecar window_sec 10.0"):
             label_windows(self.cols(a=2.0), {"window_sec": 10.0, "window_source": "sidecar"})
+
+
+def test_ridge_record_reads_the_walked_k_when_the_final_map_has_fewer_directions(members, monkeypatch):
+    # the final map (fitted on every row) can hold fewer directions than the
+    # fold maps the curve was scored on; the per-member record must still read
+    # the curve rows at the k they were scored at
+    import psytwill.space as space_mod
+
+    sp, _ = members
+    orig = space_mod.fit_block_map
+
+    def short_final(*a, **kw):
+        bm = orig(*a, **kw)
+        if kw.get("k_max") is not None:
+            bm.block_components = bm.block_components[:kw["k_max"] - 1]
+            bm.block_eigenvalues = bm.block_eigenvalues[:kw["k_max"] - 1]
+        return bm
+
+    monkeypatch.setattr(space_mod, "fit_block_map", short_final)
+    fit = fit_block(sp, ["a", "b", "c"], block="T", **_fit_kwargs())
+    walked = max(r["k"] for r in fit.curve)
+    assert fit.k == walked - 1
+    for m in fit.members:
+        pm = fit.manifest["per_member"][m]
+        assert len(pm["r2_per_fold"]) == 3
+        assert pm["passed_all_folds"]
+
