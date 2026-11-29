@@ -100,3 +100,29 @@ def test_route_share_counts_the_route_span_not_its_column_count(X):
         assert route_share(X, np.c_[Xc[:, 0] * s, Xc[:, 1] / s]) == pytest.approx(two, abs=1e-10)
     # one coordinate given as a vector is a one-column route
     assert route_share(X, (Xc @ q).ravel()) == pytest.approx(one, abs=1e-10)
+
+
+@pytest.fixture
+def X_deficient():
+    """Rank 6 in d = 12 (a steep spectrum): half of X's dimensions carry no variance."""
+    rng = np.random.default_rng(0)
+    Z = rng.normal(size=(N, 6)) * np.geomspace(5.0, 0.2, 6)
+    return Z @ np.linalg.qr(rng.normal(size=(12, 12)))[0][:6]
+
+
+def test_draws_on_a_rank_deficient_x_stay_in_its_column_space(X_deficient):
+    # a low target is met by choosing X's low-variance directions, never by
+    # retreating into directions X does not vary in
+    X = X_deficient
+    _, _, Vt = np.linalg.svd(X - X.mean(0), full_matrices=False)
+    span = Vt[:6].T
+    target = captured_share(X, span[:, -K:])
+    target = target + 0.5 * (K / 6 - target)  # between the bottom-k PCs and a uniform draw in the span
+    m = matched_subspaces(X, K, target, n=50, n_pool=2000, tol=0.02, random_state=0)
+    for B in m.bases:
+        np.testing.assert_allclose(np.linalg.norm(span.T @ B) ** 2, K, atol=1e-8)
+
+
+def test_k_must_lie_below_x_rank(X_deficient):
+    with pytest.raises(SpaceError, match="rank 6"):
+        matched_subspaces(X_deficient, 6, 0.5, random_state=0)
