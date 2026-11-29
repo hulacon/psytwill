@@ -16,7 +16,9 @@ The table carries its own ``schema_version`` (FEATURES_SCHEMA_VERSION),
 independent of the §4.1 extractor-sidecar schema the inputs declare.
 Output format follows the output suffix: ``.parquet`` (preferred — §4.1's
 CSV-only rule binds extractors, not this aggregate surface) or ``.csv``.
-A ``<stem>.meta.json`` sidecar is always written alongside.
+A CSV writes its key columns at full round-trip precision, so keys read
+back exactly, and ``value`` at ``%.6g``. A ``<stem>.meta.json`` sidecar is
+always written alongside.
 """
 
 from __future__ import annotations
@@ -86,17 +88,23 @@ KEY_COLUMNS = ["stimulus_id", "voice", "time", "onset", "offset",
 MODALITY_MAP = {"viz2psy": "visual", "aud2psy": "audio", "word2psy": "text"}
 
 
-def _model_prefixes(sidecar: dict[str, Any] | None) -> list[tuple[str, str]]:
+def _model_prefixes(
+    sidecar: dict[str, Any] | None, source: str | Path | None = None,
+) -> list[tuple[str, str]]:
     """(prefix, model) pairs from the sidecar's models map, longest first.
 
     §4.1: the default prefix is the model's registry name; a model may
-    declare additional ``prefixes`` (places' ``sunattr``). Longest-match
-    keeps ``clip_text_###`` out of ``clip``.
+    declare additional ``prefixes`` (places' ``sunattr``), a list of
+    strings; any other shape is refused. Longest-match keeps
+    ``clip_text_###`` out of ``clip``.
     """
     pairs: list[tuple[str, str]] = []
     for name, entry in (sidecar or {}).get("models", {}).items():
         prefixes = entry.get("prefixes", []) if isinstance(entry, dict) else []
-        for prefix in list(prefixes) + [name]:
+        if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
+            raise InputError(f"{source or 'sidecar'}: models.{name}.prefixes must be a list of "
+                             f"strings, got {prefixes!r}.")
+        for prefix in prefixes + [name]:
             pairs.append((prefix, name))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)
     return pairs
@@ -105,6 +113,7 @@ def _model_prefixes(sidecar: dict[str, Any] | None) -> list[tuple[str, str]]:
 def _resolve_models(
     columns: list[str],
     sidecar: dict[str, Any] | None,
+    source: str | Path | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Map each feature column to its model; return (mapping, unattributed).
 
@@ -112,7 +121,7 @@ def _resolve_models(
     embedding space fall back to the space prefix (legacy inputs). What
     remains is kept in the table with a null model, and reported.
     """
-    prefixes = _model_prefixes(sidecar)
+    prefixes = _model_prefixes(sidecar, source)
     embedded = {
         col: space.name
         for space in detect_embedding_spaces(columns).values()
@@ -157,7 +166,7 @@ def _melt_input(
     feature_cols = [c for c in df.columns if c not in INDEX_COLUMNS]
     if not feature_cols:
         raise InputError(f"{path} has no feature columns (only reserved ones).")
-    models, unattributed = _resolve_models(feature_cols, meta)
+    models, unattributed = _resolve_models(feature_cols, meta, path)
     if unattributed:
         warnings.warn(
             f"{path}: {len(unattributed)} feature column(s) match no "
@@ -175,7 +184,21 @@ def _melt_input(
     for col in CARRIED_KEYS:
         keys[col] = df[col] if col in df.columns else None
 
-    numeric = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
+    # Contract B §4.1: a model whose sidecar declares `"dtype": "string"` is
+    # text however one CSV's cells happen to parse (all blank, or "1990").
+    declared = [c for c in feature_cols if _declares_string(meta, models.get(c))]
+    retype = [c for c in declared if not pd.api.types.is_string_dtype(df[c])]
+    if retype:
+        # Default NA tokens still apply here, as for every feature value (only
+        # the VERBATIM_COLUMNS keys are read without them): a declared-string
+        # cell reading "NA" or "null" is missing, whichever read typed it.
+        text = read_scores(path, text_columns=retype, columns=retype)
+        for c in retype:
+            df[c] = text[c].to_numpy()
+    for c in feature_cols:
+        if c not in declared and _is_gappy_boolean(df[c]):
+            df[c] = df[c].astype("float64")  # True/False with a blank: still a number, not text
+    numeric = [c for c in feature_cols if c not in declared and pd.api.types.is_numeric_dtype(df[c])]
     strings = [c for c in feature_cols if c not in numeric]
     parts = []
     for cols, value_column in ((numeric, "value"), (strings, "value_str")):
@@ -233,6 +256,24 @@ def _melt_input(
     if unattributed:
         entry["unattributed_columns"] = unattributed
     return long, entry
+
+
+def _declares_string(meta: dict[str, Any] | None, model: str | None) -> bool:
+    """Whether a model's sidecar entry declares its columns string-valued (the
+    key sits on the entry or, as viz2psy writes it, on its ``features``)."""
+    entry = (meta or {}).get("models", {}).get(model) if model else None
+    if not isinstance(entry, dict):
+        return False
+    features = entry.get("features")
+    return entry.get("dtype") == "string" or (isinstance(features, dict) and features.get("dtype") == "string")
+
+
+def _is_gappy_boolean(col: pd.Series) -> bool:
+    """A True/False column with a missing cell, which read_csv leaves as object."""
+    if col.dtype != object:
+        return False
+    present = col.dropna()
+    return len(present) > 0 and all(isinstance(v, (bool, np.bool_)) for v in present)
 
 
 def _label_sources(path: str | Path, meta: dict[str, Any] | None,
@@ -310,6 +351,18 @@ def _assert_framing(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None if first is None else dict(first[0])
 
 
+def _table_meta(meta_path: Path) -> dict[str, Any]:
+    """A features table's sidecar, refused when it declares a schema major this
+    psytwill does not write (its fields could mean something else)."""
+    meta = json.loads(meta_path.read_text())
+    version = meta.get("schema_version")
+    major = FEATURES_SCHEMA_VERSION.split(".", 1)[0]
+    if version is not None and str(version).split(".", 1)[0] != major:
+        raise InputError(f"{meta_path} declares features schema_version {version!r}; this psytwill "
+                         f"reads major version {major} only. Upgrade psytwill or rebuild the table.")
+    return meta
+
+
 def group_framing(table: str | Path) -> dict[str, Any] | None | str:
     """The framing rule a features table's video inputs share (``input_framing``).
 
@@ -321,7 +374,7 @@ def group_framing(table: str | Path) -> dict[str, Any] | None | str:
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         return "unknown"
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     if "input_framing" in meta:
         return meta["input_framing"]
     if not any(e.get("extractor") == "viz2psy" for e in meta.get("inputs", [])):
@@ -371,7 +424,7 @@ def group_nulls(table: str | Path) -> dict[str, Any]:
         warnings.warn(f"{table} has no sidecar ({meta_path}); its models declare no `nulls`.",
                       stacklevel=2)
         return {}
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     if "model_nulls" in meta:
         return dict(meta["model_nulls"])
     return {m: None for m in meta.get("models", [])}
@@ -384,7 +437,7 @@ def group_window_sec(table: str | Path) -> dict[str, set[float]]:
     if not meta_path.exists():
         return {}
     out: dict[str, set[float]] = {}
-    for entry in json.loads(meta_path.read_text()).get("inputs", []):
+    for entry in _table_meta(meta_path).get("inputs", []):
         for model, info in (entry.get("models") or {}).items():
             if isinstance(info, dict) and info.get("window_sec") is not None:
                 out.setdefault(model, set()).add(float(info["window_sec"]))
@@ -402,7 +455,7 @@ def group_labels(table: str | Path) -> tuple[dict[str, dict | None], dict[str, d
     meta_path = Path(table).with_suffix(".meta.json")
     if not meta_path.exists():
         return {}, {}
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     if "model_labels" in meta:
         return dict(meta["model_labels"]), dict(meta.get("model_labels_from") or {})
     return {m: None for m in meta.get("models", [])}, {}
@@ -415,7 +468,7 @@ def group_checkpoints(table: str | Path) -> dict[str, str]:
     if not meta_path.exists():
         return {}
     out: dict[str, str] = {}
-    for entry in json.loads(meta_path.read_text()).get("inputs", []):
+    for entry in _table_meta(meta_path).get("inputs", []):
         for model, info in (entry.get("models") or {}).items():
             if isinstance(info, dict) and info.get("checkpoint"):
                 out.setdefault(model, info["checkpoint"])
@@ -448,8 +501,11 @@ def refresh_group_labels(table: str | Path) -> dict[str, dict | None]:
     model disagree on a structural label.
     """
     meta_path = Path(table).with_suffix(".meta.json")
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     entries = meta.get("inputs", [])
+    # per-input fields can change while the kept block does not (an older
+    # input's labels), so they are part of what decides a rewrite
+    inputs_before = json.dumps(entries, sort_keys=True)
     held: dict[str, LabelSource] = {}
     for entry in entries:
         side = load_sidecar(entry["path"])
@@ -457,7 +513,7 @@ def refresh_group_labels(table: str | Path) -> dict[str, dict | None]:
             raise InputError(f"{table}: input {entry['path']} had a sidecar when aggregated but "
                              "none is found now; cannot refresh its `labels`.")
         cols = _header_columns(entry["path"])
-        models, _ = _resolve_models([c for c in cols if c not in INDEX_COLUMNS], side)
+        models, _ = _resolve_models([c for c in cols if c not in INDEX_COLUMNS], side, entry["path"])
         sources = _label_sources(entry["path"], side, models)
         for name, info in entry["models"].items():
             src = sources.get(name)
@@ -468,12 +524,13 @@ def refresh_group_labels(table: str | Path) -> dict[str, dict | None]:
     before = (meta.get("schema_version"), meta.get("model_labels"), meta.get("model_labels_from"))
     meta["model_labels"], meta["model_labels_from"] = labels, origin
     meta["schema_version"] = _schema_max(meta.get("schema_version"), "1.2")
-    if before != (meta["schema_version"], labels, origin):
+    if (before != (meta["schema_version"], labels, origin)
+            or json.dumps(entries, sort_keys=True) != inputs_before):
         meta.setdefault("refreshed", []).append({
             "by": f"psytwill {__version__}",
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "fields": ["schema_version", "inputs.*.models.*.labels_sha256", "model_labels",
-                       "model_labels_from"],
+            "fields": ["schema_version", "inputs.*.models.*.labels_sha256", "inputs.*.sidecar_created_at",
+                       "model_labels", "model_labels_from"],
             "from_schema_version": before[0],
         })
         _write_meta(meta_path, meta)
@@ -498,7 +555,7 @@ def refresh_group_nulls(table: str | Path) -> dict[str, Any]:
     is gone or two inputs of one model disagree.
     """
     meta_path = Path(table).with_suffix(".meta.json")
-    meta = json.loads(meta_path.read_text())
+    meta = _table_meta(meta_path)
     entries = meta.get("inputs", [])
     for entry in entries:
         side = load_sidecar(entry["path"])
@@ -564,7 +621,8 @@ def _duplicate_examples(
         if not hit.any():
             continue
         long, _ = _melt_input(path, modality_map)
-        rows = long.loc[hit, KEY_COLUMNS].copy()
+        # The coerced key, exactly as hashed: uncoerced, voice 1 (int) and "1" differ.
+        rows = _coerce(long.loc[hit])[KEY_COLUMNS].copy()
         rows["_input"] = str(path)
         frames.append(rows)
         del long
@@ -652,6 +710,21 @@ def _coerce(long: pd.DataFrame) -> pd.DataFrame:
     return long[OUTPUT_COLUMNS].astype(OUTPUT_DTYPES)
 
 
+# CSV output: key columns are written at full round-trip precision (Python
+# repr, the shortest text that reads back as the same float), so a key never
+# rounds into another key or off its grid; value columns keep %.6g.
+CSV_VALUE_FORMAT = "%.6g"
+
+
+def _csv_keys_exact(table: pd.DataFrame) -> pd.DataFrame:
+    """``table`` with its float key columns as repr text (null stays empty)."""
+    out = table.copy()
+    for col in KEY_COLUMNS:
+        if pd.api.types.is_float_dtype(out[col]):
+            out[col] = [None if pd.isna(v) else repr(float(v)) for v in out[col]]
+    return out
+
+
 def build_features(
     inputs: list[str | Path],
     output: str | Path,
@@ -666,7 +739,9 @@ def build_features(
         sidecar-less inputs are legacy: warned, null provenance).
     output : path
         Output table; ``.parquet`` or ``.csv`` decides the format.
-        ``<stem>.meta.json`` is written alongside.
+        ``<stem>.meta.json`` is written alongside. A CSV writes its key
+        columns (``time``, ``onset``, ``offset``) at full round-trip
+        precision and ``value`` at ``%.6g``.
     modality_map : dict or None
         Extractor-package -> modality overrides, merged over the default
         {viz2psy: visual, aud2psy: audio, word2psy: text}.
@@ -745,8 +820,8 @@ def build_features(
                 writer.write_table(batch)
                 del batch
             else:
-                table.to_csv(
-                    partial, index=False, float_format="%.6g",
+                _csv_keys_exact(table).to_csv(
+                    partial, index=False, float_format=CSV_VALUE_FORMAT,
                     mode="a" if wrote_csv_header else "w",
                     header=not wrote_csv_header,
                 )
@@ -798,8 +873,7 @@ def build_features(
     }
     meta["model_labels"], meta["model_labels_from"] = _consolidated_labels(held_labels)
     meta_path = output.with_suffix(".meta.json")
-    with open(meta_path, "w") as f:
-        json.dump(meta, f, indent=2)
+    _write_meta(meta_path, meta)
 
     return {
         "output": str(output),

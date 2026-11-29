@@ -14,6 +14,9 @@ independent draw of congruence.
   text model as the words), with folds over images so a pair's own image is
   never in the map that scores it. Congruence is the similarity between the
   mapped image and the word. Every model can be scored this way.
+
+A pair whose zero-shot cosine is undefined (an all-zero embedding on either
+side) is NaN and left out of that outcome's correlation, never given a value.
 """
 
 from __future__ import annotations
@@ -81,7 +84,8 @@ def congruence(
                              f"{W.shape[1]}. Use --mode mapped")
         Ii = I[ii]
         Ww = W[wi]
-        cong = (Ii * Ww).sum(1) / (np.linalg.norm(Ii, axis=1) * np.linalg.norm(Ww, axis=1))
+        with np.errstate(invalid="ignore", divide="ignore"):  # an all-zero embedding has no cosine: NaN
+            cong = (Ii * Ww).sum(1) / (np.linalg.norm(Ii, axis=1) * np.linalg.norm(Ww, axis=1))
     elif mode == "mapped":
         if map_image is None or map_text is None:
             raise BenchError("mapped mode needs a paired training set: map_image and map_text")
@@ -116,13 +120,14 @@ def congruence(
     items["congruence"] = cong
     items["fold"] = fold_of
     summary: dict = {"n_pairs": int(len(items)), "n_subjects": int(items["subject"].nunique()), "mode": mode,
-                     "metric": metric, "statistic": "within-subject Spearman(congruence, outcome)"}
-    rng = np.random.default_rng(seed)
+                     "metric": "cosine" if mode == "zero-shot" else metric,
+                     "statistic": "within-subject Spearman(congruence, outcome)"}
     for oc in outcomes:
+        rng = np.random.default_rng(seed)  # each outcome's draws do not depend on which others are listed
         per_sub = {}
         boots = []
         for s, d in items.groupby("subject"):
-            d = d[d[oc].notna()]
+            d = d[d[oc].notna() & np.isfinite(d["congruence"])]
             x, y = d["congruence"].to_numpy(), d[oc].to_numpy(dtype=float)
             rho = _spearman(x, y)
             b = np.array([_spearman(x[k], y[k]) for k in rng.integers(0, len(x), size=(n_boot, len(x)))]) \

@@ -105,8 +105,12 @@ class RowCache:
                 "key": list(key), "window": window, "pool": "mean", "env": self.env}
 
     def _entry(self, k: dict) -> Path:
-        tag = hashlib.sha256(json.dumps({x: k[x] for x in ("version", "key", "window", "pool", "env")},
-                                        sort_keys=True).encode()).hexdigest()[:16]
+        fields = {x: k[x] for x in ("version", "key", "window", "pool", "env")}
+        if _safe(k["model"]) != k["model"]:
+            # two such names can share a file name ("a/b", "a_b"); the tag keeps them
+            # apart. Plain identifiers (every real model) keep the tag they always had.
+            fields["model"] = k["model"]
+        tag = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:16]
         return self.root / f"v{ROW_CACHE_VERSION}" / k["table_sha256"] / f"{_safe(k['model'])}__{tag}.npz"
 
     # -- the one call -----------------------------------------------------------
@@ -140,8 +144,8 @@ class RowCache:
 
     # -- storage ----------------------------------------------------------------
     def _write(self, entry: Path, k: dict, sm, rep) -> None:
-        if sm is not None and any("\n" in lab for lab in sm.labels):
-            return  # labels are stored newline-joined; never seen, so not cached rather than escaped
+        if sm is not None and any("\n" in s for s in (*sm.labels, *sm.features)):
+            return  # labels and features are stored newline-joined; never seen, so not cached rather than escaped
         meta = {"key": k, "report": {f: getattr(rep, f) for f in _REPORT_LISTS + _REPORT_DICTS},
                 "space": None if sm is None else {"name": sm.name, "modality": sm.modality,
                                                   "extractor": sm.extractor, "n_replicates": sm.n_replicates}}
@@ -196,10 +200,14 @@ class RowCache:
         got = set(lister(path))
         entry.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".models.", suffix=".tmp", dir=entry.parent)
-        with os.fdopen(fd, "w") as fh:
-            json.dump({"models": sorted(got)}, fh)
-        os.chmod(tmp, 0o664)
-        os.replace(tmp, entry)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump({"models": sorted(got)}, fh)
+            os.chmod(tmp, 0o664)
+            os.replace(tmp, entry)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
         return got
 
     def record(self) -> dict:

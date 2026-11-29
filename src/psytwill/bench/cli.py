@@ -27,13 +27,9 @@ def _ids(path) -> set[str]:
 
 
 def _keep(sm, drop: set[str]):
-    from psytwill.store import SpaceMatrix
+    from .core import _without
 
-    if not drop:
-        return sm
-    k = [i for i, lab in enumerate(sm.labels) if lab.split("|")[0] not in drop]
-    return SpaceMatrix(name=sm.name, labels=[sm.labels[i] for i in k], X=sm.X[k], features=sm.features,
-                       modality=sm.modality, extractor=sm.extractor, n_replicates=sm.n_replicates)
+    return _without(sm, drop) if drop else sm
 
 
 #: arms built by `_load` from a `a+b+c` model spec, keyed by spec; read back into each run's sidecar
@@ -44,7 +40,8 @@ def _load(features, model, key, window=None, drop=frozenset()):
     from .core import drop_nan_rows, load_concat, load_model
 
     if "+" in model:
-        sm, info = load_concat(features, model.split("+"), key=tuple(key.split(",")), window=window)
+        sm, info = load_concat(features, model.split("+"), key=tuple(key.split(",")), window=window,
+                               drop_ids=set(drop))
         CONCAT_INFO[model] = info
         print(f"  concatenated {len(info['members'])} members: {info['n_columns']} columns "
               f"({sum(info['nan_columns_dropped'].values())} with NaN dropped)", flush=True)
@@ -60,13 +57,27 @@ def _concat_record(*models) -> dict:
     return {m: CONCAT_INFO[m] for m in models if m in CONCAT_INFO}
 
 
+#: columns of the task tables that name an item, a stimulus or a person; read as text so "007" stays "007"
+ID_COLUMNS = ("stimulus_id", "item1", "item2", "item3", "odd", "image_id", "word_id", "subject", "participant",
+              "image_a", "image_b", "annotator", "level")
+
+
 def _read_table(path) -> "pd.DataFrame":  # noqa: F821
     import pandas as pd
 
     p = Path(path)
     if p.suffix == ".parquet":
         return pd.read_parquet(p)
-    return pd.read_csv(p, sep="\t" if p.suffix in (".tsv", ".tab", ".txt") else ",")
+    return pd.read_csv(p, sep="\t" if p.suffix in (".tsv", ".tab", ".txt") else ",",
+                       dtype={c: str for c in ID_COLUMNS})
+
+
+def _read_items(path) -> "pd.DataFrame":  # noqa: F821
+    """A run's items file, its key columns read back as written: "007" stays "007", "NA" is not missing."""
+    import pandas as pd
+
+    return pd.read_csv(path, dtype={c: str for c in (*ID_COLUMNS, "dimension", "direction", "stat")},
+                       keep_default_na=False, na_values=[""])
 
 
 def _report(side: Path, summary: dict, keys) -> None:
@@ -101,6 +112,7 @@ def _run_retrieval(args) -> None:
     subsets = parse_subsets(args.subset)
     q, qn, q_pool = _load_side(args.query_features, args.query_model, args.query_key, args.query_segments,
                                args.query_window, drop, "query")
+    q_concat = CONCAT_INFO.get(args.query_model)  # the target load overwrites it when both sides name one spec
     t, tn, t_pool = _load_side(args.target_features, args.target_model, args.target_key, args.target_segments,
                                args.target_window, drop, "target")
     guard = refuse_overlap({lab.split("|")[0] for lab in q.labels}, args.fit_ids, what="retrieval")
@@ -108,6 +120,8 @@ def _run_retrieval(args) -> None:
                                n_boot=args.n_boot, within_stimulus=args.within_stimulus)
     summary["leak_guard"] = guard
     summary["concatenated"] = _concat_record(args.query_model, args.target_model)
+    if args.query_model == args.target_model and q_concat is not None:
+        summary["concatenated"] = {args.query_model: {"query": q_concat, "target": CONCAT_INFO[args.target_model]}}
     if q_pool:
         summary["query_pooling"] = q_pool
     if t_pool:
@@ -344,10 +358,16 @@ def _run_boundary(args) -> None:
             continue
         c = summary[st]
         f, r, far = c["film_sd"], c["raw"], c["far_from_cut_film_sd"]
+        # a film test over fewer than 2 films carries only its film count
+        if "mean" not in f:
+            print(f"  {st}: not tested ({f['n_films']} film(s) with a scored boundary); "
+                  f"{c['n_boundaries']} boundaries, {c['n_dropped']} dropped")
+            continue
+        far_txt = f"{far['mean']:+.4f} film-SD" if "mean" in far else f"not tested ({far['n_films']} film(s))"
         print(f"  {st}: {f['mean']:+.4f} film-SD [{f['lo']:+.4f}, {f['hi']:+.4f}], p {f['p_sign_flip']:.4g} "
               f"({f['n_annotators_positive']}/{f['n_annotators']} annotators > 0); raw {r['mean']:+.5f} "
               f"p {r['p_sign_flip']:.4g}; {c['n_boundaries']} boundaries, {c['n_dropped']} dropped; "
-              f"> {args.tol:g} s from a cut {far['mean']:+.4f} film-SD")
+              f"> {args.tol:g} s from a cut {far_txt}")
 
 
 def _run_ceiling(args) -> None:
@@ -376,14 +396,19 @@ def _run_ceiling(args) -> None:
 def _run_select(args) -> None:
     import json
 
-    import pandas as pd
-
     from . import compare as C
     from .core import write_run
     from .select import select_best
 
     sides = {p: json.loads(Path(p).read_text()) for p in args.runs}
+    C.check_schema(sides)
     first = next(iter(sides.values()))
+    # select re-runs fold logic of the current schema, so its members must be current too
+    from . import BENCH_SCHEMA_VERSION
+    if str(first.get("bench_schema_version")) != str(BENCH_SCHEMA_VERSION):
+        raise BenchError(f"the member runs were written under bench schema {first.get('bench_schema_version')}, "
+                         f"and select scores folds under {BENCH_SCHEMA_VERSION}; rerun the member runs "
+                         "with this psytwill before selecting")
     task = first["task"]
     for p, sd in sides.items():
         if sd["task"] != task:
@@ -397,7 +422,7 @@ def _run_select(args) -> None:
                 else pr.get("model") or sd["tag"])
         if name in runs:
             raise BenchError(f"two runs score member {name!r}")
-        runs[name] = pd.read_csv(Path(p).parent / sd["items_file"])
+        runs[name] = _read_items(Path(p).parent / sd["items_file"])
     within = bool(first["params"].get("within_stimulus"))
     items, summary = select_best(runs, task, statistic=args.statistic, within_stimulus=within,
                                  n_splits=args.n_splits, seed=args.seed, n_boot=args.n_boot)
@@ -408,8 +433,9 @@ def _run_select(args) -> None:
         if k in params:
             params[k] = "B2"
     member_views = {k: v for sd in sides.values() for k, v in (sd.get("view") or {}).items()}
+    # check_schema passed, so every member run agrees on this version
     side = write_run(args.output, task, args.tag, items, summary, params=params, inputs=args.runs,
-                     view=member_views)
+                     view=member_views, bench_schema_version=first["bench_schema_version"])
     print(f"psytwill bench select [{task}, B2 by {args.statistic}]: {len(summary['candidates'])} candidates; chose "
           + ", ".join(f"fold {p['fold']} {p['member']}" for p in summary["folds"]))
     if summary["not_candidates_incomplete"]:
@@ -443,8 +469,6 @@ def _run_reconstruct(args) -> None:
 def _run_compare(args) -> None:
     import json
 
-    import pandas as pd
-
     from . import compare as C
     from .core import write_run
 
@@ -452,9 +476,10 @@ def _run_compare(args) -> None:
     task = sides[0]["task"]
     if sides[1]["task"] != task:
         raise BenchError(f"cannot compare a {task} run with a {sides[1]['task']} run")
+    C.check_schema({"a": sides[0], "b": sides[1]})
     C.check_params(task, sides[0]["params"], sides[1]["params"])
     views = C.check_views(sides[0], sides[1], allow=args.views_differ)
-    items = [pd.read_csv(Path(p).parent / s["items_file"]) for p, s in zip((args.a, args.b), sides)]
+    items = [_read_items(Path(p).parent / s["items_file"]) for p, s in zip((args.a, args.b), sides)]
     if task == "retrieval":
         within = bool(sides[0]["params"].get("within_stimulus"))
         from .core import parse_subsets
@@ -488,14 +513,16 @@ def _run_compare(args) -> None:
                 "b": {"tag": sides[1]["tag"], "sidecar": str(Path(args.b).resolve())}, "views": views}
     params = {k: v for k, v in vars(args).items() if k != "func"}
     side = write_run(args.output, f"compare_{task}", args.tag, joined, summary, params=params, inputs=[args.a, args.b],
-                     view={})
+                     view={}, bench_schema_version=sides[0]["bench_schema_version"])
     print(f"psytwill bench compare [{task}]: {sides[0]['tag']} - {sides[1]['tag']} on {summary['n_items']} items "
           f"(CI unit: {summary['ci_unit']})")
     print(f"  {side}")
     for st in stats:
         d = summary[st]["diff"]
         print(f"  {st}: a {summary[st]['a']:.4f}, b {summary[st]['b']:.4f}, a - b {d['mean']:+.4f} "
-              f"[{d['lo']:+.4f}, {d['hi']:+.4f}] -> {summary[st]['verdict']}")
+              f"[{d['lo']:+.4f}, {d['hi']:+.4f}] -> {summary[st]['verdict']}"
+              + (" (not comparable: the runs' candidate counts differ)"
+                 if st == "top1" and summary.get("top1_comparable") is False else ""))
         if "retention" in summary[st]:
             q = summary[st]["retention"]
             print(f"    retention (a - {summary[st]['retention_chance']}) / (b - {summary[st]['retention_chance']}) "
@@ -625,7 +652,8 @@ def register(sub) -> None:
                     help="table with stimulus_id, duration: each film's scored span, from 0")
     bd.add_argument("--sfa-kernel", help="npz holding <prefix>W (d, k) and <prefix>lam (k,): adds pe_sfa")
     bd.add_argument("--sfa-prefix", default="", help="array-name prefix in --sfa-kernel")
-    bd.add_argument("--tol", type=float, default=1.0, help="half-width of a boundary's window, seconds")
+    bd.add_argument("--tol", type=float, default=1.0,
+                    help="half-width of every window (boundary and control), seconds; rounded to whole bins")
     bd.add_argument("--exclude", type=float, default=2.0, help="controls lie further than this from any boundary")
     bd.add_argument("--n-perm", type=int, default=10_000, help="sign-flip draws")
     _common(bd)

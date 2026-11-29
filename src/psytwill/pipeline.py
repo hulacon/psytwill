@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pandas as pd
 
@@ -27,17 +27,41 @@ from psytwill.sidecar import load_sidecar, model_checkpoint
 from psytwill.spaces import SpaceConfig, detect_spaces, match_spaces
 
 
-def read_scores(path: str | Path) -> pd.DataFrame:
-    """Read a sibling scores CSV/TSV."""
+#: Identifier columns read verbatim. They are keys, not numbers: "001" must
+#: not become 1 (or 1.0 when the column has a gap), and a word stimulus or
+#: voice spelled like a missing value ("null", "NA", "None") is that text.
+#: Only a blank cell is missing.
+VERBATIM_COLUMNS = ("stimulus_id", "voice")
+
+
+def read_scores(
+    path: str | Path,
+    *,
+    text_columns: Sequence[str] = (),
+    columns: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Read a sibling scores CSV/TSV.
+
+    ``text_columns`` are read as strings (a declared-string feature that
+    happens to look numeric); ``columns`` restricts the read to those.
+    """
     path = Path(path)
     if not path.exists():
         raise InputError(f"Input file not found: {path}")
     sep = "\t" if path.suffix.lower() == ".tsv" else ","
+    dtype = {c: str for c in (*VERBATIM_COLUMNS, *text_columns)}
     try:
-        # stimulus_id is a key, not a number: "001" must not become 1 (or
-        # 1.0 when the column has a gap), or the same stimulus keys
-        # differently depending on which CSV carried it.
-        df = pd.read_csv(path, sep=sep, dtype={"stimulus_id": str})
+        # Otherwise the same stimulus keys differently depending on which
+        # CSV carried it.
+        df = pd.read_csv(path, sep=sep, dtype=dtype, usecols=columns)
+        # Default NA parsing read an id spelled like a missing value as NaN;
+        # re-read just those columns verbatim (rare, so the common read is one pass).
+        redo = [c for c in VERBATIM_COLUMNS if c in df.columns and df[c].isna().any()]
+        if redo:
+            raw = pd.read_csv(path, sep=sep, usecols=redo, dtype=str,
+                              keep_default_na=False, na_values=[""])
+            for c in redo:
+                df[c] = raw[c].to_numpy()
     except Exception as exc:
         raise InputError(f"Could not read {path}: {exc}") from exc
     if df.empty:
@@ -117,17 +141,18 @@ def build_quilt(
         Cross mode only: also write the aligned-pairs diagonal series
         (requires equal row counts).
     """
+    cross = input_b is not None
+    if diagonal and not cross:
+        raise InputError("--diagonal requires two inputs (cross mode).")
     df_a = read_scores(input_a)
     meta_a = load_sidecar(input_a)
     spaces_a = detect_spaces(df_a.columns)
-    cross = input_b is not None
 
     if cross:
         df_b = read_scores(input_b)
         meta_b = load_sidecar(input_b)
         spaces_b = detect_spaces(df_b.columns)
         pairs = match_spaces(spaces_a, spaces_b)
-        _assert_checkpoints(pairs, meta_a, meta_b)
         if not pairs:
             raise SpaceError(
                 "No shared or compatible spaces between the two inputs. "
@@ -146,6 +171,9 @@ def build_quilt(
 
     available = sorted({pair[0].name for pair in pairs})
     selected = _select_pairs(pairs, spaces, available)
+    if cross:
+        # only the pairs being computed: a clash elsewhere does not bar them
+        _assert_checkpoints([pair for pair, _ in selected], meta_a, meta_b)
 
     results: list[MatrixResult] = []
     for (space_a, space_b), space_metric in selected:
@@ -159,9 +187,6 @@ def build_quilt(
                 distance=distance,
             )
         )
-
-    if diagonal and not cross:
-        raise InputError("--diagonal requires two inputs (cross mode).")
 
     # Series: transitions (self) or optional diagonal (cross)
     series_records: list[dict] = []

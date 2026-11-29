@@ -29,4 +29,11 @@ items only), which is the mode that is comparable across models.
 
 #: 0.2: sidecars carry `view` ({input: metric view record}, psytwill-space 0.3.0
 #: rule 9.5); `compare` refuses two runs read through different views unless told.
-BENCH_SCHEMA_VERSION = "0.2"
+#: 0.3: same sidecar format, moved values. Boundaries snap to the grid and an
+#: edge boundary is dropped (counted in `n_dropped`); grouped CV folds shuffle
+#: with the seed (nextwindow's film folds too); odd-one-out ties give 1/k
+#: credit; prototypes average unit-normalised replicates and rescale by their
+#: mean norm; rdm ceilings average within-participant ranks scaled to (0, 1);
+#: plus bug fixes that move values. `compare` and `select` refuse runs whose
+#: bench_schema_version differs, or is missing.
+BENCH_SCHEMA_VERSION = "0.3"

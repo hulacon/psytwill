@@ -9,6 +9,7 @@ release moves the earlier family aside instead of overwriting it.
 """
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -339,3 +340,141 @@ def test_cli_registry_ids_are_read_as_written(space, tmp_path):
     assert main(_argv(space, out, registry=reg, kmap=False)) == 0
     img = pd.read_csv(out.parent / "psytwill_space.csv", dtype={"stimulus_id": str})
     assert list(img["stimulus_id"]) == want
+
+
+def test_packed_units_are_item_masked_as_space_project_masks_them(tmp_path):
+    """A time-keyed grain over packed units reads each member through its item masks."""
+    from tests.test_windows import FIT as WFIT, N_UNITS, _packed_table
+
+    table, inputs = _packed_table(tmp_path)
+    assert main(["features", str(table), "--refresh-segments", str(inputs)]) == 0
+    held = [f"ext-tc-unit-{u:03d}" for u in range(N_UNITS // 2)]
+    ex = tmp_path / "held.txt"
+    ex.write_text("\n".join(held) + "\n")
+    sp = tmp_path / "space"
+    assert main(["space", "fit", "--features", str(table), *WFIT, "--exclude-ids", str(ex),
+                 "-o", str(sp), "--stem", "T_t"]) == 0
+    ref = tmp_path / "ref.parquet"
+    assert main(["space", "project", "--features", str(table), "--key", "stimulus_id,time", "--window", "0.5",
+                 "--space", str(sp / "T_t.json"), "-o", str(ref)]) == 0
+    write_usage(tmp_path)
+    rels = tmp_path / "releases"
+    assert main(["space", "release", "write", "--name", "sp", "--version", "0.1.0", "--blocks",
+                 str(sp / "T_t.json"), "--data-root", str(tmp_path), "-o", str(rels)]) == 0
+    reg = tmp_path / "registry.tsv"
+    pd.DataFrame({"stimulus_id": held}).to_csv(reg, sep="\t", index=False)
+    out = tmp_path / "store" / "psytwill_space"
+    assert main(["space", "release", "project", "--release", str(rels / "sp_0.1.0.json"), "--set", "toy",
+                 "--registry", str(reg), "--grain", "-", "T", "stimulus_id,time", str(table), "-o", str(out)]) == 0
+    fam = pd.read_csv(out.parent / "psytwill_space.csv")
+    r = pd.read_parquet(ref)
+    r = r[r["stimulus_id"].astype(str).isin(held)]
+    r = r.assign(stimulus_id=r["stimulus_id"].astype(str), time=r["time"].astype(float))
+    got = fam[["stimulus_id", "time"]].merge(r, on=["stimulus_id", "time"], how="left")
+    assert len(got) == len(fam) == len(held) * 40
+    ours = fam[[c for c in fam.columns if c.startswith("pspace_t_")]].to_numpy()
+    np.testing.assert_allclose(ours, got[sorted(c for c in r.columns if c.startswith("T_"))].to_numpy(),
+                               rtol=1e-5, atol=1e-5)
+    meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
+    assert meta["input"]["grains"]["base"]["window_reads"]["a"]["item_masked_rows"] == 7 * len(held)
+
+
+def test_a_key_map_onto_numeric_looking_registry_ids(space, tmp_path):
+    reg = tmp_path / "numeric.tsv"
+    pd.DataFrame({"stimulus_id": [str(5000 + i) for i in range(N_HELD)], "tid": range(N_HELD)}).to_csv(
+        reg, sep="\t", index=False)
+    kmap = tmp_path / "num_map.csv"
+    pd.DataFrame([{"src_stimulus_id": f"ext-t-{i:04d}", "src_chunk_idx": 1000 + N_CAP * i + c,
+                   "stimulus_id": str(5000 + i), "chunk_idx": N_CAP * i + c}
+                  for i in range(N_HELD) for c in range(N_CAP)]).to_csv(kmap, index=False)
+    out = tmp_path / "num" / "psytwill_space"
+    argv = _argv(space, out, registry=reg, kmap=False) + ["--key-map", f"chunks={kmap}"]
+    assert main(argv) == 0
+    cap = pd.read_csv(out.parent / "psytwill_space_chunks.csv", dtype={"stimulus_id": str})
+    assert cap["stimulus_id"].iloc[0] == "5000"
+
+
+def test_read_key_map_keeps_ids_as_text_and_refuses_missing_keys(tmp_path):
+    from psytwill.release_project import read_key_map
+    from psytwill.exceptions import SpaceError
+
+    p = tmp_path / "m.csv"
+    p.write_text("src_stimulus_id,src_chunk_idx,stimulus_id,chunk_idx\n007,10,0042,0\n008,11,NA,1\n")
+    m = read_key_map(p, ["stimulus_id", "chunk_idx"])
+    assert m[("007", 10.0)] == ("0042", 0.0) and m[("008", 11.0)] == ("NA", 1.0)
+    p.write_text("src_stimulus_id,src_chunk_idx,stimulus_id,chunk_idx\na,10,x,\nb,11,y,\n")
+    with pytest.raises(SpaceError, match="missing"):
+        read_key_map(p, ["stimulus_id", "chunk_idx"])
+
+
+def test_relation_leak_guard_honours_the_fit_exclusion_list(tmp_path):
+    from psytwill.exceptions import SpaceError
+    from psytwill.release_project import relation_leak_guard
+
+    a, b, ex = tmp_path / "a.csv", tmp_path / "b.csv", tmp_path / "ex.txt"
+    for p in (a, b):
+        p.write_text("stimulus_id,x_000\n001,0.1\n002,0.2\n")
+    manifest = {"name": "R", "sides": {"a": {"scores": str(a)}, "b": {"scores": str(b)}}}
+    with pytest.raises(SpaceError, match="a leak"):  # ids read as text: "001" is not "1"
+        relation_leak_guard(manifest, {"001"})
+    ex.write_text("001\n")
+    out = relation_leak_guard({**manifest, "exclude_ids_file": str(ex)}, {"001"})
+    assert out["exclude_ids_file"] == str(ex)
+    with pytest.raises(SpaceError, match="a leak"):
+        relation_leak_guard({**manifest, "exclude_ids_file": str(ex)}, {"001", "002"})
+
+
+def test_a_release_of_another_name_moves_the_family_aside(space, tmp_path):
+    rels = tmp_path / "other_releases"
+    sp = space["sp"]
+    assert main(["space", "release", "write", "--name", "baseline", "--version", "0.1.0", "--model-prefix", "pspace",
+                 "--blocks", str(sp / "V_t.json"), str(sp / "L_t.json"), "--relations", str(sp / "rel" / "VL_t.json"),
+                 "--data-root", str(space["tmp"]), "-o", str(rels)]) == 0
+    out = tmp_path / "named" / "psytwill_space"
+    assert main(_argv(space, out)) == 0
+    argv = _argv(space, out)
+    argv[argv.index("--release") + 1] = str(rels / "baseline_0.1.0.json")
+    assert main(argv) == 0
+    meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
+    assert meta["input"]["release_name"] == "baseline" and meta["input"]["archived_previous"]
+    assert (Path(meta["input"]["archived_previous"]) / "psytwill_space_chunks.csv").exists()
+
+
+def test_archiving_finds_tables_written_from_another_directory(space, tmp_path, monkeypatch):
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert main(_argv(space, Path("rel") / "psytwill_space")) == 0
+    monkeypatch.chdir(tmp_path / "sub")
+    assert main(_argv(space, Path("..") / "rel" / "psytwill_space", version="0.2.0")) == 0
+    old = tmp_path / "rel" / "psytwill_space_0.1.0"
+    assert (old / "psytwill_space.csv").exists() and (old / "psytwill_space_chunks.csv").exists()
+
+
+def test_csv_key_columns_round_trip_and_coordinates_keep_six_digits(space, tmp_path, monkeypatch):
+    """Float keys past 6 significant digits stay distinct and exact; coordinates stay %.6g."""
+    import psytwill.release_project as rp
+
+    real = rp.project_grain
+    times = [1000.125, 100000.0, 100000.5, 12345.678901]
+
+    def timed(release, grain, spaces, id_map):
+        res = real(release, grain, spaces, id_map)
+        if grain.table:  # keep only the base (V) grain, re-keyed by a fine time grid
+            return res
+        res.grain = rp.Grain(table="", block=grain.block, key=["stimulus_id", "time"], features=grain.features)
+        res.keys = [(sid, times[i % len(times)]) for i, (sid,) in enumerate(res.keys)]
+        return res
+
+    monkeypatch.setattr(rp, "project_grain", timed)
+    out = tmp_path / "fam"
+    assert main(_argv(space, out)) == 0
+    text = pd.read_csv(out.parent / "fam.csv", dtype=str, keep_default_na=False)
+    assert text["time"].map(float).tolist() == [times[i % len(times)] for i in range(len(text))]  # exact
+    assert text["time"].iloc[:4].tolist() == ["1000.125", "100000.0", "100000.5", "12345.678901"]
+    fam = pd.read_csv(out.parent / "fam.csv")
+    assert not fam.duplicated(subset=["stimulus_id", "time"]).any()
+    coord = text[[c for c in text.columns if c.startswith("pspace_v_")]].stack()
+    coord = coord[coord != ""]
+    assert len(coord) and all(v == "%.6g" % float(v) for v in coord)
+    chunks = pd.read_csv(out.parent / "fam_chunks.csv", dtype=str, keep_default_na=False)
+    assert chunks["chunk_idx"].str.fullmatch(r"\d+").all()  # integer keys stay integers

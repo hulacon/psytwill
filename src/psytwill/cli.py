@@ -295,6 +295,7 @@ def _compose_media(args: argparse.Namespace) -> dict:
             image_frac=args.image_frac,
             bg_gray=args.bg_gray,
             scale=args.media_scale,
+            min_coverage=args.min_coverage,
         )
     return out
 
@@ -1457,7 +1458,7 @@ def _run_space_subspaces(args: argparse.Namespace) -> None:
                               "n_units": int(len({su.unit_of(x) for x in fh.labels})), **ih})
             say(f"half {h}: {fh.manifest['n_rows']} rows; S {oh['S'].raw_dim} dims")
         ref = W[:, read_cols]
-        gate = su.reproducibility(halves, ref[np.isfinite(ref).all(axis=1)], n_random=args.n_random,
+        gate = su.reproducibility(halves, ref, n_random=args.n_random,
                                   seed=args.half_seed, msc_min=args.gate_msc, margin=args.gate_margin)
         gate.insert(2, "dim", [objs[n].dim if n in objs else 0 for n in gate["object"]])
         for n, p in zip(gate["object"], gate["passed"]):
@@ -1878,7 +1879,8 @@ def _run_relate_check(args: argparse.Namespace) -> None:
     rm = fit.manifest["r_min"]
     q = f"q{100 * (1 - args.alpha):g}"
     print(f"psytwill space relate check [{fit.name}, k={fit.k}] on {res.n} paired rows: "
-          f"{res.count} of {fit.k} components at r >= {rm:.3f}, prefix {res.prefix} "
+          f"{res.count} of {fit.k} components at r >= {rm:.3f}{f' and > null {q}' if args.n_perm else ''}, "
+          f"prefix {res.prefix} "
           f"(fit: k = {fit.k}); first r {res.r[0]:.3f}, k-th {res.r[-1]:.3f}, null {q} max {res.null_q.max():.3f}")
     if args.output:
         cv = fit.manifest["r_cv"][: fit.k]
@@ -2232,14 +2234,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--permutations",
         type=int,
         default=250,
-        help="Null draws for the per-component threshold (0 skips; the "
-        "shared count is then undefined)",
+        help="Null draws for each component's permutation p (0 skips; the "
+        "shared count is then undefined). Values below ceil(1/alpha) - 1, "
+        "with alpha = --prefix-alpha, are refused",
     )
     d.add_argument(
         "--prefix-alpha",
         type=float,
         default=0.01,
-        help="Per-component null quantile a component must clear",
+        help="Permutation p a component must reach to count as shared "
+        "(p <= alpha); it also sets the permutation floor on --permutations",
     )
     d.set_defaults(func=_run_decompose)
 

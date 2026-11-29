@@ -20,7 +20,9 @@ Assembles, for each film, everything the timeline viewer renders:
   ``movies_<family>_{frames,audio_frames,transcript_chunks}`` table (e.g.
   the ``psytwill_space`` block scores) becomes a 2D MDS trajectory, found
   by file name alone; family rows are embeddings, so they never become
-  lanes. Their time stamps are put on the battery table's convention.
+  lanes. Their time stamps are put on the battery table's convention
+  (compose's rule: every battery model's stamp over the shown films
+  must agree; the grid is inferred per film and model).
 - **media references** — the ``frames/`` screengrab times and the
   ``audio.m4a`` track, both relative paths resolved by the page.
 
@@ -141,15 +143,27 @@ def film_slugs(tables: dict[str, pd.DataFrame]) -> list[str]:
     return sorted(slugs)
 
 
-def _series_from_times(sub: pd.DataFrame, modality: str) -> list[dict]:
-    """Time-aligned series dicts for one film from one table."""
+def _series_from_times(sub: pd.DataFrame, modality: str,
+                       dropped: dict[str, int] | None = None) -> list[dict]:
+    """Time-aligned series dicts for one film from one table.
+
+    Rows with a missing value are absent; rows with a non-finite value or
+    time (``±inf`` loudness of digital silence, a ``NaN`` time) cannot be
+    placed or drawn, are left out too, and are counted in ``dropped``.
+    """
     out = []
     for (model, feature), grp in sub.groupby(["model", "feature"], sort=True):
-        grp = grp.dropna(subset=["value"]).sort_values("time")
-        if grp.empty:
-            continue
+        grp = grp.dropna(subset=["value"])
         t = grp["time"].to_numpy(dtype=float)
-        v = [_round5(x) for x in grp["value"].to_numpy(dtype=float)]
+        vals = grp["value"].to_numpy(dtype=float)
+        ok = np.isfinite(t) & np.isfinite(vals)
+        if dropped is not None:
+            dropped["values"] += int((~ok).sum())
+        order = np.argsort(t[ok], kind="stable")
+        t, vals = t[ok][order], vals[ok][order]
+        if not t.size:
+            continue
+        v = [_round5(x) for x in vals]
         entry = {"m": modality, "model": model, "f": feature}
         dt = np.diff(t)
         if len(t) > 2 and dt.size and np.ptp(dt) < GRID_TOLERANCE:
@@ -163,7 +177,8 @@ def _series_from_times(sub: pd.DataFrame, modality: str) -> list[dict]:
 def _series_from_index(sub: pd.DataFrame, modality: str, grain: str,
                        index: dict[tuple[int, int], int] | dict[int, int],
                        n: int,
-                       chunk_base: dict[int, int] | None = None) -> list[dict]:
+                       chunk_base: dict[int, int] | None = None,
+                       dropped: dict[str, int] | None = None) -> list[dict]:
     """Index-aligned series (values in words/chunks order, null where absent).
 
     Word-grain rows carry word2psy's *global* running ``word_idx`` over its
@@ -189,6 +204,10 @@ def _series_from_index(sub: pd.DataFrame, modality: str, grain: str,
         else:
             keys = grp["chunk_idx"].astype(int)
         for key, value in zip(keys, grp["value"].to_numpy(dtype=float)):
+            if not np.isfinite(value):   # cannot be drawn; counted, left null
+                if dropped is not None:
+                    dropped["values"] += 1
+                continue
             pos = index.get(key)
             if pos is not None:
                 v[pos] = _round5(value)
@@ -198,10 +217,13 @@ def _series_from_index(sub: pd.DataFrame, modality: str, grain: str,
     return out
 
 
-def _captions(sub: pd.DataFrame) -> list[list]:
+def _captions(sub: pd.DataFrame, dropped: dict[str, int] | None = None) -> list[list]:
     """[[time, text], ...] change-points from the per-frame caption model."""
     cap = sub[(sub["model"] == CAPTION_MODEL) & sub["value_str"].notna()]
-    cap = cap.sort_values("time")
+    timed = np.isfinite(cap["time"].to_numpy(dtype=float))
+    if dropped is not None:
+        dropped["values"] += int((~timed).sum())
+    cap = cap[timed].sort_values("time")
     out: list[list] = []
     for t, text in zip(cap["time"], cap["value_str"]):
         if not out or out[-1][1] != text:
@@ -248,13 +270,23 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
             continue
         word_grain = stem == "movies_transcript_words"
         cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
-        df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims)])
+        df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
+                                                          ("model", "==", model)])
+        if df.empty:
+            warnings.warn(f"{path.name} has no rows of model {model} carrying "
+                          f"{model}_NNN columns — {modality} projection skipped")
+            continue
+        if word_grain:
+            # the chunk/word rebase comes from the lanes' rows, so tokens
+            # this model drops (OOV) cannot move it
+            keys = _film_keys(path, slug_media, ["chunk_idx", "word_idx"])
         for slug, media in slug_media.items():
             sub = df[df["stimulus_id"] == slug]
             if sub.empty:
                 continue
             if word_grain:
-                entry = _project_words(sub, modality, model, media)
+                entry = _project_words(sub, modality, model, media,
+                                       keys.get(slug))
             else:
                 entry = _project_times(sub, modality, model)
             if entry is not None:
@@ -263,6 +295,20 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
                       f"({len(entry['xy'])} points)")
         del df
     return out
+
+
+def _film_keys(path: Path, slugs, columns: list[str]) -> dict[str, pd.DataFrame]:
+    """Distinct ``columns`` per film over one table's scalar-feature rows —
+    the rows the lanes are built from (:func:`load_scalar_table`), so a
+    trajectory's chunk/word rebase and the lanes' share one reference."""
+    keep = scalar_features(path)
+    if not keep:
+        return {}
+    df = pd.read_parquet(path, columns=["stimulus_id", *columns],
+                         filters=[("stimulus_id", "in", list(slugs)),
+                                  ("feature", "in", keep)])
+    df = df.dropna().drop_duplicates()
+    return {slug: grp for slug, grp in df.groupby("stimulus_id", sort=False)}
 
 
 def discover_families(features_dir: Path) -> list[tuple[str, str, Path]]:
@@ -281,17 +327,77 @@ def discover_families(features_dir: Path) -> list[tuple[str, str, Path]]:
     return out
 
 
-def _stamp_shift(features_dir: Path, stream: str, times: np.ndarray) -> float:
-    """Seconds to add to a family table's ``time`` so it uses the battery
-    table's stamp for the same stream (bin start vs bin center).
+def _battery_times(features_dir: Path, stream: str, slugs) -> pd.DataFrame | None:
+    """Distinct ``(model, time)`` rows of the battery table for ``stream``
+    over the shown films (``slugs``) — the stamp reference for a family
+    table's time stream; None when there is no battery table.
+
+    Streamed: a battery table has a row per (film, model, feature, time),
+    every feature of a model on one grid, so a whole-table read costs GBs
+    for a few thousand distinct stamps. Batches of the three needed columns
+    are filtered to the shown films and reduced to per-(film, model) unique
+    times as they arrive; the peak is about one row group of three columns,
+    and the result is the same as reading every row and dropping
+    duplicates."""
+    import pyarrow.parquet as pq
+
+    ref_path = Path(features_dir) / f"movies_{stream}_features.parquet"
+    if not ref_path.exists():
+        return None
+    shown = list(slugs)
+    seen: dict[tuple[str, str], set[float]] = {}
+    for batch in pq.ParquetFile(ref_path).iter_batches(
+            columns=["stimulus_id", "model", "time"]):
+        df = batch.to_pandas()
+        df = df[df["stimulus_id"].isin(shown)].dropna(subset=["model", "time"])
+        for (film, model), t in df.groupby(["stimulus_id", "model"],
+                                           sort=False, observed=True)["time"]:
+            seen.setdefault((str(film), str(model)), set()).update(
+                t.to_numpy(dtype=float).tolist())
+    models = [m for (_, m), ts in seen.items() for _ in ts]
+    times = [t for ts in seen.values() for t in ts]
+    return (pd.DataFrame({"model": models, "time": np.asarray(times, dtype=float)})
+            .drop_duplicates().reset_index(drop=True))
+
+
+def _battery_stamp(ref: pd.DataFrame | None, stream: str,
+                   window: float) -> str | None:
+    """The battery table's stamp on a ``window`` grid, by compose's rule
+    (:func:`psytwill.compose._stream_stamps`): each model's own stamp over
+    the shown films, and every model must agree — a disagreement is an
+    :class:`InputError`, never settled by whichever model was read first.
+    None when no battery model has a time."""
+    from psytwill.compose import grid_stamp
+
+    if ref is None:
+        return None
+    found: dict[str, str] = {}
+    for model, grp in ref.groupby("model", sort=True):
+        st = grid_stamp(grp["time"].to_numpy(dtype=float), window)
+        if st is not None:
+            found[str(model)] = st
+    kinds = set(found.values())
+    if len(kinds) > 1:
+        raise InputError(
+            f"movies_{stream}: battery models disagree on stamping on a "
+            f"{window:g}s grid ({found}); a family trajectory cannot be put "
+            "on one convention — re-aggregate the battery table on one grid.")
+    return kinds.pop() if kinds else None
+
+
+def _stamp_shift(times: np.ndarray, ref_stamp) -> float:
+    """Seconds to add to one (film, model) of a family table's ``time`` so
+    it uses the battery table's stamp for the same stream (bin start vs bin
+    center).
 
     The stores disagree (visual groups stamp starts, audio groups centers)
     and a projection family stamps starts everywhere, so a family audio
     point would sit a quarter second before the battery lane it belongs
-    beside. The battery table is the reference; without one, no shift.
+    beside. The window is inferred from these times alone (their smallest
+    step), so another film or model on another grid cannot set it;
+    ``ref_stamp(window)`` gives the battery's stamp on that grid
+    (:func:`_battery_stamp`). Without a reference, no shift.
     """
-    import pyarrow.parquet as pq
-
     from psytwill.compose import grid_stamp
 
     t = np.unique(np.asarray(times, dtype=float))
@@ -299,15 +405,11 @@ def _stamp_shift(features_dir: Path, stream: str, times: np.ndarray) -> float:
     if t.size < 2:
         return 0.0
     window = float(np.min(np.diff(t)))
-    ref_path = Path(features_dir) / f"movies_{stream}_features.parquet"
-    if not ref_path.exists():
-        return 0.0
-    ref = pq.ParquetFile(ref_path).read_row_group(0, columns=["time"])["time"]
-    ref_stamp = grid_stamp(ref.to_numpy(zero_copy_only=False), window)
     stamp = grid_stamp(t, window)
-    if ref_stamp is None or stamp is None or ref_stamp == stamp:
+    ref = ref_stamp(window)
+    if ref is None or stamp is None or ref == stamp:
         return 0.0
-    return window / 2 if ref_stamp == "center" else -window / 2
+    return window / 2 if ref == "center" else -window / 2
 
 
 def compute_family_projections(features_dir: Path,
@@ -316,12 +418,26 @@ def compute_family_projections(features_dir: Path,
     family table (e.g. ``psytwill_space``: ``pspace_v``, ``pspace_a``, ...).
 
     Rows are the payload — no family is named here. Time-grid streams are
-    put on the battery's stamp; chunk-grain rows are placed at their
-    transcript chunk's midpoint (same global-index rebase as the battery's
-    chunk lanes), so every family trajectory is ``align="times"``.
+    put on the battery's stamp, per (film, model) (:func:`_stamp_shift`;
+    battery models that disagree raise :class:`InputError`); chunk-grain
+    rows are placed at their transcript chunk's midpoint (same global-index
+    rebase as the battery's chunk lanes), so every family trajectory is
+    ``align="times"``.
     """
     features_dir = Path(features_dir)
     out: dict[str, list[dict]] = {slug: [] for slug in slug_media}
+    battery: dict[str, pd.DataFrame | None] = {}
+    stamps: dict[tuple[str, float], str | None] = {}
+
+    def battery_stamp(stream: str, window: float) -> str | None:
+        # one battery read per stream, one stamp per (stream, grid)
+        if stream not in battery:
+            battery[stream] = _battery_times(features_dir, stream, slug_media)
+        key = (stream, round(window, 9))
+        if key not in stamps:
+            stamps[key] = _battery_stamp(battery[stream], stream, window)
+        return stamps[key]
+
     for family, stream, path in discover_families(features_dir):
         modality, grain = FAMILY_STREAMS[stream]
         cols = ["stimulus_id", "time", "chunk_idx", "model", "feature", "value"]
@@ -329,15 +445,26 @@ def compute_family_projections(features_dir: Path,
                              filters=[("stimulus_id", "in", list(slug_media))])
         if df.empty:
             continue
-        shift = _stamp_shift(features_dir, stream, df["time"]) if grain == "time" else 0.0
-        if shift:
-            df["time"] = df["time"] + shift
+        if grain == "chunk":
+            # the film's first chunk comes from the battery table's rows (the
+            # lanes' reference), else from every model of the family — never
+            # one model's rows, which may lack it
+            battery = features_dir / f"movies_{stream}_features.parquet"
+            ref = (_film_keys(battery, slug_media, ["chunk_idx"])
+                   if battery.exists() else {})
+            chunk0 = {slug: int((ref[slug] if slug in ref else grp)["chunk_idx"].min())
+                      for slug, grp in df.groupby("stimulus_id", sort=False)}
         for model, mdf in df.groupby("model", sort=True):
             for slug, sub in mdf.groupby("stimulus_id", sort=True):
                 if grain == "time":
+                    shift = _stamp_shift(
+                        sub["time"], lambda w, s=stream: battery_stamp(s, w))
+                    if shift:
+                        sub = sub.assign(time=sub["time"] + shift)
                     entry = _project_times(sub, modality, model)
                 else:
-                    entry = _project_chunks(sub, modality, model, slug_media[slug])
+                    entry = _project_chunks(sub, modality, model, slug_media[slug],
+                                            chunk0.get(slug))
                 if entry is None:
                     continue
                 entry["family"] = family
@@ -348,13 +475,31 @@ def compute_family_projections(features_dir: Path,
     return out
 
 
+def _finite_points(wide: pd.DataFrame, modality: str, model: str,
+                   timed: bool = False) -> pd.DataFrame:
+    """Trajectory points whose every dimension (and, if ``timed``, whose
+    time) is finite; ``±inf`` cannot be scaled or shipped, so the rest are
+    left out, with a warning naming the count."""
+    ok = np.isfinite(wide.to_numpy(dtype=float)).all(axis=1)
+    if timed:
+        ok &= np.isfinite(wide.index.to_numpy(dtype=float))
+    if not ok.all():
+        warnings.warn(f"{modality}/{model}: {int((~ok).sum())} point(s) with a "
+                      "non-finite value or time left out of the trajectory")
+    return wide[ok]
+
+
 def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
-                    media: dict) -> dict | None:
-    """Chunk-grain trajectory placed at each transcript chunk's midpoint."""
-    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int)
-                     - int(sub["chunk_idx"].min()))
-    wide = sub.pivot_table(index="chunk_idx", columns="feature",
-                           values="value", sort=True).dropna()
+                    media: dict, chunk0: int | None = None) -> dict | None:
+    """Chunk-grain trajectory placed at each transcript chunk's midpoint.
+    ``chunk0`` is the film's first global chunk index (the rebase); without
+    it, this model's own first row is."""
+    if chunk0 is None:
+        chunk0 = int(sub["chunk_idx"].min())
+    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int) - chunk0)
+    wide = _finite_points(sub.pivot_table(index="chunk_idx", columns="feature",
+                                          values="value", sort=True).dropna(),
+                          modality, model)
     mid = {c[2]: (c[0] + c[1]) / 2 for c in media["chunks"]}
     wide = wide[[c in mid for c in wide.index]]
     if len(wide) < 3:
@@ -366,8 +511,9 @@ def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
 
 
 def _project_times(sub: pd.DataFrame, modality: str, model: str) -> dict | None:
-    wide = sub.pivot_table(index="time", columns="feature", values="value",
-                           sort=True).dropna()
+    wide = _finite_points(sub.pivot_table(index="time", columns="feature",
+                                          values="value", sort=True).dropna(),
+                          modality, model, timed=True)
     if len(wide) < 3:
         return None
     xy = _mds_2d(wide.to_numpy(dtype=float))
@@ -377,14 +523,20 @@ def _project_times(sub: pd.DataFrame, modality: str, model: str) -> dict | None:
 
 
 def _project_words(sub: pd.DataFrame, modality: str, model: str,
-                   media: dict) -> dict | None:
+                   media: dict, keys: pd.DataFrame | None = None) -> dict | None:
     """Word-grain trajectory, aligned to the payload's words like any
-    word series (same corpus-global chunk/word rebase)."""
-    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int)
-                     - int(sub["chunk_idx"].min()))
-    chunk_base = sub.groupby("chunk_idx")["word_idx"].min().astype(int).to_dict()
-    wide = sub.pivot_table(index=["chunk_idx", "word_idx"], columns="feature",
-                           values="value", sort=True).dropna()
+    word series (same corpus-global chunk/word rebase). ``keys`` holds the
+    film's ``chunk_idx``/``word_idx`` over the lanes' rows of the table —
+    the rebase reference; without it, this model's own rows are."""
+    ref = sub if keys is None or keys.empty else keys
+    chunk0 = int(ref["chunk_idx"].min())
+    ref = ref.assign(chunk_idx=ref["chunk_idx"].astype(int) - chunk0)
+    sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int) - chunk0)
+    chunk_base = ref.groupby("chunk_idx")["word_idx"].min().astype(int).to_dict()
+    wide = _finite_points(sub.pivot_table(index=["chunk_idx", "word_idx"],
+                                          columns="feature", values="value",
+                                          sort=True).dropna(),
+                          modality, model)
     if len(wide) < 3:
         return None
     xy = _mds_2d(wide.to_numpy(dtype=float))
@@ -429,6 +581,17 @@ def _read_csv(path: Path, required: list[str]) -> pd.DataFrame | None:
     return df
 
 
+def _timed(df: pd.DataFrame | None, dropped: list[int]) -> pd.DataFrame | None:
+    """Rows with finite onset and offset; the rest cannot sit on the
+    timeline (and the payload is strict JSON), so they are counted out."""
+    if df is None:
+        return None
+    ok = (np.isfinite(df["onset"].to_numpy(dtype=float))
+          & np.isfinite(df["offset"].to_numpy(dtype=float)))
+    dropped[0] += int((~ok).sum())
+    return df[ok]
+
+
 def film_media(film_dir: Path) -> dict:
     """Frames, audio, transcript words/chunks and speaker turns for one film.
 
@@ -447,13 +610,17 @@ def film_media(film_dir: Path) -> dict:
             except ValueError:
                 continue
         if times:
-            media["frames"] = sorted(_round5(t) for t in times)
+            # exact stamps: the page rebuilds each file name from them
+            # (frame_<t.toFixed(3)>.jpg), so no significant-digit rounding
+            media["frames"] = sorted(times)
             media["frames_dir"] = f"{slug}/frames"
     if (film_dir / "audio.m4a").exists():
         media["audio"] = f"{slug}/audio.m4a"
 
-    words_df = _read_csv(film_dir / "transcribe_transcript_words.csv",
-                         ["word", "onset", "offset", "chunk_idx", "word_idx"])
+    untimed = [0]
+    words_df = _timed(_read_csv(film_dir / "transcribe_transcript_words.csv",
+                                ["word", "onset", "offset", "chunk_idx", "word_idx"]),
+                      untimed)
     words: list[list] = []
     if words_df is not None:
         for r in words_df.itertuples():
@@ -461,8 +628,9 @@ def film_media(film_dir: Path) -> dict:
                           int(r.chunk_idx), int(r.word_idx), str(r.word)])
     media["words"] = words
 
-    chunks_df = _read_csv(film_dir / "transcribe_transcript.csv",
-                          ["onset", "offset", "chunk_idx", "transcribe_text"])
+    chunks_df = _timed(_read_csv(film_dir / "transcribe_transcript.csv",
+                                 ["onset", "offset", "chunk_idx", "transcribe_text"]),
+                       untimed)
     chunks: list[list] = []
     if chunks_df is not None:
         for r in chunks_df.itertuples():
@@ -470,14 +638,17 @@ def film_media(film_dir: Path) -> dict:
                            int(r.chunk_idx), str(r.transcribe_text)])
     media["chunks"] = chunks
 
-    spk_df = _read_csv(film_dir / "diarize_speakers.csv",
-                       ["speaker", "onset", "offset"])
+    spk_df = _timed(_read_csv(film_dir / "diarize_speakers.csv",
+                              ["speaker", "onset", "offset"]), untimed)
     speakers: list[list] = []
     if spk_df is not None:
         for r in spk_df.itertuples():
             speakers.append([_round5(float(r.onset)), _round5(float(r.offset)),
                              str(r.speaker)])
     media["speakers"] = speakers
+    if untimed[0]:
+        warnings.warn(f"{slug}: {untimed[0]} transcript/speaker row(s) with a "
+                      "non-finite onset or offset left out of the viewer")
     return media
 
 
@@ -499,6 +670,7 @@ def film_payload(slug: str, tables: dict[str, pd.DataFrame],
 
     series: list[dict] = []
     captions: list[list] = []
+    dropped = {"values": 0}
     for stem, (modality, grain) in TABLES.items():
         df = tables.get(stem)
         if df is None or df.empty:
@@ -507,10 +679,10 @@ def film_payload(slug: str, tables: dict[str, pd.DataFrame],
         if sub.empty:
             continue
         if stem == "movies_frames":
-            captions = _captions(sub)
+            captions = _captions(sub, dropped)
             sub = sub[sub["model"] != CAPTION_MODEL]
         if grain == "time":
-            series.extend(_series_from_times(sub, modality))
+            series.extend(_series_from_times(sub, modality, dropped))
             continue
         # word2psy numbers chunks GLOBALLY over the whole concatenated
         # transcript corpus (film N's first chunk is not 0), while the
@@ -525,21 +697,30 @@ def film_payload(slug: str, tables: dict[str, pd.DataFrame],
                           .min().astype(int).to_dict())
             series.extend(_series_from_index(sub, modality, "word",
                                              word_index, len(media["words"]),
-                                             chunk_base))
+                                             chunk_base, dropped))
         else:
             series.extend(_series_from_index(sub, modality, "chunk",
-                                             chunk_index, len(media["chunks"])))
+                                             chunk_index, len(media["chunks"]),
+                                             dropped=dropped))
+    if dropped["values"]:
+        warnings.warn(f"{slug}: {dropped['values']} feature row(s) with a "
+                      "non-finite value or time left out of the viewer")
 
-    duration = 0.0
+    # the latest time anything in the payload reaches (the view and seek
+    # range); no list is assumed sorted
+    ends = [0.0]
     for entry in series:
         if entry["align"] == "grid":
-            duration = max(duration, entry["t0"] + entry["dt"] * (len(entry["v"]) - 1))
+            ends.append(entry["t0"] + entry["dt"] * (len(entry["v"]) - 1))
         elif entry["align"] == "times":
-            duration = max(duration, entry["t"][-1])
-    if media["frames"]:
-        duration = max(duration, media["frames"][-1])
-    if media["words"]:
-        duration = max(duration, media["words"][-1][1])
+            ends.append(max(entry["t"]))
+    for entry in projections or []:
+        if entry.get("align") == "times" and entry.get("t"):
+            ends.append(max(entry["t"]))
+    ends += media["frames"]
+    ends += [c[0] for c in captions]
+    ends += [row[1] for key in ("words", "chunks", "speakers") for row in media[key]]
+    duration = max(ends)
 
     payload = {
         "slug": slug,
@@ -572,8 +753,10 @@ def load_registry(registry: Path) -> dict[str, dict]:
         raise InputError(f"{path} has no stimulus_id column — not a "
                          "stimulus-registry table")
     # empty cells are None, not NaN: the payload is strict JSON
+    # (records, not iterrows: a per-row Series re-infers its dtype and can
+    # turn None back into NaN when the row's other cells are all text)
     df = df.astype(object).where(df.notna(), None)
-    return {r["stimulus_id"]: r.to_dict() for _, r in df.iterrows()}
+    return {r["stimulus_id"]: r for r in df.to_dict("records")}
 
 
 def payload_js(payload: dict) -> str:

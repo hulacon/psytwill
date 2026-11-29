@@ -78,6 +78,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_registry:
         reg = pd.read_csv(args.check_registry, sep="\t")
         pairs = joined.drop_duplicates("nsdId").set_index("nsdId").cocoId
+        unknown = reg[~reg.nsdId.isin(pairs.index)]
+        if len(unknown):
+            raise SystemExit(
+                f"{len(unknown)} registry rows name an nsdId outside the stim info's "
+                f"1..{len(info)} (first: {unknown.iloc[0].to_dict()}) — check nsdId basing"
+            )
         bad = reg[reg.cocoId.values != pairs.loc[reg.nsdId].values]
         if len(bad):
             raise SystemExit(
@@ -97,14 +103,20 @@ def main(argv: list[str] | None = None) -> int:
     tidy["caption"] = tidy.caption.str.strip()
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    tidy.to_parquet(out, index=False)
+    # through .part files: a torn table must not look written (extract.py inputs reads it if present)
+    tmp = out.with_name(out.name + ".part")
+    tidy.to_parquet(tmp, index=False)
     meta = {
         "source": "COCO 2017 caption annotations (CC-BY) x nsd_stim_info_merged",
         "n_images": int(tidy.nsd_id.nunique()),
         "n_captions": len(tidy),
         "id_namespace": "ext-nsd-<nsdId, 1-based, 6-digit>",
     }
-    out.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    meta_path = out.with_suffix(".meta.json")
+    meta_tmp = meta_path.with_name(meta_path.name + ".part")
+    meta_tmp.write_text(json.dumps(meta, indent=2) + "\n")
+    meta_tmp.replace(meta_path)
+    tmp.replace(out)  # the table last: its presence is what consumers check
     print(f"{len(tidy)} captions over {meta['n_images']} images -> {out}")
     return 0
 

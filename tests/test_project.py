@@ -248,3 +248,59 @@ def test_bins_between_many_nested_intervals_go_to_the_containing_one():
               for t in np.arange(0.0, 10.0, 0.5)}
     expect.update({12.0: 4, 12.5: 4})
     assert owner == expect  # 10.0-11.5 and 13.0+ lie in no interval
+
+
+def test_a_word_table_as_index_is_refused_not_truncated(tmp_path, gridded):
+    words = pd.DataFrame({"stimulus_id": ["clipA"] * 2, "chunk_idx": [0, 0], "word_idx": [0, 1],
+                          "onset": [0.0, 1.0], "offset": [1.0, 3.0], "model": "w",
+                          "feature": "w0", "value": [0.1, 0.2]})
+    p = tmp_path / "words.parquet"
+    words.to_parquet(p, index=False)
+    with pytest.raises(InputError, match="chunk_idx"):
+        project_onto_intervals(gridded, p, window=0.5)
+
+
+def test_an_all_nan_model_keeps_its_n_pooled_and_its_rows(tmp_path, intervals):
+    rows = [("clipA", t, "vis", "f0", float(t)) for t in np.arange(0, 4, 0.5)]
+    rows += [("clipA", t, "gone", "g0", np.nan) for t in np.arange(0, 4, 0.5)]
+    p = tmp_path / "g.parquet"
+    long_form(rows).to_parquet(p, index=False)
+    out, meta = project_onto_intervals(p, intervals, window=0.5)
+    assert "gone" in meta["models"]
+    n = out[out["feature"] == "gone_n_pooled"]
+    assert len(n) == 3 and (n["value"] == 0).all()
+
+
+@pytest.mark.parametrize("half", ["odd", "even"])
+def test_a_model_with_no_bins_in_one_half_keeps_its_rows(tmp_path, intervals, half):
+    rows = [("clipA", t, "vis", "f0", float(t)) for t in np.arange(0, 4, 0.5)]
+    rows += [("clipA", 0.0, "one", "o0", 1.0)]  # a single bin: rank 0 of [0, 1)
+    p = tmp_path / "g.parquet"
+    long_form(rows).to_parquet(p, index=False)
+    out, meta = project_onto_intervals(p, intervals, window=0.5, bins=half)
+    assert "one" in meta["models"]
+    assert len(out[out["feature"] == "o0"]) == 3
+    assert len(out[out["feature"] == "one_n_pooled"]) == 3
+    assert out.loc[out["feature"] == "o0", "extractor"].notna().all()
+
+
+def test_odd_even_ranks_are_shared_across_models(tmp_path, intervals):
+    # in [1, 3) "dense" has bins 1.0..2.5 (ranks 0..3); "sparse" has only
+    # 1.5 and 2.5, both odd on the shared clock, so its even half is empty
+    rows = [("clipA", t, "dense", "d0", float(t)) for t in np.arange(0, 4, 0.5)]
+    rows += [("clipA", t, "sparse", "s0", float(t)) for t in (1.5, 2.5)]
+    p = tmp_path / "g.parquet"
+    long_form(rows).to_parquet(p, index=False)
+    odd, _ = project_onto_intervals(p, intervals, window=0.5, bins="odd")
+    even, _ = project_onto_intervals(p, intervals, window=0.5, bins="even")
+    assert cell(odd, "clipA", 1, "dense", "d0") == pytest.approx(2.0)  # 1.5, 2.5
+    assert cell(odd, "clipA", 1, "sparse", "s0") == pytest.approx(2.0)  # the same ticks
+    assert cell(even, "clipA", 1, "dense", "d0") == pytest.approx(1.5)  # 1.0, 2.0
+    assert np.isnan(cell(even, "clipA", 1, "sparse", "s0"))
+    assert cell(even, "clipA", 1, "sparse", "sparse_n_pooled") == 0.0
+
+
+@pytest.mark.parametrize("window", [0.0, -0.5])
+def test_window_must_be_positive(gridded, intervals, window):
+    with pytest.raises(InputError, match="window"):
+        project_onto_intervals(gridded, intervals, window=window)

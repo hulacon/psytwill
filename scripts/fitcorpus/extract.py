@@ -358,7 +358,8 @@ def _ensure_ava_ids(force: bool = False) -> int:
     """``ava/inputs/ids.csv``: native <-> YouTube id, and each film's declared clock.
 
     A frame at video time t sits at t + video_start_s - audio_start_s on the audio's
-    clock (V and A pair on that clock). Written once; ``--force`` rewrites it."""
+    clock (V and A pair on that clock). Written once, through a .part file;
+    ``--force`` rewrites it."""
     media = _ava_media()
     out = ROOTS.durable / "ava" / "inputs" / "ids.csv"
     if not media or (out.exists() and not force):
@@ -373,10 +374,12 @@ def _ensure_ava_ids(force: bool = False) -> int:
     natives = [r["native"] for r in rows]
     if len(set(natives)) != len(natives):
         sys.exit("ERROR: AVA native ids collide (sha1 prefix); widen ava_native")
-    with out.open("w", newline="") as f:
+    tmp = out.with_name(out.name + ".part")  # a table that exists is taken as written
+    with tmp.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
+    os.replace(tmp, out)
     return len(rows)
 
 
@@ -444,6 +447,8 @@ STAGED_CURATED = {
     "twp-unpresented": "the never-presented twp recordings packed per voice; text = the word",
 }
 STAGED_WHISPER = {"narratives": "spoken stories (Narratives ds002345), one story per unit"}
+#: Corpora whose transcript-source input is built from the unit's Whisper output.
+WHISPER_TRANSCRIPT_CORPORA = frozenset((*VIDEO_CORPORA, *STAGED_WHISPER))
 STAGED_MUSIC = {
     "fma": "genre-balanced music clips (fma_small draw), packed per genre",
     "musopen": "public-domain orchestral recordings (Musopen DVD), movements packed",
@@ -792,7 +797,7 @@ def command_for(src: Source, unit: Unit, model: str) -> list[str]:
     raise ValueError(src.package)
 
 
-def _unit_slice(units: list[Unit], spec: str | None) -> list[Unit]:
+def _unit_slice(units: list, spec: str | None) -> list:
     """``units[A:B]`` for ``--unit-slice A:B`` (either end may be empty)."""
     if not spec:
         return units
@@ -806,6 +811,15 @@ def _unit_slice(units: list[Unit], spec: str | None) -> list[Unit]:
 #: the release's stimuli only: they are in no block, so the fit corpora never need
 #: them. `run` / `plan` leave them out unless `--with-attached` or `--model` names one.
 ATTACHED = frozenset(m for m, b in BATTERY.items() if b.attached)
+
+
+def _unit_at(units: list[Unit], index: int | None) -> list[Unit]:
+    """``[units[index]]`` for ``--unit-index`` (array tasks); [] past the end."""
+    if index is None:
+        return units
+    if index < 0:
+        sys.exit(f"ERROR: --unit-index takes a position >= 0, got {index}")
+    return units[index:index + 1]
 
 
 def _wanted(model: str, args: argparse.Namespace) -> bool:
@@ -823,11 +837,7 @@ def _filtered(args: argparse.Namespace) -> list[tuple[Source, Unit, str]]:
             continue
         if args.source and src.source != args.source:
             continue
-        units = _unit_slice(src.units(), getattr(args, "unit_slice", None))
-        if args.unit_index is not None:
-            if args.unit_index >= len(units):
-                continue
-            units = [units[args.unit_index]]
+        units = _unit_at(_unit_slice(src.units(), getattr(args, "unit_slice", None)), args.unit_index)
         for unit in units:
             if args.unit and unit.id != args.unit:
                 continue
@@ -849,9 +859,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             continue
         if args.source and src.source != args.source:
             continue
-        units = _unit_slice(src.units(), getattr(args, "unit_slice", None))
-        if args.unit_index is not None:
-            units = units[args.unit_index:args.unit_index + 1]
+        units = _unit_at(_unit_slice(src.units(), getattr(args, "unit_slice", None)), args.unit_index)
         if args.unit:
             units = [u for u in units if u.id == args.unit]
         models = [m for m in src.models if _wanted(m, args)]
@@ -901,6 +909,13 @@ def _plan_pass(pm: PassManifest, rows: list, outside: dict[str, list[str]], args
             print(f"  not in pass (carried if done; new extraction refused): {key} {', '.join(models)}")
 
 
+def _shard_to_csv(df, path: Path) -> None:
+    """Write an input shard through a .part file: a shard that exists is taken as written."""
+    tmp = path.with_name(path.name + ".part")
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
+
+
 def cmd_inputs(args: argparse.Namespace) -> int:
     """Derived input CSVs: NSD caption shards; transcript inputs; clip-corpus caption shards."""
     import pandas as pd
@@ -916,7 +931,7 @@ def cmd_inputs(args: argparse.Namespace) -> int:
             if p.exists() and not args.force:
                 continue
             shard = df[(df.nsd_id > k) & (df.nsd_id <= k + NSD_UNIT)].sort_values(["nsd_id"])
-            shard[["stimulus_id", "caption"]].to_csv(p, index=False)
+            _shard_to_csv(shard[["stimulus_id", "caption"]], p)
             n_written += 1
         print(f"nsd captions: {NSD_TOTAL // NSD_UNIT} shards under {out_dir} ({n_written} written)")
     else:
@@ -949,7 +964,7 @@ def cmd_inputs(args: argparse.Namespace) -> int:
                 p = out_dir / f"{ctype}-{k // CAPTION_SHARD:03d}.csv"
                 if p.exists() and not args.force:
                     continue
-                sub.iloc[k:k + CAPTION_SHARD].to_csv(p, index=False)
+                _shard_to_csv(sub.iloc[k:k + CAPTION_SHARD], p)
                 n_new += 1
             print(f"{corpus} {ctype} captions: {len(sub)} rows in {-(-len(sub) // CAPTION_SHARD)} shards "
                   f"({n_new} written)")
@@ -966,7 +981,8 @@ def _ensure_transcript_input(corpus: str, unit: Unit, force: bool = False) -> bo
     if not src_csv.exists() or (dst.exists() and not force):
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with open(src_csv, newline="") as f, open(dst, "w", newline="") as g:
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.part")
+    with open(src_csv, newline="") as f, open(tmp, "w", newline="") as g:
         r = csv.DictReader(f)
         w = csv.writer(g)
         w.writerow(["stimulus_id", "text", "onset", "offset"])
@@ -974,6 +990,7 @@ def _ensure_transcript_input(corpus: str, unit: Unit, force: bool = False) -> bo
             text = (row.get("transcribe_text") or "").strip()
             if text:
                 w.writerow([row["stimulus_id"], text, row["onset"], row["offset"]])
+    os.replace(tmp, dst)
     return True
 
 
@@ -1012,6 +1029,26 @@ def _producer_table(src: Source, unit: Unit, model: str) -> tuple[str, Path] | N
     return None
 
 
+def _mtime_ns(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _sidecar_problem(meta: Path) -> str | None:
+    """Why a freshly written sidecar does not count (printing the detail), or None."""
+    try:
+        sidecar = json.loads(meta.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"      UNREADABLE {meta}: {exc}")
+        return "unreadable sidecar"
+    bad = check_sidecar(sidecar, source=str(meta))
+    for line in bad:
+        print(f"      VIOLATION {line}")
+    return "battery" if bad else None
+
+
 def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Namespace) -> tuple[int, int, list[str]]:
     """One model over many per-item units, ``--batch-items`` units per aud2psy call.
 
@@ -1042,7 +1079,11 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
     size = max(1, int(getattr(args, "batch_items", None) or BATCH_ITEMS))
     for k in range(0, len(ready), size):
         chunk = ready[k:k + size]
-        manifest = ROOTS.durable / src.corpus / "inputs" / "_batch" / f"{src.source}_{src.prefix}{model}_{chunk[0][0].id}.csv"
+        # named by both ends and a hash of the rows: concurrent array tasks whose chunks differ
+        # (another task saw an input missing, say) never write one file, and equal chunks share it
+        rows_key = hashlib.sha1(json.dumps([r for _, r in chunk], sort_keys=True).encode()).hexdigest()[:8]
+        manifest = (ROOTS.durable / src.corpus / "inputs" / "_batch"
+                    / f"{src.source}_{src.prefix}{model}_{chunk[0][0].id}_{chunk[-1][0].id}_{rows_key}.csv")
         cmd = [PY, "-m", "aud2psy.cli", model, "--inputs-from", str(manifest), "-o", str(features),
                "--hop", str(GRID_HOP)]
         head = f"{src.key}/{model}[{chunk[0][0].id} .. {chunk[-1][0].id}]"
@@ -1050,10 +1091,14 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
             print(f"  [batch] {head}: {len(chunk)} units in one call\n      {' '.join(cmd)}")
             continue
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        with open(manifest, "w", newline="") as f:
+        tmp = manifest.with_name(f"{manifest.name}.{os.getpid()}.part")
+        with open(tmp, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(chunk[0][1]))
             w.writeheader()
             w.writerows(r for _, r in chunk)
+        os.replace(tmp, manifest)
+        # a sidecar counts only if this call wrote it: under --redo an earlier run's is still there
+        before = {unit.id: _mtime_ns(sidecar_for(stem_for(src, unit, model))) for unit, _ in chunk}
         print(f"  [batch] {head}: {len(chunk)} units, one model load ...", flush=True)
         t0 = time.time()
         r = subprocess.run(cmd)
@@ -1062,16 +1107,15 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
         for unit, _ in chunk:
             label = f"{src.key}/{model}[{unit.id}]"
             meta = sidecar_for(stem_for(src, unit, model))
-            if not meta.exists():
+            now = _mtime_ns(meta)
+            if r.returncode != 0 or now is None or now == before[unit.id]:
                 n_fail += 1
                 failures.append(label)
                 continue
-            bad = check_sidecar(json.loads(meta.read_text()), source=str(meta))
-            if bad:
-                for line in bad:
-                    print(f"      VIOLATION {line}")
+            why = _sidecar_problem(meta)
+            if why:
                 n_fail += 1
-                failures.append(f"{label} (battery)")
+                failures.append(f"{label} ({why})")
                 continue
             n_ok += 1
             ok_here += 1
@@ -1132,9 +1176,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.dry_run:
             print(f"  [{i}/{len(todo)}] {label}\n      {' '.join(cmd)}")
             continue
-        if src.source == "transcript":
-            # built lazily so a unit's audio and transcript run in one job
-            _ensure_transcript_input(src.corpus, unit)
+        if src.source == "transcript" and src.corpus in WHISPER_TRANSCRIPT_CORPORA:
+            # built lazily so a unit's audio and transcript run in one job; a curated
+            # transcript is stage.py's, never stood in for by the ASR
+            _ensure_transcript_input(src.corpus, unit, force=args.redo)
         missing = [p for p in unit.inputs if not Path(p).exists()]
         if missing:
             print(f"  [{i}/{len(todo)}] {label} SKIP: input missing: {missing[0]}"
@@ -1143,25 +1188,26 @@ def cmd_run(args: argparse.Namespace) -> int:
             failures.append(f"{label} (missing input)")
             continue
         stem.parent.mkdir(parents=True, exist_ok=True)
+        meta = sidecar_for(stem)
+        before = _mtime_ns(meta)  # as in a batch: under --redo an earlier run's sidecar is still there
         t0 = time.time()
         print(f"  [{i}/{len(todo)}] {label} ...", flush=True)
         r = subprocess.run(cmd)
         dt = time.time() - t0
-        meta = sidecar_for(stem)
-        if r.returncode == 0 and meta.exists():
-            bad = check_sidecar(json.loads(meta.read_text()), source=str(meta))
-            if bad:
-                for line in bad:
-                    print(f"      VIOLATION {line}")
+        now = _mtime_ns(meta)
+        if r.returncode == 0 and now is not None and now != before:
+            why = _sidecar_problem(meta)
+            if why:
                 n_fail += 1
-                failures.append(f"{label} (battery)")
+                failures.append(f"{label} ({why})")
                 if args.fail_fast:
                     break
             else:
                 print(f"      ok  {dt:.1f}s", flush=True)
                 n_ok += 1
         else:
-            print(f"      FAIL rc={r.returncode} after {dt:.1f}s", flush=True)
+            print(f"      FAIL rc={r.returncode} after {dt:.1f}s"
+                  + (" (no new sidecar written)" if r.returncode == 0 else ""), flush=True)
             n_fail += 1
             failures.append(label)
             if args.fail_fast:
@@ -1174,10 +1220,17 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    metas = sorted(ROOTS.durable.glob("*/features/*/*.meta.json"))
+    # unit dirs sit at <corpus>/features/<unit>/ or one level down (frames/, video/, captions/)
+    metas = sorted(ROOTS.durable.glob("*/features/**/*.meta.json"))
     n_bad = 0
     for meta in metas:
-        bad = check_sidecar(json.loads(meta.read_text()), source=str(meta.relative_to(ROOTS.durable)))
+        rel = str(meta.relative_to(ROOTS.durable))
+        try:
+            sidecar = json.loads(meta.read_text())
+        except (OSError, ValueError) as exc:
+            bad = [f"{rel}: unreadable sidecar ({exc})"]
+        else:
+            bad = check_sidecar(sidecar, source=rel)
         for line in bad:
             print(line)
         n_bad += bool(bad)
@@ -1273,7 +1326,7 @@ def agg_output(key: tuple[str, str, str]) -> Path:
 def cmd_aggregate(args: argparse.Namespace) -> int:
     if args.model or args.skip_model:
         sys.exit("ERROR: `aggregate --model/--skip-model` would write a partial group (a group holds every model of its table); narrow with --corpus/--source instead")
-    if args.unit or args.unit_index is not None:
+    if args.unit or args.unit_index is not None or getattr(args, "unit_slice", None):
         sys.exit("ERROR: `aggregate` is per corpus/source, not per unit")
     groups, skipped, units_of = aggregate_groups(args)
     if not groups:
@@ -1705,24 +1758,32 @@ def _unkeyed(old: Path, new: Path, old_units: set[str]) -> list[tuple[Path, Path
                 continue
             if sub == "inputs" and (p.name == "units.csv" or p.name.endswith(("_segments.csv", "_transcript.csv"))):
                 continue
-            if not (new / sub / p.name).exists():
-                out.append((p, new / sub / p.name))
+            dst = new / sub / p.name
+            # a directory an interrupted link left part-done is still owed its missing files
+            if not dst.exists() or (p.is_dir() and any(
+                    f.is_file() and not (dst / f.relative_to(p)).exists() for f in p.rglob("*"))):
+                out.append((p, dst))
     return out
+
+
+def _link_one(src: Path, dst: Path) -> int:
+    """Hard-link one file; 0 when it is there already (a resumed run, or another array task).
+    A different file under the name is left alone, with a warning: it is not the link."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        if not os.path.samefile(src, dst):
+            print(f"WARNING: {dst} exists and is not the packed root's file {src}; left as it is",
+                  file=sys.stderr)
+        return 0
+    return 1
 
 
 def _link_tree(src: Path, dst: Path) -> int:
     if src.is_file():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        os.link(src, dst)
-        return 1
-    n = 0
-    for p in sorted(src.rglob("*")):
-        if p.is_file():
-            q = dst / p.relative_to(src)
-            q.parent.mkdir(parents=True, exist_ok=True)
-            os.link(p, q)
-            n += 1
-    return n
+        return _link_one(src, dst)
+    return sum(_link_one(p, dst / p.relative_to(src)) for p in sorted(src.rglob("*")) if p.is_file())
 
 
 def cmd_carry(args: argparse.Namespace) -> int:
@@ -1742,9 +1803,7 @@ def cmd_carry(args: argparse.Namespace) -> int:
         sys.exit(f"ERROR: {old} is the re-staged root itself")
     mrows = _csv_rows(new / "inputs" / layout.get("recording_map", "recording_map.csv"))[1]
     wavs = {u.id: u.inputs[0] for u in _staged_units(corpus)}
-    if args.unit_slice:
-        a, b = (int(x) if x else None for x in args.unit_slice.split(":"))
-        mrows = mrows[a:b]
+    mrows = _unit_slice(mrows, args.unit_slice)
     tally: Counter = Counter()
     for m in mrows:
         if m["new_unit"] not in wavs:

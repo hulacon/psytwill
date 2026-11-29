@@ -7,7 +7,7 @@ rows in that order.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -48,6 +48,7 @@ class MatrixResult:
     n_valid_b: int
     nan_labels_a: list[str]
     nan_labels_b: list[str]
+    column_zscore: bool = False  # profile columns z-scored before the metric
 
 
 def _extract(df: pd.DataFrame, space: SpaceConfig) -> np.ndarray:
@@ -87,9 +88,13 @@ def compute_matrix(
     """One relational matrix: self (df_b None) or cross.
 
     Profile spaces are z-scored per column (pooled across both inputs in
-    cross mode) before scale-sensitive metrics (cosine, euclidean);
-    correlation/spearman are unaffected by their own row-centering/
-    ranking, so raw values are used there.
+    cross mode) before the metric, with one exception: a homogeneous
+    profile (``SpaceConfig.homogeneous``, one unit across its columns, such
+    as a probability profile) keeps its raw values under correlation and
+    spearman, which then compare its shape. Row-centring (correlation) and
+    row-ranking (spearman) do not remove column scale, so on a mixed-unit
+    profile the largest-unit column would otherwise set every row's
+    correlation. Cosine and euclidean z-score every profile.
     """
     cross = df_b is not None
     space_b = space_b or space_a
@@ -112,12 +117,15 @@ def compute_matrix(
                 f"inputs (only in A: {only_a[:5]}; only in B: {only_b[:5]}); "
                 "they cannot be paired dimension by dimension."
             )
-        space_b = space_a
+        space_b = replace(space_b, columns=list(space_a.columns))
 
     Xa = _extract(df_a, space_a)
     Xb = _extract(df_b, space_b) if cross else None
 
-    if space_a.kind == "profile" and metric.name in ("cosine", "euclidean"):
+    raw_shape = (metric.name in ("correlation", "spearman")
+                 and space_a.homogeneous and space_b.homogeneous)
+    column_zscore = space_a.kind == "profile" and not raw_shape
+    if column_zscore:
         Xa, Xb = _zscore_columns(Xa, Xb)
 
     M = metric.func(Xa, Xa if Xb is None else Xb)
@@ -148,6 +156,7 @@ def compute_matrix(
         n_valid_b=int((~nan_b).sum()),
         nan_labels_a=[l for l, bad in zip(labels_a, nan_a) if bad],
         nan_labels_b=[l for l, bad in zip(labels_b, nan_b) if bad],
+        column_zscore=column_zscore,
     )
 
 

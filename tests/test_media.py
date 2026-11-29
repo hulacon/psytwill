@@ -71,7 +71,55 @@ def test_render_frames_with_pillow(tmp_path):
                            window=0.5, screen=(64, 40), scale=1.0)
     assert out["image_items"] == 1 and out["unmapped"] == 0
     frames = sorted((tmp_path / "run" / "frames").glob("frame_*.jpg"))
-    assert len(frames) == out["frames"] == 5  # 0.0..2.0 inclusive
+    assert len(frames) == out["frames"] == 4  # one per bin: ceil(2.0 / 0.5)
+
+
+def _shown(run_dir):
+    """frame stamp -> True where the frame shows the (red) image."""
+    from PIL import Image
+
+    out = {}
+    for f in sorted((run_dir / "frames").glob("frame_*.jpg")):
+        r, g, _ = Image.open(f).convert("RGB").getpixel((32, 20))
+        out[f.stem.removeprefix("frame_")] = r > 200 and g < 60
+    return out
+
+
+def test_frames_show_the_image_compose_puts_on_each_bin(tmp_path):
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    from psytwill.compose import build_composed
+
+    red, blue = tmp_path / "red.png", tmp_path / "blue.png"
+    Image.new("RGB", (8, 8), (255, 0, 0)).save(red)
+    Image.new("RGB", (8, 8), (0, 0, 255)).save(blue)
+    # an off-grid image [0.2, 1.2): compose keeps bins 0.0 (60 %) and 0.5,
+    # not 1.0 (40 %); a short image in bin 1.5 loses it to a later, longer one
+    rows = [{"onset": 0.2, "duration": 1.0, "stimulus_id": "imgA"},
+            {"onset": 1.5, "duration": 0.1, "stimulus_id": "imgB"},
+            {"onset": 1.8, "duration": 0.2, "stimulus_id": "imgA"}]
+    pres = pd.DataFrame([{"_sid": r["stimulus_id"], "_voice": None, "_onset": r["onset"],
+                          "_dur": r["duration"]} for r in rows])
+    media = {("imgA", None): red, ("imgB", None): blue}
+    out = render_run_media(tmp_path / "run", pres, media, run_end=2.0,
+                           window=0.5, screen=(64, 40), scale=1.0)
+    shown = _shown(tmp_path / "run")
+    assert out["frames"] == len(shown) == 4
+    assert shown == {"0.000": True, "0.500": True, "1.000": False, "1.500": True}
+
+    # the same run through compose: the image bins are the ones the frames show
+    ev = tmp_path / "sub-01_ses-01_task-T_run-01_events.tsv"
+    pd.DataFrame(rows).to_csv(ev, sep="\t", index=False)
+    store = tmp_path / "img.parquet"
+    pd.DataFrame([{"stimulus_id": s, "voice": None, "time": None, "onset": None, "offset": None,
+                   "chunk_idx": None, "word_idx": None, "modality": "visual",
+                   "extractor": "viz2psy", "extractor_version": None, "model": "m",
+                   "feature": "m_000", "value": 1.0, "value_str": None}
+                  for s in ("imgA", "imgB")]).to_parquet(store, index=False)
+    build_composed([ev], [store], tmp_path / "root", window=0.5, sparse=True)
+    t = pd.read_parquet(tmp_path / "root" / "features" / "movies_frames_features.parquet")
+    assert dict(zip(t["time"], t["source_stimulus_id"])) == {0.0: "imgA", 0.5: "imgA", 1.5: "imgA"}
 
 
 def test_mux_audio_decodes_same_named_files_separately(tmp_path, monkeypatch):
@@ -108,3 +156,53 @@ def test_mux_audio_decodes_same_named_files_separately(tmp_path, monkeypatch):
              for i, v in enumerate(("male", "female"))]
     media._mux_audio(tmp_path / "run", audio, run_end=2.0)
     assert sorted(decoded_from) == sorted(str(f) for f in files.values())
+
+
+@pytest.mark.parametrize("onset, n", [(1.5, 3 * 48000), (-0.5, 48000)])
+def test_mux_audio_clips_items_that_run_past_either_end(tmp_path, monkeypatch, onset, n):
+    """An item whose audio runs past run_end + 1 s, or starts before 0, is clipped."""
+    import subprocess
+    import sys
+    import types
+    from pathlib import Path
+
+    import numpy as np
+
+    from psytwill import media
+
+    written = {}
+
+    def fake_run(cmd, check):
+        Path(cmd[-1]).touch()
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def fake_read(path, dtype, always_2d):
+        return np.full((n, 2), 0.25, dtype=np.float32), media.AUDIO_SR
+
+    def fake_write(path, data, sr):
+        written["mix"] = data
+
+    monkeypatch.setitem(sys.modules, "soundfile",
+                        types.SimpleNamespace(read=fake_read, write=fake_write))
+    monkeypatch.setattr(media.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    audio = [{"sid": "w", "voice": None, "onset": onset, "dur": 0.5,
+              "file": tmp_path / "w.wav", "kind": "audio"}]
+    media._mux_audio(tmp_path / "run", audio, run_end=1.0)
+    mix = written["mix"]
+    assert len(mix) == 2 * media.AUDIO_SR
+    if onset < 0:  # the half second before 0 is dropped, the rest starts at 0
+        assert mix[0, 0] == 0.25 and mix[int(0.5 * media.AUDIO_SR), 0] == 0.0
+    else:
+        assert mix[-1, 0] == 0.25 and mix[0, 0] == 0.0
+
+
+def test_media_maps_keep_ids_that_look_like_missing_values(tmp_path):
+    tsv = tmp_path / "map.tsv"
+    tsv.write_text("stimulus_id\tfile\tvoice\nNA\ta.png\t\nnone\tb.mp3\tnova\n")
+    m = media_map_from_tsv(tsv)
+    assert set(m) == {("NA", None), ("none", "nova")}
+    reg = tmp_path / "reg"
+    reg.mkdir()
+    (reg / "twp1000.tsv").write_text("stimulus_id\taudio_file_nova\nnull\taudio/null.mp3\n")
+    assert set(media_map_from_registry(reg, tmp_path / "stimuli")) == {("null", "nova")}

@@ -560,8 +560,167 @@ class TestCarry:
         with pytest.raises(SystemExit, match="restaged_from"):
             self._carry()
 
+    def test_a_transcript_row_at_a_boundary_is_staged_and_carried_once(self, tmp_path, monkeypatch):
+        # a row starting just below the end of the first recording, within the
+        # onset tolerance: stage and carry must agree on which recording (if
+        # any) holds it, or carry's row-for-row check stops
+        old = _packed_root(tmp_path, monkeypatch, self.ITEMS)
+        probe = _restage_args(tmp_path, old, new="probe")
+        stage.write_manifest("fma", stage.restage("fma", probe), probe)
+        m = list(csv.DictReader(open(tmp_path / "probe" / "durable" / "fma" / "inputs" / stage.RECORDING_MAP)))
+        first = next(r for r in m if r["new_unit"] == "x-a")
+        hi = float(first["shift_sec"]) + float(first["duration_sec"])
+        tr = old / "durable" / "fma" / "inputs" / "x-000_transcript.csv"
+        tr.write_text(tr.read_text() + f"ext-fma-x-000,word edge,{hi - 5e-7!r},{hi + 0.2!r}\n")
+        _packed_features(old)
+        args = _restage_args(tmp_path, old)
+        stage.write_manifest("fma", stage.restage("fma", args), args)
+        new = tmp_path / "new" / "durable"
+        monkeypatch.setattr(extract, "ROOTS", argparse.Namespace(durable=new), raising=False)
+        inputs = new / "fma" / "inputs"
+        texts = {u: [r["text"] for r in csv.DictReader(open(inputs / f"{u}_transcript.csv"))]
+                 for u in ("x-a", "x-b")}
+        assert float(first["shift_sec"]) + float(first["duration_sec"]) < float(
+            next(r for r in m if r["new_unit"] == "x-b")["shift_sec"])  # a gap between them
+        assert not any("word edge" in t for t in texts.values())  # no recording holds it, as in carry
+        assert self._carry() == 0
+
     def test_carried_text_must_match_the_restaged_transcript(self, tmp_path, monkeypatch):
         old, new = self._setup(tmp_path, monkeypatch)
         (new / "inputs" / "x-b_transcript.csv").write_text("stimulus_id,text,onset,offset\n")
         with pytest.raises(SystemExit, match="row for row"):
             self._carry()
+
+
+# ---- held-out re-stage, stray entries, shared segment names --------------------------------
+
+def test_restage_into_a_held_out_root_needs_no_split_flag(tmp_path, monkeypatch):
+    for name in ("old", "new"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / stage.HELDOUT_MARKER).write_text("")
+    called = []
+    monkeypatch.setattr(stage, "restage", lambda corpus, args: called.append(corpus) or [])
+    monkeypatch.setattr(sys, "argv", ["stage.py", "librispeech", "--restage-from", str(tmp_path / "old"),
+                                      "--durable-root", str(tmp_path / "new"),
+                                      "--scratch-root", str(tmp_path / "scratch")])
+    assert stage.main() == 0
+    assert called == ["librispeech"]  # restage checks the marker on both roots itself
+
+
+def test_librispeech_skips_stray_entries_in_its_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr(stage, "media_duration", lambda path: 1.0)
+    _librispeech_split(tmp_path, "train-clean-100", speaker="19", chapter="198")
+    root = tmp_path / "scratch" / "librispeech" / "train-clean-100" / "LibriSpeech" / "train-clean-100"
+    (root / ".DS_Store").write_bytes(b"")
+    (root / "19" / ".DS_Store").write_bytes(b"")
+    _, plans, _ = stage.adapt_librispeech(_args(tmp_path))
+    assert [p for p, _ in plans] == ["spk19-"] and [g for g, _ in plans[0][1]] == ["198"]
+
+
+def test_restage_keys_segments_on_group_and_name(tmp_path, monkeypatch):
+    """Two recordings of one packed unit whose files share a name: each keeps only its own row."""
+    pytest.importorskip("soundfile")
+    items = [("a", A_ITEM), ("b", B_ITEM), ("c", C_ITEM)]
+
+    def adapter(args):
+        groups = [(g, [stage.Segment(segment="take-1", group=g, duration=len(y) / ITEM_SR)]) for g, y in items]
+        ys = dict(items)
+        return ITEM_SR, [("x-", groups)], lambda seg, sr: ys[seg.group]
+
+    root = tmp_path / "old"
+    monkeypatch.setitem(stage.ADAPTERS, "fma", adapter)
+    args = _stage_args(root, False)
+    sr, plans, decode = adapter(args)
+    units = pack_groups(plans[0][1], target=3600, hop=stage.HOP, gap=stage.GAP, unit_prefix="x-")
+    stage.write_manifest("fma", [stage.write_unit("fma", u, sr, decode, args) for u in units], args)
+    stage.restage("fma", _restage_args(tmp_path, root))
+    new_in = tmp_path / "new" / "durable" / "fma" / "inputs"
+    for g in ("a", "b", "c"):
+        rows = list(csv.DictReader(open(new_in / f"x-{g}_segments.csv")))
+        assert [(r["group"], r["segment"]) for r in rows] == [(g, "take-1")]
+
+
+# ---- interrupted writes and empty inputs -----------------------------------------------------
+
+def test_an_interrupted_segments_table_is_rewritten_on_rerun(tmp_path, monkeypatch):
+    pytest.importorskip("soundfile")
+    items = [("a", A_ITEM)]
+    monkeypatch.setitem(stage.ADAPTERS, "fma", _item_adapter(items))
+    real = stage.csv.writer
+
+    class Dies:
+        def __init__(self, f):
+            self.w = real(f)
+
+        def writerow(self, row):
+            if row[0] != "stimulus_id":  # the header lands, the first data row does not
+                raise KeyboardInterrupt
+            self.w.writerow(row)
+
+    monkeypatch.setattr(stage.csv, "writer", Dies)
+    with pytest.raises(KeyboardInterrupt):
+        stage.stage_recordings("fma", _stage_args(tmp_path, False))
+    monkeypatch.setattr(stage.csv, "writer", real)
+    stage.stage_recordings("fma", _stage_args(tmp_path, False))
+    seg = tmp_path / "durable" / "fma" / "inputs" / "x-a_segments.csv"
+    assert len(list(csv.DictReader(open(seg)))) == 1
+
+
+def test_a_clip_that_yields_no_frames_writes_an_empty_table(tmp_path, monkeypatch):
+    import types
+
+    fake = types.ModuleType("viz2psy.video")
+    fake.extract_frames = lambda *a, **k: []
+    monkeypatch.setitem(sys.modules, "viz2psy.video", fake)
+    rows = stage._clip_frames(tmp_path / "clip.mp4", tmp_path / "frames" / "123", "avcaps", "123")
+    assert rows == []
+    done = tmp_path / "frames" / "123" / "frames.csv"
+    assert done.read_text().splitlines() == [",".join(stage.FRAME_FIELDS)]
+
+
+def test_captions_all_dropped_still_write_both_tables(tmp_path):
+    root = tmp_path / "scratch" / "avcaps"
+    root.mkdir(parents=True)
+    entry = {"audio_captions": ["  "], "visual_captions": [], "audio_visual_captions": []}
+    for split in stage.AVCAPS_SPLITS:
+        (root / f"{split}_captions.json").write_text(json.dumps({"123": entry} if split == "test" else {}))
+    args = _args(tmp_path)
+    stage.write_captions("avcaps", args)
+    inputs = args.durable_root / "avcaps" / "inputs"
+    assert list(csv.DictReader(open(inputs / "captions.csv", encoding="utf-8"))) == []
+    assert len(list(csv.DictReader(open(inputs / "captions_dropped.csv", encoding="utf-8")))) == 1
+
+
+def test_an_interrupted_caption_copy_in_a_restage_is_redone_on_rerun(tmp_path, monkeypatch):
+    old = _packed_root(tmp_path, monkeypatch, TestRestage.ITEMS)
+    body = "stimulus_id,caption_type,caption\n" + "".join(f"ext-fma-{g},audio,caption {g}\n" for g in "abc")
+    (old / "durable" / "fma" / "inputs" / "captions.csv").write_text(body)
+    real = Path.write_bytes
+
+    def dies(self, data):
+        real(self, data[:len(data) // 2])  # half the table lands, then the job is killed
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "write_bytes", dies)
+    with pytest.raises(KeyboardInterrupt):
+        stage.restage("fma", _restage_args(tmp_path, old))
+    monkeypatch.setattr(Path, "write_bytes", real)
+    stage.restage("fma", _restage_args(tmp_path, old))
+    assert (tmp_path / "new" / "durable" / "fma" / "inputs" / "captions.csv").read_text() == body
+
+
+def test_clips_that_yield_no_frames_are_listed_at_the_end_of_the_run(tmp_path, monkeypatch, capsys):
+    import types
+
+    fake = types.ModuleType("viz2psy.video")
+    fake.get_video_info = lambda path: {"width": 4, "height": 4}
+    monkeypatch.setitem(sys.modules, "viz2psy.video", fake)
+    clips = {"111": tmp_path / "111.mp4", "222": tmp_path / "222.mp4"}
+    monkeypatch.setattr(stage, "_avcaps_videos", lambda root, split: clips if split == "test" else {})
+    monkeypatch.setattr(stage, "media_duration", lambda path: 2.0)
+    monkeypatch.setattr(stage, "_clip_frames", lambda path, clip_dir, corpus, native, force=False: [] if native == "222"
+                        else [{"stimulus_id": f"ext-avcaps-{native}-f0", "clip_stimulus_id": f"ext-avcaps-{native}",
+                               "time": "0.000", "path": "x.png"}])
+    stage.stage_avcaps_frames(_args(tmp_path, force=False, frame_units=None))
+    out = capsys.readouterr().out
+    assert "1 clip(s) yielded no frames" in out and "222" in out and "--force" in out

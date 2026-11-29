@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from psytwill.directions import direction_reliability, direction_table, member_energy, universality
+from psytwill import shared_unique as su
 from psytwill.exceptions import SpaceError
 from psytwill.space import fit_block_map
 from psytwill.store import SpaceMatrix
@@ -142,3 +143,114 @@ def test_refusals_name_the_problem(call, msg):
     with pytest.raises(SpaceError, match=msg):
         call()
 
+
+
+@pytest.mark.parametrize("k", [0, -1])
+def test_k_below_one_is_refused(k):
+    blk = _stub(np.eye(3), [2, 1])
+    with pytest.raises(SpaceError, match="k must be"):
+        member_energy(blk, k)
+    with pytest.raises(SpaceError, match="k must be"):
+        direction_table(blk, k)
+
+
+def test_procrustes_reliability_is_unbiased_on_independent_noise():
+    """In-sample, a k-dim rotation fitted on n rows fits noise (mean rho ~ .42 at n 500, k 300); cross-fitted, ~0.
+
+    Run with each cross-fit part (500 rows) above k, where the rotation is determined.
+    """
+    rng = np.random.default_rng(5)
+    ref, half_a, half_b = (rng.normal(size=(1000, 300)) for _ in range(3))
+    assert abs(direction_reliability(ref, half_a, half_b).mean()) < 0.02
+    assert abs(direction_reliability(ref, half_a, half_b, align="sign").mean()) < 0.02
+
+
+def test_sign_reliability_is_unchanged_and_procrustes_is_cross_fitted():
+    rng = np.random.default_rng(6)
+    R, A, B = (rng.normal(size=(40, 3)) for _ in range(3))
+    c = [x - x.mean(0) for x in (R, A, B)]
+    a, b = (x * np.where(np.einsum("ij,ij->j", x, c[0]) < 0, -1.0, 1.0) for x in c[1:])
+    want = np.einsum("ij,ij->j", a, b) / np.sqrt(np.einsum("ij,ij->j", a, a) * np.einsum("ij,ij->j", b, b))
+    np.testing.assert_array_equal(direction_reliability(R, A, B, align="sign"), want)
+
+    def rot(S, ref):
+        U, _, Vt = np.linalg.svd(S.T @ ref)
+        return U @ Vt
+
+    def corr(x, y):
+        x, y = x - x.mean(0), y - y.mean(0)
+        return (x * y).sum(0) / np.sqrt((x * x).sum(0) * (y * y).sum(0))
+
+    def by_hand(h):
+        out = []
+        for f, s in (h, h[::-1]):
+            Rf, Af, Bf = (x[f] - x[f].mean(0) for x in (R, A, B))
+            out.append(corr(A[s] @ rot(Af, Rf), B[s] @ rot(Bf, Rf)))
+        return np.mean(out, axis=0)
+
+    # no labels: alternating rows
+    np.testing.assert_allclose(direction_reliability(R, A, B), by_hand([np.arange(0, 40, 2), np.arange(1, 40, 2)]),
+                               rtol=1e-12)
+    # labels: whole units by sha256 parity of the unit id (shared_unique.unit_halves)
+    labels = [f"u{i // 4}|{i % 4}" for i in range(40)]
+    side = su.unit_halves(labels, 3)
+    np.testing.assert_allclose(direction_reliability(R, A, B, labels=labels, seed=3),
+                               by_hand([np.flatnonzero(side == 0), np.flatnonzero(side == 1)]), rtol=1e-12)
+    with pytest.raises(SpaceError, match="3 finite rows in each of the two row parts"):
+        direction_reliability(R[:5], A[:5], B[:5])
+
+
+def test_procrustes_parts_are_whole_units_whatever_the_row_order():
+    """Rows sorted by corpus: a positional split would fit on one corpus and score on the other."""
+    rng = np.random.default_rng(8)
+    n_units, per = 60, 5
+    labels = [f"{'a' if u < 30 else 'b'}{u}|{f}" for u in range(n_units) for f in range(per)]
+    R = rng.normal(size=(n_units * per, 4))
+    A, B = (R + 0.5 * rng.normal(size=R.shape) for _ in range(2))
+    side = su.unit_halves(labels, 0)
+    units = np.array([su.unit_of(x) for x in labels])
+    assert all(len(set(side[units == u])) == 1 for u in set(units))  # a unit's frames stay together
+    corpus = np.array([x[0] for x in labels])
+    assert {(c, h) for c, h in zip(corpus, side)} == {("a", 0), ("a", 1), ("b", 0), ("b", 1)}  # corpora mix
+    rho = direction_reliability(R, A, B, labels=labels)
+    perm = rng.permutation(len(labels))
+    np.testing.assert_allclose(direction_reliability(R[perm], A[perm], B[perm], labels=[labels[i] for i in perm]),
+                               rho, rtol=1e-10)
+    # a non-finite row is dropped with its label
+    A2 = A.copy()
+    A2[0, 0] = np.nan
+    assert np.isfinite(direction_reliability(R, A2, B, labels=labels)).all()
+
+
+@pytest.mark.parametrize("labels, msg", [
+    (["one|0", "one|1", "one|2", "one|3", "one|4", "one|5", "one|6", "one|7"], "all fall in one part"),
+    ([f"u{i}" for i in range(7)], "labels has 7 entries"),
+])
+def test_procrustes_unit_split_refuses_an_empty_part_or_misaligned_labels(labels, msg):
+    rng = np.random.default_rng(9)
+    R, A, B = (rng.normal(size=(8, 2)) for _ in range(3))
+    with pytest.raises(SpaceError, match=msg):
+        direction_reliability(R, A, B, labels=labels)
+
+
+def test_procrustes_recovers_a_planted_signal_as_sign_does():
+    rng = np.random.default_rng(10)
+    R = rng.normal(size=(2000, 50))
+    A, B = (R + 0.3 * rng.normal(size=R.shape) for _ in range(2))
+    pro, sgn = direction_reliability(R, A, B), direction_reliability(R, A, B, align="sign")
+    assert sgn.mean() > 0.9
+    assert abs(pro.mean() - sgn.mean()) < 0.02
+
+
+@pytest.mark.parametrize("n, k", [(40, 30), (100, 60), (60, 30)])
+def test_procrustes_refuses_an_underdetermined_rotation(n, k):
+    """A part's centred rank is at most its rows - 1; below k the rotation is arbitrary on the rest."""
+    rng = np.random.default_rng(11)
+    R = rng.normal(size=(n, k))
+    A, B = (R + 0.3 * rng.normal(size=R.shape) for _ in range(2))
+    with pytest.raises(SpaceError, match=rf"{k} directions.*parts have {n // 2} and {n - n // 2} rows"):
+        direction_reliability(R, A, B)
+    assert direction_reliability(R, A, B, align="sign").shape == (k,)  # sign needs no rotation
+    # one more row in each part (rows - 1 == k) is determined
+    R2 = rng.normal(size=(2 * k + 2, k))
+    assert np.isfinite(direction_reliability(R2, R2 + 0.1 * rng.normal(size=R2.shape), R2)).all()

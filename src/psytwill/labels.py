@@ -41,10 +41,11 @@ What psytwill does with them:
 from __future__ import annotations
 
 import json
+import math
 import re
 import warnings
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -153,7 +154,8 @@ def _check_value(key: str, value: Any, *, where: str) -> None:
 
 
 def _is_seconds(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0)
 
 
 def _merge(default: Mapping[str, Any], override: Mapping[str, Any]) -> dict:
@@ -285,14 +287,21 @@ def diff_labels(a: Mapping[str, Any], b: Mapping[str, Any], columns: Iterable[st
     return structural, descriptive
 
 
-def _when(ts: str | None) -> tuple[int, str]:
-    """Sort key for a sidecar's ``created_at``: unparseable/missing sorts oldest."""
+def _when(ts: str | None) -> tuple[int, float]:
+    """Sort key for a sidecar's ``created_at``: unparseable/missing sorts oldest.
+
+    Ordered by instant, not by text (``10:00-05:00`` is after ``12:00+00:00``);
+    a stamp without an offset reads as UTC.
+    """
     if not ts:
-        return (0, "")
+        return (0, 0.0)
     try:
-        return (1, datetime.fromisoformat(str(ts).replace("Z", "+00:00")).isoformat())
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
     except ValueError:
-        return (1, str(ts))
+        return (0, 0.0)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (1, dt.timestamp())
 
 
 @dataclass
@@ -373,6 +382,8 @@ def _window_value(v: str, raw: str) -> float | str:
         x = float(v)
     except ValueError:
         raise SpaceError(f"--select {raw!r}: {v!r} is not seconds or one of {WINDOW_TOKENS}") from None
+    if not math.isfinite(x):
+        raise SpaceError(f"--select {raw!r}: {v!r} is not a finite number of seconds")
     if x <= 0:
         raise SpaceError(f"--select {raw!r}: a window is > 0 s (use `grid` for the row's own step)")
     return x
@@ -568,9 +579,10 @@ def write_labels(manifests: Sequence[Mapping[str, Any]], csv_path: str | Path) -
     if table.empty:
         raise SpaceError("no labels to export: none of the given fits recorded any (fitted before space "
                          "schema 1.16, or on unlabelled tables)")
+    columns = bids_columns(manifests)  # may refuse: before either file is written
     table.to_csv(csv_path, index=False)
     json_path = csv_path.with_suffix(".columns.json")
-    json_path.write_text(json.dumps(bids_columns(manifests), indent=2))
+    json_path.write_text(json.dumps(columns, indent=2))
     return csv_path, json_path
 
 

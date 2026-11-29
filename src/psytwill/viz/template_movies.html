@@ -174,7 +174,7 @@ audio { width: 100%; margin: 4px 0 10px; }
 <script>
 "use strict";
 const INDEX = __PSYTWILL_INDEX__;
-const MEDIA_ROOT = "__MEDIA_ROOT__";
+const MEDIA_ROOT = __MEDIA_ROOT__;
 const SLOTS = ["--s1","--s2","--s3","--s4","--s5","--s6","--s7","--s8"];
 const DEFAULTS = [["motion","motion_energy"],["loudness","loudness_db"],
                   ["gpt2_surprisal","gpt2_surprisal"],["music_emotion","music_emotion_valence"]];
@@ -195,6 +195,10 @@ const audio = $("audio");
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const fmt = v => v == null ? "–" : (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toPrecision(3));
 const fmtT = t => t.toFixed(1) + " s";
+// file paths -> URL paths: each segment percent-encoded (a slug may hold
+// a space, '#', '?' or '%')
+const encPath = p => p.split("/").map(encodeURIComponent).join("/");
+const mediaUrl = rel => encPath(MEDIA_ROOT) + "/" + encPath(rel);
 
 function seriesKey(s) { return s.model + "/" + s.f; }
 function seriesLabel(s) {
@@ -204,11 +208,14 @@ function seriesLabel(s) {
 
 /* ---------- film loading ---------- */
 function loadFilm(slug) {
+  state.want = slug;   // a slower earlier load must not replace this one
   if (window.PSYTWILL_VIZ.films[slug]) { onFilm(slug); return; }
   const el = document.createElement("script");
-  el.src = "data/" + slug + ".js";
-  el.onload = () => onFilm(slug);
-  el.onerror = () => { $("filmInfo").textContent = "failed to load data/" + slug + ".js"; };
+  el.src = "data/" + encodeURIComponent(slug) + ".js";
+  el.onload = () => { if (state.want === slug) onFilm(slug); };
+  el.onerror = () => {
+    if (state.want === slug) $("filmInfo").textContent = "failed to load data/" + slug + ".js";
+  };
   $("filmInfo").textContent = "loading…";
   document.head.appendChild(el);
 }
@@ -218,12 +225,12 @@ function onFilm(slug) {
   state.film = slug; state.payload = p;
   state.view = [0, p.duration || 1];
   state.cursor = 0; state.playing = false;
-  location.hash = slug;
+  location.hash = encodeURIComponent(slug);
   const info = [p.style, fmtT(p.duration), p.series.length + " series"].filter(Boolean);
   $("filmInfo").textContent = info.join(" · ");
   audio.pause();
-  if (p.media.audio) { audio.src = MEDIA_ROOT + "/" + p.media.audio; audio.hidden = false; }
-  else { audio.removeAttribute("src"); audio.hidden = true; }
+  if (p.media.audio) { audio.src = mediaUrl(p.media.audio); audio.hidden = false; }
+  else { audio.removeAttribute("src"); audio.load(); audio.hidden = true; }   // load() drops the old track
   // carry selection across films where the same model/feature exists
   const byKey = {}; p.series.forEach(s => byKey[seriesKey(s)] = s);
   const keep = state.sel.filter(e => byKey[e.key]);
@@ -333,6 +340,7 @@ function seriesSpans(s) {
 }
 
 function niceStep(span) {
+  if (!(span > 0)) return 1;
   const raw = span / 8, pow = Math.pow(10, Math.floor(Math.log10(raw)));
   for (const m of [1, 2, 5, 10]) if (raw <= m * pow) return m * pow;
   return 10 * pow;
@@ -382,12 +390,17 @@ function draw() {
     let lo = Infinity, hi = -Infinity;
     vs.forEach(v => { if (v < lo) lo = v; if (v > hi) hi = v; });
     if (!isFinite(lo)) return;
-    if (hi === lo) { hi = lo + 1; }
-    const pad = 0.08 * (hi - lo);
-    const yOf = v => y + h - 16 - (v - (lo - pad)) / ((hi + pad) - (lo - pad)) * (h - 30);
+    // scale range; a constant series gets a unit band around its value,
+    // while the min/max labels below keep the real lo/hi
+    let s0 = lo, s1 = hi;
+    if (s1 === s0) { s0 -= 0.5; s1 += 0.5; }
+    const pad = 0.08 * (s1 - s0);
+    const yOf = v => y + h - 16 - (v - (s0 - pad)) / ((s1 + pad) - (s0 - pad)) * (h - 30);
 
+    ctx.save();
+    ctx.beginPath(); ctx.rect(PAD_L, y, W - PAD_L - PAD_R, h); ctx.clip();
     if (s.align === "word" || s.align === "chunk") {
-      const base = yOf(Math.max(0, lo));
+      const base = yOf(Math.min(Math.max(0, lo), hi));   // zero, clamped into the lane
       seriesSpans(s).forEach(sp => {
         const x0 = xOf(sp.on), x1 = xOf(sp.off);
         if (x1 < PAD_L || x0 > W - PAD_R) return;
@@ -399,14 +412,18 @@ function draw() {
     } else {
       ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = "round";
       ctx.beginPath();
-      let started = false;
-      for (let i = 0; i < ts.length; i++) {
-        if (ts[i] < v0 - 1 || ts[i] > v1 + 1) { continue; }
+      // the visible points plus one neighbour past each edge, so a segment
+      // crossing the view is drawn however sparse the series (ts sorted)
+      let i0 = 0, i1 = ts.length - 1;
+      while (i0 < i1 && ts[i0 + 1] < v0) i0++;
+      while (i1 > i0 && ts[i1 - 1] > v1) i1--;
+      for (let i = i0; i <= i1; i++) {
         const x = xOf(ts[i]), yy = yOf(vs[i]);
-        if (!started) { ctx.moveTo(x, yy); started = true; } else ctx.lineTo(x, yy);
+        if (i === i0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
       }
       ctx.stroke();
     }
+    ctx.restore();
 
     // lane label + min/max + cursor value (ink tokens, never series color)
     ctx.textBaseline = "top";
@@ -463,8 +480,10 @@ function updateDetail() {
     let lo = 0, hi = fr.length - 1;
     while (hi - lo > 1) { const m = (lo + hi) >> 1; (fr[m] <= t ? lo = m : hi = m); }
     const ft = fr[hi] <= t ? fr[hi] : fr[lo];
-    const src = MEDIA_ROOT + "/" + p.media.frames_dir + "/frame_" + ft.toFixed(3) + ".jpg";
+    const src = mediaUrl(p.media.frames_dir + "/frame_" + ft.toFixed(3) + ".jpg");
     if (src !== lastFrameSrc) { $("frameImg").src = src; lastFrameSrc = src; }
+  } else if (lastFrameSrc) {   // a film without frames: not the last film's frame
+    $("frameImg").removeAttribute("src"); lastFrameSrc = "";
   }
   let cap = "—";
   for (const [ct, text] of p.captions) { if (ct <= t) cap = text; else break; }
@@ -638,10 +657,12 @@ function update(full) {
 }
 
 let drag = null;
-cv.addEventListener("mousedown", ev => { drag = {x: ev.offsetX, v0: state.view[0], v1: state.view[1], moved: false}; });
+// clientX, not offsetX: the pan keeps tracking once the pointer leaves the canvas
+cv.addEventListener("mousedown", ev => { drag = {x: ev.clientX, v0: state.view[0], v1: state.view[1], moved: false}; });
 window.addEventListener("mousemove", ev => {
-  if (drag && ev.target === cv) {
-    const dx = ev.offsetX - drag.x;
+  if (!state.payload) return;   // a press before the first film loads
+  if (drag) {
+    const dx = ev.clientX - drag.x;
     if (Math.abs(dx) > 3) drag.moved = true;
     if (drag.moved) {
       const span = drag.v1 - drag.v0;
@@ -671,7 +692,7 @@ cv.addEventListener("wheel", ev => {
   let na = pivot - (pivot - a) * f, nb = pivot + (b - pivot) * f;
   const d = state.payload.duration;
   na = Math.max(0, na); nb = Math.min(d, nb);
-  if (nb - na < 1) return;
+  if (nb - na < 1 && nb - na < span) return;   // floor zoom-ins, never zoom-outs
   state.view = [na, nb]; draw();
 }, {passive: false});
 
@@ -690,15 +711,16 @@ function tick() {
   if (!state.playing) return;
   state.cursor = audio.currentTime;
   const [a, b] = state.view;
-  if (state.cursor > b || state.cursor < a) {   // auto-follow
-    const span = b - a;
-    state.view = [state.cursor, Math.min(state.payload.duration, state.cursor + span)];
+  if (state.cursor > b || state.cursor < a) {   // auto-follow, span kept
+    const span = b - a, d = state.payload.duration;
+    const na = Math.max(0, Math.min(state.cursor, d - span));
+    state.view = [na, Math.min(d, na + span)];
   }
   update();
   state.raf = requestAnimationFrame(tick);
 }
 
-window.addEventListener("resize", () => { layout(); draw(); });
+window.addEventListener("resize", () => { layout(); draw(); drawProj(); });
 const mq = window.matchMedia("(prefers-color-scheme: dark)");
 if (mq.addEventListener) mq.addEventListener("change", () => { renderChips(); draw(); drawProj(); });
 
@@ -710,7 +732,10 @@ INDEX.forEach(f => {
   sel.appendChild(o);
 });
 sel.onchange = () => loadFilm(sel.value);
-const start = INDEX.find(f => "#" + f.slug === location.hash) || INDEX[0];
+const hashSlug = (() => {
+  try { return decodeURIComponent(location.hash.slice(1)); } catch (e) { return location.hash.slice(1); }
+})();
+const start = INDEX.find(f => f.slug === hashSlug) || INDEX[0];
 if (start) { sel.value = start.slug; loadFilm(start.slug); }
 else document.body.innerHTML = "<p class='err'>no films in this bundle</p>";
 </script>

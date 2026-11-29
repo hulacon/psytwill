@@ -198,3 +198,19 @@ def test_bootstrap_interval_brackets_the_read_and_needs_groups():
     assert plain.read("nameable").r2 == r.read("nameable").r2  # the interval does not move the read
     with pytest.raises(SpaceError, match="n_boot needs groups"):
         readout(bat, T, nameable=["named_a"], knn=False, n_boot=10, **kw)
+
+
+def test_strict_listing_a_member_twice_is_refused():
+    bat = _battery()
+    with pytest.raises(SpaceError, match="strict lists a member twice"):
+        readout(bat, _target(bat["named_a"]), groups=_groups(), nameable=["named_a", "named_b"],
+                strict=["named_a", "named_a"], knn=False, n_control=0, per_member=False)
+
+
+def test_knn_without_permutations_reports_the_overlap_alone():
+    bat = _battery()
+    rec = readout(bat, _target(bat["named_a"]), groups=_groups(), nameable=["named_a"], knn=True, n_perm=0,
+                  n_control=0, per_member=False, k_nn=10)
+    r = rec.read("nameable")
+    assert r.knn_overlap is not None and np.isfinite(r.knn_overlap)
+    assert r.knn_p is None and r.knn_null_mean is None

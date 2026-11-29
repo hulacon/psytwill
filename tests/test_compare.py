@@ -448,6 +448,29 @@ def test_group_bootstrap_r2_resamples_whole_groups():
     assert np.isclose(draws.max(), 1.0) and np.isclose(draws.min(), 0.0)
 
 
+@pytest.mark.parametrize("c", [0.0, 0.3, 1e3])
+def test_group_bootstrap_r2_refuses_draws_with_zero_target_variance(c):
+    from psytwill.compare import group_bootstrap_r2
+
+    # 2 groups, one constant: a resample of only that group has SST = 0 and no R^2
+    rng = np.random.RandomState(0)
+    y = np.r_[rng.randn(20), np.full(20, c)]
+    pred = y + 0.1 * rng.randn(40)
+    g = np.repeat([0, 1], 20)
+    with pytest.raises(SpaceError, match=r"^\d+ of 50 bootstrap draws have zero target variance"):
+        group_bootstrap_r2(y, pred, g, n_boot=50)
+    # a seed whose resamples all draw both groups is defined, and unchanged
+    lo, hi, d = group_bootstrap_r2(y, pred, g, n_boot=1, random_state=_both_groups_seed(2))
+    assert np.isfinite(d).all() and lo <= hi
+
+
+def _both_groups_seed(n_g):
+    for seed in range(100):
+        if len(set(np.random.default_rng(seed).integers(0, n_g, n_g).tolist())) == n_g:
+            return seed
+    raise AssertionError("no seed draws every group")
+
+
 def test_ridge_predictivity_unchanged_by_the_oof_split():
     from psytwill.compare import DEFAULT_ALPHAS, _ridge_fit, ridge_predictivity
 
@@ -459,3 +482,115 @@ def test_ridge_predictivity_unchanged_by_the_oof_split():
     f = _ridge_fit(X, Y, groups=g, n_splits=5, alphas=DEFAULT_ALPHAS, random_state=0, scaling="set")
     assert a == f.result
     assert f.oof.shape == Y.shape and np.isfinite(f.oof).all()
+
+
+# --------------------------------------------------------------------------
+# degenerate inputs and numerical edge cases
+# --------------------------------------------------------------------------
+
+
+def test_participation_ratio_survives_a_gesdd_failure(monkeypatch):
+    """The default SVD driver can fail on rank-deficient input; the gesvd fallback must catch it."""
+    import psytwill.linalg
+
+    X = np.random.default_rng(0).normal(size=(40, 5))
+    expected = participation_ratio(X)
+    real = np.linalg.svd
+
+    def flaky(*a, **kw):
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    monkeypatch.setattr(psytwill.linalg.np.linalg, "svd", flaky)
+    with pytest.warns(RuntimeWarning, match="gesvd"):
+        got = participation_ratio(X)
+    monkeypatch.setattr(psytwill.linalg.np.linalg, "svd", real)
+    assert got == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("scale", [1e160, 1e-160])
+def test_participation_ratio_is_scale_free_at_extreme_magnitudes(scale):
+    X = np.random.default_rng(0).normal(size=(40, 5)) * [1, 2, 3, 4, 5]
+    assert participation_ratio(X * scale) == pytest.approx(participation_ratio(X))
+
+
+def test_split_half_reliability_drops_nan_rows():
+    from psytwill.compare import split_half_reliability
+
+    rng = np.random.default_rng(0)
+    truth = rng.normal(size=(30, 3))
+    groups = np.repeat(np.arange(30), 4)
+    X = truth[groups] + 0.3 * rng.normal(size=(120, 3))
+    clean = split_half_reliability(X, groups, n_splits=10)
+    Xn = np.vstack([X, np.full((1, 3), np.nan)])
+    gn = np.append(groups, 0)
+    got = split_half_reliability(Xn, gn, n_splits=10)
+    assert np.isfinite(got.reliability)
+    assert got.reliability == pytest.approx(clean.reliability)
+
+
+def test_group_bootstrap_r2_is_shift_invariant():
+    from psytwill.compare import group_bootstrap_r2
+
+    rng = np.random.default_rng(0)
+    y = rng.normal(size=(200, 2))
+    pred = y + 0.5 * rng.normal(size=y.shape)
+    g = np.repeat(np.arange(20), 10)
+    lo, hi, d = group_bootstrap_r2(y, pred, g, n_boot=200)
+    lo2, hi2, d2 = group_bootstrap_r2(y + 1e8, pred + 1e8, g, n_boot=200)
+    np.testing.assert_allclose(d2, d, atol=1e-6)
+
+
+def test_group_bootstrap_r2_drops_nan_rows():
+    from psytwill.compare import group_bootstrap_r2
+
+    rng = np.random.default_rng(0)
+    y = rng.normal(size=(200, 2))
+    pred = y + 0.5 * rng.normal(size=y.shape)
+    g = np.repeat(np.arange(20), 10)
+    ref = group_bootstrap_r2(y, pred, g, n_boot=200)
+    yn, pn = np.vstack([y, [[np.nan, 0.0]]]), np.vstack([pred, [[0.0, 0.0]]])
+    got = group_bootstrap_r2(yn, pn, np.append(g, 0), n_boot=200)
+    # after the drop the rows are the clean input's, so the draws are too
+    assert got[0] == ref[0] and got[1] == ref[1]
+    assert np.array_equal(got[2], ref[2])
+
+
+@pytest.mark.parametrize("k", [0, -1])
+def test_knn_indices_refuses_k_below_one(k):
+    X = np.random.default_rng(0).normal(size=(10, 3))
+    with pytest.raises(SpaceError, match="k"):
+        knn_indices(X, k=k)
+
+
+@pytest.mark.parametrize("n_perm", [0, -3])
+def test_permutation_nulls_refuse_n_perm_below_one(n_perm):
+    rng = np.random.default_rng(0)
+    X, Y = rng.normal(size=(20, 3)), rng.normal(size=(20, 3))
+    with pytest.raises(SpaceError, match="n_perm"):
+        neighbor_overlap_null(X, Y, k=3, n_perm=n_perm)
+    with pytest.raises(SpaceError, match="n_perm"):
+        permutation_null(linear_cka, X, Y, n_perm=n_perm)
+
+
+def test_knn_indices_refuses_nan_rows():
+    X = np.random.default_rng(0).normal(size=(10, 3))
+    X[4] = np.nan
+    with pytest.raises(SpaceError, match="NaN"):
+        knn_indices(X, k=3)
+
+
+@pytest.mark.parametrize("which", ["participation_ratio", "split_half", "bootstrap"])
+def test_infinite_values_are_refused_not_dropped_or_zeroed(which):
+    from psytwill.compare import group_bootstrap_r2, participation_ratio, split_half_reliability
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(60, 3))
+    X[5, 1] = np.inf
+    g = np.repeat(np.arange(20), 3)
+    with pytest.raises(SpaceError, match="infinite"):
+        if which == "participation_ratio":
+            participation_ratio(X)
+        elif which == "split_half":
+            split_half_reliability(X, g)
+        else:
+            group_bootstrap_r2(X, np.zeros_like(X), g, n_boot=20)

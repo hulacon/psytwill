@@ -368,7 +368,7 @@ def test_bench_sidecar_carries_the_view_and_compare_guards_it(projected, tmp_pat
         assert rc == 0
         sides[name] = tmp_path / "runs" / f"rdm__{name}.json"
         sd = json.loads(sides[name].read_text())
-        assert sd["bench_schema_version"] == "0.2"
+        assert sd["bench_schema_version"] == "0.3"
         (rec,) = sd["view"].values()
         assert rec["name"] == name and rec["alpha"] == (0.0 if name == "q0" else 1.0)
     capsys.readouterr()

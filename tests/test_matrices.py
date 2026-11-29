@@ -169,3 +169,72 @@ def test_cross_profile_with_different_columns_is_refused():
     (pa, pb), = match_spaces(detect_spaces(a.columns), detect_spaces(b.columns))
     with pytest.raises(SpaceError, match="different columns"):
         compute_matrix(a, pa, df_b=b, space_b=pb)
+
+
+def test_cross_profile_pairing_keeps_the_b_side_name():
+    from psytwill.spaces import SpaceConfig
+
+    df_a = pd.DataFrame({"p_x": [1.0, 2.0, 3.0], "p_y": [3.0, 1.0, 2.0]})
+    df_b = df_a[["p_y", "p_x"]].copy()
+    sa = SpaceConfig("first", "profile", ["p_x", "p_y"], "correlation", "registry")
+    sb = SpaceConfig("second", "profile", ["p_y", "p_x"], "correlation", "registry")
+    r = compute_matrix(df_a, sa, df_b=df_b, space_b=sb)
+    assert r.space_b.name == "second" and sb.columns == ["p_y", "p_x"]  # caller's config untouched
+    assert r.space_b.columns == ["p_x", "p_y"]  # paired by name
+    assert r.key == "first__x__second__correlation"
+    np.testing.assert_allclose(np.diag(r.frame.to_numpy()), 1.0)
+
+
+class TestProfileColumnScaling:
+    """Mixed-unit profiles are z-scored for every metric; probability
+    profiles keep their raw shape under correlation/spearman."""
+
+    @staticmethod
+    def _acoustic(n=50):
+        rng = np.random.default_rng(0)
+        return pd.DataFrame({
+            "loudness_db": rng.normal(-20, 3, n),
+            "pitch_f0": rng.normal(200, 30, n),
+            "spectral_centroid": rng.normal(2000, 300, n),
+            "speech_prob": rng.uniform(0, 1, n),
+        })
+
+    @pytest.mark.parametrize("metric", ["correlation", "spearman"])
+    def test_mixed_unit_profile_is_not_set_by_its_largest_column(self, metric):
+        df = self._acoustic()
+        space = _space(df, "acoustic")
+        r = compute_matrix(df, space, metric_name=metric)
+        M = r.frame.to_numpy()
+        off = M[~np.eye(len(df), dtype=bool)]
+        # Raw columns give r ~ 1 everywhere (spectral_centroid dominates).
+        assert abs(off.mean()) < 0.2
+        assert not space.homogeneous and r.column_zscore
+
+    @pytest.mark.parametrize("metric", ["correlation", "spearman"])
+    def test_probability_profile_keeps_its_raw_shape(self, metric):
+        rng = np.random.default_rng(1)
+        p = rng.dirichlet([5.0, 1.0, 0.2], size=20)
+        df = pd.DataFrame(p, columns=["sentiment_negative", "sentiment_neutral",
+                                      "sentiment_positive"])
+        space = _space(df, "sentiment")
+        r = compute_matrix(df, space, metric_name=metric)
+        from psytwill.metrics import get_metric
+        np.testing.assert_allclose(r.frame.to_numpy(), get_metric(metric).func(p, p))
+        assert space.homogeneous and not r.column_zscore
+
+    def test_cosine_and_euclidean_still_zscore_every_profile(self):
+        rng = np.random.default_rng(2)
+        p = rng.dirichlet([1.0, 1.0, 1.0], size=10)
+        df = pd.DataFrame(p, columns=["emotion_joy", "emotion_fear", "emotion_anger"])
+        space = _space(df, "emotion")
+        z = (p - p.mean(0)) / p.std(0)
+        from psytwill.metrics import get_metric
+        for metric in ("cosine", "euclidean"):
+            r = compute_matrix(df, space, metric_name=metric)
+            np.testing.assert_allclose(r.frame.to_numpy(), get_metric(metric).func(z, z))
+            assert r.column_zscore
+
+    def test_embeddings_are_never_zscored(self, two_topic_frame):
+        r = compute_matrix(two_topic_frame, _space(two_topic_frame, "minilm"),
+                           metric_name="correlation")
+        assert not r.column_zscore

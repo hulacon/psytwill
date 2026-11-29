@@ -14,7 +14,9 @@ that true by construction and follows the viewers-land-in-viz/ convention.
 
 from __future__ import annotations
 
+import html
 import json
+import re
 import warnings
 from datetime import datetime, timezone
 from importlib import resources
@@ -33,6 +35,24 @@ def _relative_media_root(out_dir: Path, films_dir: Path) -> str:
 
     rel = os.path.relpath(films_dir.resolve(), out_dir.resolve())
     return str(PurePosixPath(*Path(rel).parts))
+
+
+def _script_json(value) -> str:
+    """JSON for a literal inside an inline <script>: ``<``, ``>`` and ``&``
+    become ``\\u`` escapes, so no string value can close the element."""
+    return (json.dumps(value, separators=(",", ":"))
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+def render_page(template: str, index: list[dict], media_root: str,
+                version: str) -> str:
+    """Fill the page template's placeholders in one pass, so a value that
+    itself contains a placeholder token (a film title, say) stays as is."""
+    subs = {"__PSYTWILL_INDEX__": _script_json(index),
+            "__MEDIA_ROOT__": _script_json(media_root),
+            "__PSYTWILL_VERSION__": html.escape(version)}
+    return re.sub("|".join(map(re.escape, subs)), lambda m: subs[m.group(0)],
+                  template)
 
 
 def build_movies_bundle(features_dir: Path, films_dir: Path,
@@ -105,10 +125,8 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
                          f"{films_dir} — nothing to build")
 
     template = (resources.files("psytwill.viz") / TEMPLATE).read_text("utf-8")
-    page = (template
-            .replace("__PSYTWILL_INDEX__", json.dumps(index, separators=(",", ":")))
-            .replace("__MEDIA_ROOT__", _relative_media_root(out_dir, films_dir))
-            .replace("__PSYTWILL_VERSION__", __version__))
+    page = render_page(template, index, _relative_media_root(out_dir, films_dir),
+                       __version__)
     page_path = out_dir / "index.html"
     page_path.write_text(page, encoding="utf-8")
 

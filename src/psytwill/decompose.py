@@ -21,7 +21,10 @@ Method: **cross-validated CCA**.
 - The null block-permutes the held-out rows of one side's projections — no
   refit needed, permuting Y's rows only relabels its projections — and the
   shared-dimension count is the longest **prefix** of components whose mean
-  held-out correlation clears the null's per-component quantile. A prefix,
+  held-out correlation has a permutation p-value at most ``prefix_alpha``
+  (``(1 + #null >= r) / (n_perm + 1)``, the p reported beside it, so the flag
+  and the p always agree). ``n_perm`` must let p reach ``prefix_alpha``:
+  ``1 / (n_perm + 1) > prefix_alpha`` is refused. A prefix,
   not a subset: components are ordered by the training fit, and counting a
   significant 40th component after an insignificant 30th would be reading
   noise as structure.
@@ -104,6 +107,10 @@ class _Whitener:
 
 
 def _fit_whitener(X: np.ndarray, rank_cap: int, rel_tol: float = 1e-8) -> _Whitener:
+    if rank_cap < 1:
+        raise SpaceError(f"rank_cap must be >= 1; got {rank_cap}")
+    if X.shape[1] == 0:
+        raise SpaceError("Space has no columns, so it has no directions to whiten.")
     mean = X.mean(axis=0, keepdims=True)
     # economy SVD of the centered matrix; PC score sd_j = s_j / sqrt(n - 1)
     _, s, Vt = thin_svd(X - mean)
@@ -175,6 +182,18 @@ def shared_prefix(r_cv: np.ndarray, null_q: np.ndarray) -> int:
     return m
 
 
+def check_perm_floor(n_perm: int, alpha: float) -> None:
+    """A permutation p cannot go below 1/(n_perm+1): refuse a null that can never
+    reach ``alpha``, rather than report a count no component could pass."""
+    floor = 1.0 / (n_perm + 1)
+    if floor > alpha:
+        raise SpaceError(
+            f"n_perm={n_perm} gives a minimum permutation p of {floor:.4f}, above prefix_alpha={alpha}, "
+            f"so no component could be called shared; use n_perm >= {int(np.ceil(1.0 / alpha)) - 1}, "
+            "or n_perm=0 to skip the null"
+        )
+
+
 def cv_splits(n: int, groups: np.ndarray | None, n_splits: int, random_state: int) -> list:
     """The folds :func:`cv_cca` uses: whole groups held out, else shuffled rows."""
     if groups is not None:
@@ -197,10 +216,11 @@ class CvCcaResult:
     r_cv: list[float]
     """Held-out canonical correlations, mean across folds (the real quantity)."""
     null_q: list[float]
-    """Per-component null quantile at ``prefix_alpha`` (one-sided, greater)."""
+    """Per-component null quantile at ``prefix_alpha`` (one-sided, greater); reported, not the gate."""
     p_values: list[float]
+    """Per-component permutation p, ``(1 + #null >= r_cv) / (n_perm + 1)``."""
     shared_dims: int
-    """Longest prefix of components with ``r_cv`` above ``null_q``."""
+    """Longest prefix of components with ``p_values <= prefix_alpha``."""
     n_components: int
     rank_x: int
     rank_y: int
@@ -235,8 +255,12 @@ def cv_cca(
     correlation rather than inflating it.
 
     ``n_perm=0`` skips the null; ``shared_dims`` is then -1, because a count
-    without a threshold is not a count.
+    without a threshold is not a count. Otherwise a component is shared when its
+    permutation p is at most ``prefix_alpha``, and an ``n_perm`` whose smallest
+    p, 1/(n_perm+1), is above ``prefix_alpha`` is refused.
     """
+    if n_perm:
+        check_perm_floor(n_perm, prefix_alpha)
     A, B, g, n_dropped = _align(X, Y, groups)
     n = A.shape[0]
     if n < 6:
@@ -273,7 +297,8 @@ def cv_cca(
             null[p] = np.mean(draws, axis=0)
         null_q = np.quantile(null, 1.0 - prefix_alpha, axis=0)
         p_values = (1 + (null >= r_cv[None, :]).sum(axis=0)) / (n_perm + 1)
-        shared = shared_prefix(r_cv, null_q)
+        # gate on the exact p, not the interpolated quantile, so `shared` and `p_value` agree
+        shared = int(np.argmin(np.append(p_values <= prefix_alpha, False)))
     else:
         null_q = np.full(C, np.nan)
         p_values = np.full(C, np.nan)
@@ -338,6 +363,14 @@ def decompose_spaces(
     targets = [n for n in sorted(spaces) if n != source]
     if not targets:
         raise SpaceError("Need at least one space besides the source.")
+    ref_labels = list(spaces[source].labels)
+    misaligned = [n for n in targets if list(spaces[n].labels) != ref_labels]
+    if misaligned:
+        raise SpaceError(
+            f"Space(s) {', '.join(misaligned)} do not carry the source '{source}' "
+            "row labels in the same order, so row i would not be the same "
+            "stimulus on both sides. Call psytwill.store.align_spaces() first."
+        )
 
     comp_rows: list[dict] = []
     summ_rows: list[dict] = []

@@ -107,6 +107,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -184,6 +185,16 @@ def check_layout(corpus: str, args) -> str:
     return want
 
 
+@contextmanager
+def _atomic_open(path: Path, **kw):
+    """Write ``path`` through a ``.part`` file renamed into place on success, so an
+    interrupted write never leaves a truncated table that a rerun takes as done."""
+    tmp = path.with_name(path.name + ".part")
+    with open(tmp, "w", newline="", **kw) as f:
+        yield f
+    tmp.replace(path)
+
+
 def slug(s: str) -> str:
     """Lower-case [a-z0-9-] native id, as psytwill.fitcorpus requires."""
     s = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
@@ -253,15 +264,20 @@ def check_heldout_root(corpus: str, split: str, durable_root: Path) -> None:
                  f"the fit split {split} does not belong there")
 
 
+def _numbered_dirs(d: Path) -> list[Path]:
+    """LibriSpeech speaker / chapter directories in numeric order; strays (.DS_Store) skipped."""
+    return sorted((p for p in d.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: int(p.name))
+
+
 def adapt_librispeech(args) -> tuple[int, list[tuple[str, list]], object]:
     split = getattr(args, "split", LIBRISPEECH_FIT_SPLIT)
     root = args.scratch_root / "librispeech" / split / "LibriSpeech" / split
     if not root.is_dir():
         sys.exit(f"ERROR: {root} missing — fetch.py librispeech --subset {split}, then untar the archive in place")
     plans = []
-    for spk in sorted(root.iterdir(), key=lambda p: int(p.name)):
+    for spk in _numbered_dirs(root):
         groups = []
-        for chap in sorted(spk.iterdir(), key=lambda p: int(p.name)):
+        for chap in _numbered_dirs(spk):
             trans = chap / f"{spk.name}-{chap.name}.trans.txt"
             text = {}
             for line in trans.read_text().splitlines():
@@ -530,6 +546,7 @@ ADAPTERS = {"librispeech": adapt_librispeech, "gigaspeech": adapt_gigaspeech, "f
 # would make one frame's output depend on its neighbours. Within one size every
 # batch looks like the video path's (one clip, one size).
 FRAME_UNIT = 1000
+FRAME_FIELDS = ["stimulus_id", "clip_stimulus_id", "time", "path"]  # a frames table's columns
 
 
 def frame_id(corpus: str, clip_native: str, t: float) -> str:
@@ -583,8 +600,10 @@ def _clip_frames(path: Path, clip_dir: Path, corpus: str, native: str, force: bo
             shutil.move(str(src), dst)
             rows.append({"stimulus_id": sid, "clip_stimulus_id": ext_id(corpus, native),
                          "time": f"{t:.3f}", "path": str(dst)})
-    with open(done, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+    if not rows:
+        print(f"  WARNING: {path} yields no frames", flush=True)
+    with _atomic_open(done) as f:
+        w = csv.DictWriter(f, fieldnames=FRAME_FIELDS)
         w.writeheader()
         w.writerows(rows)
     return rows
@@ -611,7 +630,7 @@ def stage_avcaps_frames(args) -> None:
     if args.frame_units:  # "START:END" slice of unit indices, for array tasks
         a, _, b = args.frame_units.partition(":")
         lo, hi = int(a or 0), min(int(b or len(units)), len(units))
-    manifest = []
+    manifest, empty = [], []
     for k, (uid, natives) in enumerate(units):
         if not lo <= k < hi:
             continue
@@ -620,21 +639,27 @@ def stage_avcaps_frames(args) -> None:
             with open(table, newline="") as f:
                 n_rows = sum(1 for _ in csv.DictReader(f))
         else:
-            rows = [r for native in natives
-                    for r in _clip_frames(paths[native], root / "frames" / native, "avcaps", native,
-                                          force=args.force)]
-            with open(table, "w", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            rows = []
+            for native in natives:
+                got = _clip_frames(paths[native], root / "frames" / native, "avcaps", native, force=args.force)
+                rows += got
+                if not got:
+                    empty.append(native)
+            with _atomic_open(table) as f:
+                w = csv.DictWriter(f, fieldnames=FRAME_FIELDS)
                 w.writeheader()
                 w.writerows(rows)
             n_rows = len(rows)
         manifest.append({"unit": uid, "n_clips": len(natives), "n_frames": n_rows,
                          "first_clip": natives[0], "last_clip": natives[-1]})
         print(f"  {uid}: {n_rows} frames", flush=True)
+    if empty:  # each holds an empty frames.csv, its done-marker: only --force decodes it again
+        print(f"WARNING: {len(empty)} clip(s) yielded no frames and are marked done: {', '.join(empty)}. "
+              "If the decode failure was transient, rerun those clips' units with --force")
     if (lo, hi) != (0, len(units)):
         print(f"staged units [{lo}, {hi}) of {len(units)}; run without --frame-units to write the manifest")
         return
-    with open(inputs.parent / "frames_units.csv", "w", newline="") as f:
+    with _atomic_open(inputs.parent / "frames_units.csv") as f:
         w = csv.DictWriter(f, fieldnames=list(manifest[0]))
         w.writeheader()
         w.writerows(manifest)
@@ -696,9 +721,9 @@ def write_captions(corpus: str, args) -> None:
         print(f"{corpus}: {len(keep)} captions kept, {len(drop)} dropped (dry run; nothing written)")
         return
     inputs.mkdir(parents=True, exist_ok=True)
-    for name, data, cols in (("captions.csv", keep, list(keep[0])),
-                             ("captions_dropped.csv", drop, [*keep[0], "reason"])):
-        with open(inputs / name, "w", newline="", encoding="utf-8") as f:
+    for name, data, cols in (("captions.csv", keep, list(rows[0])),  # keep may be empty
+                             ("captions_dropped.csv", drop, [*rows[0], "reason"])):
+        with _atomic_open(inputs / name, encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=cols)
             w.writeheader()
             w.writerows(data)
@@ -736,14 +761,14 @@ def write_unit(corpus: str, unit: Unit, sr: int, decode, args) -> dict:
     sf.write(str(tmp), buf, sr, format="WAV", subtype="PCM_16")
     tmp.rename(wav)
     extra_keys = sorted({k for s in unit.segments for k in s.extra if k not in ("path", "bytes")})
-    with open(seg_csv, "w", newline="") as f:
+    with _atomic_open(seg_csv) as f:
         w = csv.writer(f)
         w.writerow(["stimulus_id", "segment", "group", "onset", "offset", "duration", "text", *extra_keys])
         for seg, onset in zip(unit.segments, unit.onsets):
             w.writerow([sid, seg.segment, seg.group, f"{onset:.3f}", f"{onset + seg.duration:.3f}",
                         f"{seg.duration:.3f}", seg.text, *[seg.extra.get(k, "") for k in extra_keys]])
     if has_text:
-        with open(tr_csv, "w", newline="") as f:
+        with _atomic_open(tr_csv) as f:
             w = csv.writer(f)
             w.writerow(["stimulus_id", "text", "onset", "offset"])
             for seg, onset in zip(unit.segments, unit.onsets):
@@ -811,7 +836,7 @@ def stage_narratives(args) -> list[dict]:
         sr = sf.info(str(wav)).samplerate
         seg_csv = inputs / f"{uid}_segments.csv"
         if not seg_csv.exists() or args.force:
-            with open(seg_csv, "w", newline="") as f:
+            with _atomic_open(seg_csv) as f:
                 w = csv.writer(f)
                 w.writerow(["stimulus_id", "segment", "group", "onset", "offset", "duration", "text", "story"])
                 w.writerow([sid, uid, uid, "0.000", f"{dur:.3f}", f"{dur:.3f}", "", uid])
@@ -919,29 +944,33 @@ def restage(corpus: str, args) -> list[dict]:
             mine = set(pc.segments)
             seg_rows = []
             for r in segs:
-                if r["segment"] in mine:
+                if str(r["group"]) == pc.group and r["segment"] in mine:  # names may repeat across groups
                     on, off = float(r["onset"]) - pc.shift, float(r["offset"]) - pc.shift
                     seg_rows.append({**r, "stimulus_id": sid, "onset": f"{on:.3f}", "offset": f"{off:.3f}"})
             _write_csv(seg_new, seg_rows, list(segs[0]))
             lo, hi = pc.shift, pc.shift + pc.duration
             mine_tr = [{**r, "stimulus_id": sid, "onset": f"{float(r['onset']) - lo:.3f}",
                         "offset": f"{float(r['offset']) - lo:.3f}"}
-                       for r in tr_rows if lo - 1e-6 <= float(r["onset"]) < hi]
+                       for r in tr_rows if lo - 1e-6 <= float(r["onset"]) < hi - 1e-6]
             if mine_tr:
                 _write_csv(tr_new, mine_tr, list(tr_rows[0]))
             rows.append({"unit": pc.new_unit, "stimulus_id": sid, "path": str(wav_new), "sr": sr,
                          "duration_sec": round(pc.duration, 3), "n_segments": len(pc.segments),
                          "audio_sec": round(sum(float(r["duration"]) for r in seg_rows), 3)})
     _write_csv(new_in / RECORDING_MAP, mrows, list(mrows[0]))
+    # keyed by clip id, unchanged by the re-stage. Copied through a .part file and before the
+    # layout record, which makes a rerun refuse: a copy cut short is redone, never kept.
+    for name in ("captions.csv", "captions_dropped.csv"):
+        if (old_in / name).exists() and not (new_in / name).exists():
+            tmp = new_in / (name + ".part")
+            tmp.write_bytes((old_in / name).read_bytes())
+            tmp.replace(new_in / name)
     (new_in / LAYOUT_FILE).write_text(json.dumps({
         "layout": "per-recording", "hop": HOP, "gap_within_item": gap, "trailing_gap": 0.0,
         "media_dir": str(args.scratch_root / corpus / "recordings"),
         "restaged_from": str((old / corpus).resolve()), "recording_map": RECORDING_MAP,
         "note": "units holding one recording are kept as they are (same id, wav, tables, trailing gap)",
         "decided": DECIDED}, indent=1) + "\n")
-    for name in ("captions.csv", "captions_dropped.csv"):  # keyed by clip id, unchanged by the re-stage
-        if (old_in / name).exists() and not (new_in / name).exists():
-            (new_in / name).write_bytes((old_in / name).read_bytes())
     print(f"wrote {new_in / RECORDING_MAP} ({len(mrows)} rows)")
     return rows
 
@@ -949,7 +978,7 @@ def restage(corpus: str, args) -> list[dict]:
 def write_manifest(corpus: str, rows: list[dict], args) -> None:
     out = args.durable_root / corpus / "inputs" / "units.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", newline="") as f:
+    with _atomic_open(out) as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
@@ -994,7 +1023,8 @@ def main() -> int:
         args.twp_root = Path(args.twp_root)
     if args.split != LIBRISPEECH_FIT_SPLIT and args.corpus != "librispeech":
         sys.exit("ERROR: --split applies to librispeech only")
-    check_heldout_root(args.corpus, args.split, args.durable_root)
+    if not args.restage_from:  # restage checks both roots' markers agree, whatever the split
+        check_heldout_root(args.corpus, args.split, args.durable_root)
     if args.frames:
         if args.corpus != "avcaps":
             sys.exit("ERROR: --frames is implemented for avcaps only")

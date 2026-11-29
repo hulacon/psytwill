@@ -2,7 +2,9 @@
 
 :mod:`psytwill.compose` writes the feature tables; this module writes what
 ``psytwill viz movies`` shows beside them: a frames/ directory rendering the
-display at each grid bin, an ``audio.m4a`` with each auditory item muxed at
+display at each grid bin (the image compose assigns that bin, by the same
+majority-coverage and one-owner rules, so a frame and its feature bin show
+one item), an ``audio.m4a`` with each auditory item muxed at
 its onset, and the transcript CSVs. None of it affects any measured number —
 it exists so a composed run can be *browsed* like a film.
 
@@ -38,6 +40,10 @@ AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
 
 AUDIO_SR = 48000
 
+#: Missing-value spellings in a media map or registry table; pandas' default
+#: list would turn ids such as "NA" or "null" into missing values.
+_NA_VALUES = ["", "n/a"]
+
 
 def _need(what: str, hint: str) -> "Exception":
     return InputError(
@@ -49,7 +55,7 @@ def _need(what: str, hint: str) -> "Exception":
 def media_map_from_tsv(path: str | Path) -> dict[tuple[str, Optional[str]], Path]:
     """(stimulus_id, voice|None) -> media file, from a generic TSV."""
     p = Path(path)
-    df = pd.read_csv(p, sep="\t", dtype=str)
+    df = pd.read_csv(p, sep="\t", dtype=str, keep_default_na=False, na_values=_NA_VALUES)
     if not {"stimulus_id", "file"} <= set(df.columns):
         raise InputError(
             f"{p.name} is not a media map: needs columns stimulus_id, file "
@@ -78,7 +84,7 @@ def media_map_from_registry(
     root = Path(stimuli_root)
     out: dict[tuple[str, Optional[str]], Path] = {}
     for table in sorted(reg.glob("*.tsv")):
-        df = pd.read_csv(table, sep="\t", dtype=str)
+        df = pd.read_csv(table, sep="\t", dtype=str, keep_default_na=False, na_values=_NA_VALUES)
         if "stimulus_id" not in df.columns:
             continue
         set_dir = root / table.stem
@@ -114,6 +120,7 @@ def render_run_media(
     bg_gray: int = 191,
     fixation_frac: float = 0.01,
     scale: float = 0.5,
+    min_coverage: float = 0.5,
 ) -> dict[str, Any]:
     """Frames, muxed audio and transcript CSVs for one composed run.
 
@@ -121,6 +128,8 @@ def render_run_media(
     ``_onset``/``_dur`` columns). Items route by media suffix; an item with
     no media entry is counted, not guessed at — the count comes back in the
     summary so a caller can decide whether silence was expected.
+    ``min_coverage`` is compose's: frame ``t`` shows the image compose puts
+    on bin ``[t, t + window)``, one frame per bin of the run.
     """
     run_dir = Path(run_dir)
     rows = []
@@ -142,7 +151,7 @@ def render_run_media(
     n_frames = _render_frames(run_dir, images, run_end, window=window,
                               screen=screen, image_frac=image_frac,
                               bg_gray=bg_gray, fixation_frac=fixation_frac,
-                              scale=scale)
+                              scale=scale, min_coverage=min_coverage)
     if audio:
         _mux_audio(run_dir, audio, run_end)
         _write_transcript(run_dir, audio, run_dir.name)
@@ -152,7 +161,15 @@ def render_run_media(
 
 def _render_frames(run_dir: Path, images: list[dict], run_end: float, *,
                    window: float, screen: tuple[int, int], image_frac: float,
-                   bg_gray: int, fixation_frac: float, scale: float) -> int:
+                   bg_gray: int, fixation_frac: float, scale: float,
+                   min_coverage: float = 0.5) -> int:
+    """One frame per grid bin, ``ceil(run_end / window)`` of them. Frame ``t``
+    shows the image compose assigns bin ``[t, t + window)``: a bin the image
+    covers by ``min_coverage`` (its best bin when it covers none that much),
+    and of two such images the one covering the bin more, ties to the later
+    onset. Every other bin shows fixation."""
+    from psytwill.compose import _bin_coverage, _covered_bins
+
     try:
         from PIL import Image, ImageDraw
     except ImportError as exc:
@@ -169,11 +186,20 @@ def _render_frames(run_dir: Path, images: list[dict], run_end: float, *,
     d.ellipse([(W - fix_px) // 2, (H - fix_px) // 2,
                (W + fix_px) // 2, (H + fix_px) // 2], fill=(0, 0, 0))
 
-    windows = [(r["onset"], r["onset"] + r["dur"], r["file"]) for r in images]
+    onset = np.array([r["onset"] for r in images], dtype=float)
+    end = onset + np.array([r["dur"] for r in images], dtype=float)
+    rep, starts = _covered_bins(onset, end, window, min_coverage)
+    cov = np.round(_bin_coverage(starts, onset[rep], end[rep], window), 9)
+    owner: dict[int, tuple[tuple, Path]] = {}  # bin -> ((cov, onset, order), file)
+    for i, t0, c in zip(rep, starts, cov):
+        b, claim = int(round(t0 / window)), (c, onset[i], i)
+        if b not in owner or claim > owner[b][0]:
+            owner[b] = (claim, images[i]["file"])
     cache: dict[Path, Any] = {}
     n = 0
-    for t in np.arange(0.0, run_end + 1e-9, window):
-        shown = next((f for a, b, f in windows if a - 1e-9 <= t < b - 1e-9), None)
+    for b in range(int(np.ceil(run_end / window - 1e-9))):
+        t = b * window
+        shown = owner[b][1] if b in owner else None
         if shown is None:
             canvas = fixation
         else:
@@ -213,6 +239,9 @@ def _mux_audio(run_dir: Path, audio: list[dict], run_end: float) -> None:
                                check=True)
             data, _ = sf.read(wav, dtype="float32", always_2d=True)
             start = int(r["onset"] * AUDIO_SR)
+            if start < 0:  # audio before the run's clock starts is not in the mix
+                data, start = data[-start:], 0
+            data = data[:max(0, len(mix) - start)]  # nor is audio past its end
             mix[start:start + len(data)] += data
         mix_wav = Path(td) / "mix.wav"
         sf.write(mix_wav, np.clip(mix, -1, 1), AUDIO_SR)

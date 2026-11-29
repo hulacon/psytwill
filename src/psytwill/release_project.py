@@ -38,6 +38,9 @@ Conventions (psytwill-space project-design, DECIDED 2026-10-02):
 - **Unplaced rows stay.** A row the block cannot place is written as NaN and
   declared ``undefined`` in ``nulls``, so every source row has a row and an
   absence is visible.
+- **Keys read back exactly.** Table key columns are written at full
+  round-trip precision, so keys read back exactly, and coordinate columns at
+  ``%.6g``.
 - **Releases do not overwrite each other.** Re-running the same release
   rewrites the family; a different release first moves the existing family
   into ``<stem>_<old version>/`` beside it.
@@ -183,16 +186,28 @@ def _require_bijection(m: dict, targets: Sequence[str], *, what: str, partial: b
                          "legitimately lacks them, pass --partial-coverage (they are listed in the sidecar)")
 
 
+def _map_key(row: Sequence, where: str) -> tuple:
+    """One key-map row's key: ``stimulus_id`` (first) as text, the rest numbers where they parse."""
+    if any(v is None or v is pd.NA or (isinstance(v, float) and np.isnan(v)) or v == "" for v in row):
+        raise SpaceError(f"{where} has a row with a missing key value ({list(row)}); every key must be given")
+    return (str(row[0]), *(_key_value(v) for v in row[1:]))
+
+
 def read_key_map(path: str | Path, key: Sequence[str]) -> dict[tuple, tuple]:
-    """A key-map table: ``src_<k>`` and ``<k>`` columns for every key column, one to one."""
+    """A key-map table: ``src_<k>`` and ``<k>`` columns for every key column, one to one.
+
+    ``stimulus_id`` values are ids, kept as text (``0042`` stays ``0042``);
+    the other key columns compare as numbers where they parse.
+    """
     p = Path(path)
-    df = pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_csv(p)
+    df = pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_csv(p, dtype=str, keep_default_na=False)
     need = [f"src_{k}" for k in key] + list(key)
     missing = [c for c in need if c not in df.columns]
     if missing:
         raise InputError(f"key map {p.name} lacks column(s) {missing}; it needs {need}")
-    src = [tuple(_key_value(v) for v in r) for r in df[[f"src_{k}" for k in key]].itertuples(index=False)]
-    dst = [tuple(_key_value(v) for v in r) for r in df[list(key)].itertuples(index=False)]
+    where = f"key map {p.name}"
+    src = [_map_key(r, where) for r in df[[f"src_{k}" for k in key]].itertuples(index=False)]
+    dst = [_map_key(r, where) for r in df[list(key)].itertuples(index=False)]
     for side, rows in (("source", src), ("target", dst)):
         if len(set(rows)) != len(rows):
             raise SpaceError(f"key map {p.name} repeats a {side} key; it must be one to one")
@@ -238,19 +253,29 @@ def block_leak_guard(manifest: dict, features: Sequence[str], src_ids: set[str])
 
 
 def relation_leak_guard(manifest: dict, src_ids: set[str]) -> dict:
-    """Refuse unless no projected source id is a row of either score table the relation was fitted on."""
+    """Refuse unless no projected source id is a row of either score table the relation was fitted on.
+
+    Ids the relation fit excluded (its ``exclude_ids_file``) were not rows of the fit.
+    """
     out = {"rule": "no projected id is a row of the score tables the relation was fitted on", "scores": {}}
+    ex = manifest.get("exclude_ids_file")
+    if ex and Path(ex).exists():
+        excluded = _read_ids(ex)
+        out.update(exclude_ids_file=str(ex), exclude_ids_sha256=sha256_file(ex))
+    else:
+        excluded = set()
     for side in ("a", "b"):
         p = Path(manifest["sides"][side]["scores"])
         if not p.exists():
             raise SpaceError(f"relation {manifest['name']} side {side}: its fit table {p} is missing, so its "
                              "rows cannot be checked against the projected ids. Restore it.")
         ids = pd.read_parquet(p, columns=["stimulus_id"]) if p.suffix == ".parquet" else \
-            pd.read_csv(p, usecols=["stimulus_id"])
-        leaked = sorted(src_ids & set(ids["stimulus_id"].astype(str)))
+            pd.read_csv(p, usecols=["stimulus_id"], dtype=str, keep_default_na=False)
+        leaked = sorted((src_ids & set(ids["stimulus_id"].astype(str))) - excluded)
         if leaked:
+            gone = f" (its exclude_ids_file {ex} is missing)" if ex and "exclude_ids_file" not in out else ""
             raise SpaceError(f"relation {manifest['name']}: {len(leaked)} projected id(s) were rows of its "
-                             f"fit (side {side}, {p.name}; e.g. {leaked[:3]}): a leak.")
+                             f"fit (side {side}, {p.name}; e.g. {leaked[:3]}){gone}: a leak.")
         out["scores"][side] = {"path": str(p), "sha256": sha256_file(p)}
     return out
 
@@ -268,6 +293,7 @@ class GrainResult:
     columns: dict[str, np.ndarray] = field(default_factory=dict)  # model -> n x k (NaN = unplaced)
     leak: dict = field(default_factory=dict)  # model -> guard evidence
     uncovered: list[str] = field(default_factory=list)  # registry ids with no row (--partial-coverage)
+    window_reads: dict = field(default_factory=dict)  # member -> item-mask record (packed units)
 
 
 def _restrict(space, keep: set[str]):
@@ -277,6 +303,35 @@ def _restrict(space, keep: set[str]):
     return SpaceMatrix(name=space.name, labels=[space.labels[i] for i in idx], X=space.X[idx],
                        features=space.features, modality=space.modality, extractor=space.extractor,
                        n_replicates=space.n_replicates)
+
+
+def _item_masked(fit, grain: Grain, spaces: dict) -> tuple[dict, dict]:
+    """Members read through their item masks, as ``space project`` reads them.
+
+    Only a time-keyed grain over tables that record segments (packed units)
+    is masked: a member whose window reads two items is absent from that row.
+    Returns ``({member: absent row labels}, {member: record})``.
+    """
+    from psytwill.windows import merged_segments, read_absent
+
+    hop = fit.manifest.get("window")
+    if not hop or "time" not in grain.key:
+        return {}, {}
+    segs = merged_segments(grain.features)
+    if not segs:
+        return {}, {}
+    absent, record = {}, {}
+    for m in list(spaces):
+        cols = (fit.manifest.get("per_member", {}).get(m, {}) or {}).get("labels")
+        if not cols or m in grain.skip_members:
+            continue
+        sp, mask, rec = read_absent(spaces[m], cols, segs, hop)
+        spaces[m] = sp
+        if mask.any():
+            absent[m] = {sp.labels[i] for i in np.flatnonzero(mask)}
+        if rec.get("absent_rows"):
+            record[m] = rec
+    return absent, record
 
 
 def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str, str]) -> GrainResult:
@@ -298,7 +353,8 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
         feats = list(fit.map.whiteners[m].features)
         spaces[m] = SpaceMatrix(name=m, labels=universe, X=np.full((len(universe), len(feats)), np.nan),
                                 features=feats)
-    S, placed = fit.project(spaces)
+    absent, reads = _item_masked(fit, grain, spaces)
+    S, placed = fit.project(spaces, absent=absent or None)
     pos = {lab: i for i, lab in enumerate(universe)}
     full = np.full((len(universe), fit.k), np.nan)
     full[[pos[lab] for lab in placed]] = S
@@ -308,21 +364,21 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
     for lab in universe:
         parts = lab.split("|")
         if kmap is not None:
-            src = tuple(_key_value(v) for v in parts)
+            src = (parts[0], *(_key_value(v) for v in parts[1:]))
             if src not in kmap:
                 raise SpaceError(f"key map {Path(grain.key_map).name} has no entry for source row {parts}")
             dst = kmap[src]
             if str(dst[0]) != id_map[parts[0]]:
                 raise SpaceError(f"key map sends {parts} to stimulus {dst[0]!r}, but the registry maps "
                                  f"{parts[0]!r} to {id_map[parts[0]]!r}")
-            keys.append(tuple(_key_out(v) for v in dst))
+            keys.append((dst[0], *(_key_out(v) for v in dst[1:])))
         else:
             keys.append((id_map[parts[0]], *(_key_out(v) for v in parts[1:])))
     if len(set(keys)) != len(keys):
         raise SpaceError(f"table {grain.table or '(base)'}: two source rows map to one output key")
     order = sorted(range(len(keys)), key=lambda i: tuple((0, v, "") if isinstance(v, (int, float)) else (1, 0, str(v))
                                                          for v in keys[i]))
-    res = GrainResult(grain=grain, keys=[keys[i] for i in order], src_ids=src_ids)
+    res = GrainResult(grain=grain, keys=[keys[i] for i in order], src_ids=src_ids, window_reads=reads)
     full = full[order]
     pre = release.model_prefix
     res.columns[model_name(grain.block, pre)] = full
@@ -361,24 +417,46 @@ def _colnames(model: str, k: int) -> list[str]:
     return [f"{model}_{j:0{w}d}" for j in range(k)]
 
 
+# CSV output: key columns are written at full round-trip precision (Python
+# repr, the shortest text that reads back as the same float), so a key never
+# rounds into another key or off its grid; coordinate columns keep %.6g.
+CSV_VALUE_FORMAT = "%.6g"
+
+
+def _csv_keys_exact(table: pd.DataFrame, key: Sequence[str]) -> pd.DataFrame:
+    """``table`` with its float key columns as repr text (null stays empty)."""
+    out = table.copy()
+    for col in key:
+        if pd.api.types.is_float_dtype(out[col]):
+            out[col] = [None if pd.isna(v) else repr(float(v)) for v in out[col]]
+    return out
+
+
 def _table_path(stem: Path, table: str) -> Path:
     return stem.parent / (f"{stem.name}_{table}.csv" if table else f"{stem.name}.csv")
 
 
 def _archive_previous(stem: Path, release: Release) -> str | None:
-    """Move an earlier release's family out of the way (P6); same release = rewrite."""
+    """Move an earlier release's family out of the way (P6); same release = rewrite.
+
+    A release is its name and version. The tables sit beside the sidecar, so
+    they are found there by name (a recorded path may be relative to another
+    working directory).
+    """
     side = stem.parent / f"{stem.name}.meta.json"
     if not side.exists():
         return None
     old = json.loads(side.read_text())
-    old_version = (old.get("input") or {}).get("release_version")
-    if old_version == release.meta["version"]:
+    old_input = old.get("input") or {}
+    old_version = old_input.get("release_version")
+    if old_version == release.meta["version"] and old_input.get("release_name", release.meta["name"]) == \
+            release.meta["name"]:
         return None
     dest = stem.parent / f"{stem.name}_{old_version}"
     if dest.exists():
         raise SpaceError(f"{dest} already exists; move it before writing release {release.meta['version']}")
     dest.mkdir()
-    for f in [side, *[Path(o["path"]) for o in (old.get("output") or {}).values()]]:
+    for f in [side, *[stem.parent / Path(o["path"]).name for o in (old.get("output") or {}).values()]]:
         if f.exists():
             shutil.move(str(f), dest / f.name)
     return str(dest)
@@ -404,7 +482,7 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
         for model, X in r.columns.items():
             df = pd.concat([df, pd.DataFrame(X, columns=_colnames(model, X.shape[1]))], axis=1)
         path = _table_path(stem, g.table)
-        df.to_csv(path, index=False, float_format="%.6g")
+        _csv_keys_exact(df, g.key).to_csv(path, index=False, float_format=CSV_VALUE_FORMAT)
         output[g.table or "base"] = {"path": str(path), "rows": int(len(df)), "columns": list(df.columns)}
         for model, X in r.columns.items():
             is_block = model == model_name(g.block, release.model_prefix)
@@ -466,6 +544,7 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                     "n_source_ids": len(r.src_ids),
                     "members_absent": list(r.grain.skip_members),
                     "registry_uncovered": r.uncovered,
+                    "window_reads": r.window_reads,
                 } for r in results},
             "absent": rel.get("absent", []),
             "archived_previous": archived,

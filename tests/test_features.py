@@ -541,3 +541,200 @@ def test_numeric_looking_stimulus_ids_keep_their_spelling(tmp_path):
     t = pd.read_csv(out, dtype={"stimulus_id": str})
     ids = t.dropna(subset=["stimulus_id"]).groupby("model")["stimulus_id"].unique()
     assert set(ids["minilm"]) == {"001", "002"} and set(ids["clip"]) == {"001"}
+
+
+def test_duplicate_key_refused_when_inputs_parse_a_key_with_different_dtypes(tmp_path):
+    # One input's voice column is all-numeric (parses as int), the other's is
+    # mixed (parses as object): the same key must still be caught.
+    a, b = tmp_path / "a.csv", tmp_path / "b.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.1,0.2\n")
+    b.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.3,0.4\ns02,x,0.5,0.6\n")
+    with pytest.raises(InputError, match="duplicate feature key"):
+        build_features([a, b], tmp_path / "f.csv")
+
+
+def test_duplicate_confirmation_compares_the_coerced_key(tmp_path, monkeypatch):
+    # Keys are hashed after coercion, so the exact confirmation must compare
+    # coerced keys too: a melted voice of int 1 and str "1" is the same key.
+    import psytwill.features as F
+
+    a, b = tmp_path / "a.csv", tmp_path / "b.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.1,0.2\n")
+    b.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,1,0.3,0.4\n")
+    melt = F._melt_input
+
+    def melt_int_voice(path, modality_map):
+        long, entry = melt(path, modality_map)
+        if path == a:
+            long["voice"] = long["voice"].astype(int)
+        return long, entry
+
+    monkeypatch.setattr(F, "_melt_input", melt_int_voice)
+    with pytest.raises(InputError, match="duplicate feature key"):
+        build_features([a, b], tmp_path / "f.csv")
+
+
+def test_voice_keeps_its_spelling(tmp_path):
+    a = tmp_path / "a.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\ns01,01,0.1,0.2\ns02,02,0.3,0.4\n")
+    build_features([a], tmp_path / "f.csv")
+    t = pd.read_csv(tmp_path / "f.csv", dtype={"voice": str})
+    assert set(t["voice"]) == {"01", "02"}
+
+
+def test_ids_that_look_like_missing_values_keep_their_spelling(tmp_path):
+    a = tmp_path / "a.csv"
+    a.write_text("stimulus_id,voice,minilm_000,minilm_001\nnull,NA,0.1,0.2\nNone,v1,0.3,0.4\n"
+                 "nan,v1,0.5,0.6\n,v1,0.7,0.8\n")
+    build_features([a], tmp_path / "f.parquet")
+    t = pd.read_parquet(tmp_path / "f.parquet")
+    assert set(t["stimulus_id"].dropna()) == {"null", "None", "nan"}
+    assert t["stimulus_id"].isna().sum() == 2  # the blank cell is a missing id, not the text "nan"
+    assert set(t["voice"].dropna()) == {"NA", "v1"}
+
+
+def _caption_input(tmp_path, name, captions, *, nested=False):
+    df = pd.DataFrame({"stimulus_id": [f"s{i:02d}" for i in range(len(captions))],
+                       "caption_text": captions,
+                       "resmem_memorability": np.linspace(0, 1, len(captions))})
+    entry = {"checkpoint": "a-captioner"}
+    if nested:
+        entry["features"] = {"columns": ["caption_text"], "count": 1, "dtype": "string"}
+    else:
+        entry["dtype"] = "string"
+    sidecar = {"schema_version": "1.0", "extractor": "viz2psy", "extractor_version": "0.7.0",
+               "models": {"caption": entry, "resmem": {"checkpoint": "resmem-pretrained"}}}
+    return _write(tmp_path / name, df, sidecar)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_declared_string_columns_land_in_value_str_however_they_parse(tmp_path, nested):
+    empty = _caption_input(tmp_path, "empty.csv", [None, None], nested=nested)
+    numeric = _caption_input(tmp_path, "num.csv", ["1990", "2001"], nested=nested)
+    gap = _caption_input(tmp_path, "gap.csv", ["1990", None, "007"], nested=nested)
+    for f in (empty, numeric, gap):
+        out = tmp_path / f"{f.stem}_features.parquet"
+        build_features([f], out)
+        t = pd.read_parquet(out)
+        cap = t[t["model"] == "caption"]
+        assert cap["value"].isna().all(), f.name
+        res = t[t["model"] == "resmem"]
+        assert res["value"].notna().all() and res["value_str"].isna().all()
+    t = pd.read_parquet(tmp_path / "gap_features.parquet")
+    assert t.loc[t["model"] == "caption", "value_str"].tolist() == ["1990", pd.NA, "007"]
+
+
+def test_a_boolean_column_with_a_gap_stays_numeric(tmp_path):
+    a = tmp_path / "a.csv"
+    a.write_text("stimulus_id,flag_on,minilm_000,minilm_001\ns01,True,0.1,0.2\n"
+                 "s02,,0.3,0.4\ns03,False,0.5,0.6\n")
+    build_features([a], tmp_path / "f.parquet")
+    t = pd.read_parquet(tmp_path / "f.parquet")
+    flag = t[t["feature"] == "flag_on"].set_index("stimulus_id")
+    assert flag["value_str"].isna().all()
+    assert flag.loc["s01", "value"] == 1.0 and flag.loc["s03", "value"] == 0.0
+    assert np.isnan(flag.loc["s02", "value"])
+
+
+def test_a_failed_sidecar_write_keeps_the_previous_sidecar_whole(tmp_path, monkeypatch):
+    import psytwill.features as features
+
+    out = tmp_path / "f.csv"
+    build_features([image_fixture(tmp_path)], out)
+    before = out.with_suffix(".meta.json").read_text()
+
+    dump, dumps = json.dump, json.dumps
+
+    def failing(real):
+        def wrapped(obj, *a, **kw):
+            if isinstance(obj, dict) and obj.get("table") == "features":
+                raise OSError("disk full")  # only the table's own sidecar
+            return real(obj, *a, **kw)
+        return wrapped
+
+    monkeypatch.setattr(features.json, "dump", failing(dump))
+    monkeypatch.setattr(features.json, "dumps", failing(dumps))
+    with pytest.raises(OSError):
+        build_features([image_fixture(tmp_path)], out)
+    assert out.with_suffix(".meta.json").read_text() == before
+
+
+@pytest.mark.parametrize("reader", ["group_nulls", "group_labels", "group_checkpoints", "group_window_sec",
+                                    "group_framing", "refresh_group_nulls", "refresh_group_labels"])
+def test_a_table_of_a_newer_schema_major_is_refused(tmp_path, reader):
+    import psytwill.features as features
+
+    out = tmp_path / "f.csv"
+    build_features([image_fixture(tmp_path)], out)
+    side = out.with_suffix(".meta.json")
+    meta = json.loads(side.read_text())
+    meta["schema_version"] = "2.0"
+    side.write_text(json.dumps(meta))
+    with pytest.raises(InputError, match="schema_version"):
+        getattr(features, reader)(out)
+
+
+def test_csv_key_columns_round_trip_and_values_keep_six_digits(tmp_path):
+    """Keys past 6 significant digits stay distinct; values stay %.6g."""
+    times = [1000.125, 100000.0, 100000.5, 12345.678901]
+    df = pd.DataFrame({
+        "stimulus_id": ["movie"] * 4,
+        "time": times,
+        "onset": [t - 0.25 for t in times],
+        "offset": [t + 1234.5678901 for t in times],
+        **{f"ebind_audio_{i:04d}": [1.0 / 3, 2.0 / 3, 1234567.89, 0.5]
+           for i in range(2)},
+    })
+    sidecar = {
+        "schema_version": "1.0", "extractor": "aud2psy",
+        "extractor_version": "0.13.1",
+        "models": {"ebind_audio": {"checkpoint": "encord-team/ebind-full"}},
+    }
+    path = _write(tmp_path / "long_movie.csv", df, sidecar)
+    out = tmp_path / "features.csv"
+    build_features([path], out)
+
+    # The reference is the key the build checked for uniqueness in memory.
+    from psytwill.features import MODALITY_MAP, _coerce, _melt_input
+    held = _coerce(_melt_input(path, MODALITY_MAP)[0])
+    held = held[held["feature"] == "ebind_audio_0000"]
+    text = pd.read_csv(out, dtype=str, keep_default_na=False)
+    for col in ("time", "onset", "offset"):
+        written = text[text["feature"] == "ebind_audio_0000"][col].map(float).tolist()
+        assert written == held[col].tolist()        # exact, not merely close
+    table = pd.read_csv(out)
+    assert not table.duplicated(subset=KEY_COLUMNS).any()
+    # Value columns are unchanged: six significant digits, as before.
+    vals = text[text["feature"] == "ebind_audio_0000"]["value"].tolist()
+    assert vals == ["0.333333", "0.666667", "1.23457e+06", "0.5"]
+
+
+def test_csv_null_keys_stay_empty(tmp_path):
+    out = tmp_path / "features.csv"
+    build_features([image_fixture(tmp_path)], out)
+    text = pd.read_csv(out, dtype=str, keep_default_na=False)
+    assert (text[["time", "onset", "offset"]] == "").all().all()
+
+
+@pytest.mark.parametrize("prefixes", ["clip", [1], {"clip": True}])
+def test_prefixes_that_are_not_a_list_of_strings_are_refused(tmp_path, prefixes):
+    """A bare string would otherwise attribute by its letters ('c', 'l', ...)."""
+    path = image_fixture(tmp_path)
+    side = json.loads(path.with_suffix(".meta.json").read_text())
+    side["models"]["clip"]["prefixes"] = prefixes
+    path.with_suffix(".meta.json").write_text(json.dumps(side))
+    with pytest.raises(InputError, match=r"img_scores\.csv: models\.clip\.prefixes must be a list"):
+        build_features([path], tmp_path / "features.csv")
+
+
+def test_declared_extra_prefixes_still_attribute(tmp_path):
+    path = image_fixture(tmp_path)
+    df = pd.read_csv(path)
+    df["sunattr_open"] = 0.5
+    df.to_csv(path, index=False)
+    side = json.loads(path.with_suffix(".meta.json").read_text())
+    side["models"]["resmem"]["prefixes"] = ["sunattr"]
+    path.with_suffix(".meta.json").write_text(json.dumps(side))
+    build_features([path], tmp_path / "features.csv")
+    table = pd.read_csv(tmp_path / "features.csv")
+    assert set(table.loc[table["feature"] == "sunattr_open", "model"]) == {"resmem"}

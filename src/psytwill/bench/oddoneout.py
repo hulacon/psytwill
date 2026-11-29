@@ -2,8 +2,12 @@
 
 Input is a triplet table with columns ``item1, item2, item3, odd`` where
 ``odd`` names the item a person chose. The model's choice is the item left
-out of the most similar pair. Per-triplet rows are written, so accuracy, its
-CI and any split (train/test, repeat triplets) recompute from the output.
+out of the most similar pair. When k pairs tie for most similar (``isclose``),
+the model names k items equally, so a triplet scores ``correct = 1/k`` if the
+person's choice is among them and 0 otherwise (a constant model scores chance,
+1/3, whatever the column order); ``model_odd`` names the first of them and
+``tied`` flags the row. Per-triplet rows are written, so accuracy, its CI and
+any split (train/test, repeat triplets) recompute from the output.
 
 Only the zero-shot reading is implemented. The learned linear probe of the
 human-alignment literature is a separate arm: it fits a transform on
@@ -53,15 +57,19 @@ def oddoneout(emb: SpaceMatrix, triplets: pd.DataFrame, *, metric: str = "cosine
     # column j = similarity of the pair that leaves out item j+1, so argmax names the odd item
     pair = np.stack([S[b, c], S[a, c], S[a, b]], axis=1)
     order = np.argsort(-pair, axis=1, kind="stable")
-    tied = np.isclose(pair[np.arange(len(tri)), order[:, 0]], pair[np.arange(len(tri)), order[:, 1]])
+    top = np.isclose(pair, pair[np.arange(len(tri)), order[:, 0]][:, None])  # the k tied maxima per row
+    k = top.sum(axis=1)
     names = np.stack([tri["item1"], tri["item2"], tri["item3"]], axis=1)
     choice = names[np.arange(len(tri)), order[:, 0]]
+    human = names == tri["odd"].to_numpy()[:, None]
     items = tri.copy()
     items["model_odd"] = choice
-    items["correct"] = items["model_odd"] == items["odd"]
-    items["tied"] = tied
+    # a tie names k items equally: 1/k credit when the person's choice is one of them
+    items["correct"] = (top & human).any(axis=1) / k
+    items["tied"] = k > 1
+    tied = items["tied"].to_numpy()
     summary = {"n_triplets": int(len(items)), "n_items": len(need), "chance": 1 / 3, "metric": metric,
-               "accuracy": bootstrap_mean(items["correct"].astype(float), n_boot=n_boot, seed=seed),
+               "accuracy": bootstrap_mean(items["correct"], n_boot=n_boot, seed=seed),
                "n_tied": int(tied.sum())}
     return items, summary
 

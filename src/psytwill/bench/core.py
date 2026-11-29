@@ -71,6 +71,7 @@ def load_concat(
     *,
     key: Sequence[str] = ("stimulus_id",),
     window: float | None = None,
+    drop_ids=frozenset(),
 ) -> tuple[SpaceMatrix, dict]:
     """Several models side by side on their shared rows: the full-battery arm (B1).
 
@@ -80,8 +81,12 @@ def load_concat(
     be given a value, and no consumer creates one); so is a constant column.
     Both are counted per member in the returned record. Rows a member lacks
     are not invented either: the result keeps the rows every member has.
+    Rows whose stimulus is in ``drop_ids`` are left out first, so an item the
+    caller drops never decides a column's screening or scale.
     """
     parts = {m: load_model(features, m, key=key, window=window) for m in models}
+    if drop_ids:
+        parts = {m: _without(p, set(drop_ids)) for m, p in parts.items()}
     common = set.intersection(*(set(p.labels) for p in parts.values()))
     if not common:
         raise BenchError(f"models {list(models)} share no row label")
@@ -108,6 +113,12 @@ def load_concat(
     return sm, info
 
 
+def _without(sm: SpaceMatrix, drop: set[str]) -> SpaceMatrix:
+    k = [i for i, lab in enumerate(sm.labels) if stimulus_of(lab) not in drop]
+    return SpaceMatrix(name=sm.name, labels=[sm.labels[i] for i in k], X=sm.X[k], features=sm.features,
+                       modality=sm.modality, extractor=sm.extractor, n_replicates=sm.n_replicates)
+
+
 def drop_nan_rows(sm: SpaceMatrix) -> tuple[SpaceMatrix, int]:
     """Rows with any NaN are dropped and counted, never filled.
 
@@ -131,9 +142,11 @@ def prototypes(sm: SpaceMatrix, id_of=stimulus_of) -> tuple[list[str], np.ndarra
     """Collapse replicate rows (e.g. 5 captions per image) to one per item.
 
     Each row is unit-normalised before averaging, so a long caption with a
-    large-norm embedding does not dominate its image's prototype. ``id_of``
-    maps a row label to its item: the stimulus by default; the whole label
-    when each row is already one item (a film segment). Returns
+    large-norm embedding does not dominate its image's prototype; the mean
+    direction is then rescaled by the mean norm of the item's rows, so a
+    prototype keeps its rows' magnitude (an item with one row is its row).
+    ``id_of`` maps a row label to its item: the stimulus by default; the whole
+    label when each row is already one item (a film segment). Returns
     (ids, prototypes, n_rows_per_id).
     """
     ids = np.array([id_of(lab) for lab in sm.labels])
@@ -142,7 +155,9 @@ def prototypes(sm: SpaceMatrix, id_of=stimulus_of) -> tuple[list[str], np.ndarra
     Xn = sm.X / np.where(norms == 0, 1.0, norms)
     P = np.zeros((len(uniq), sm.dim))
     np.add.at(P, inv, Xn)
-    P /= counts[:, None]
+    scale = np.zeros(len(uniq))
+    np.add.at(scale, inv, norms[:, 0])
+    P *= (scale / counts)[:, None] / counts[:, None]  # mean direction times mean norm
     return list(uniq), P, counts
 
 
@@ -228,10 +243,12 @@ def fit_map(X: np.ndarray, Y: np.ndarray, alphas: Sequence[float] = DEFAULT_ALPH
 
 
 def folds(n_or_groups, n_splits: int, seed: int):
-    """Item folds (shuffled KFold) or, given a group per row, GroupKFold.
+    """Item folds (shuffled KFold) or, given a group per row, shuffled GroupKFold.
 
     Yields (train_idx, test_idx). Grouped folds are what keep a film's
     neighbouring windows, or one image's replicate captions, on one side.
+    Both are shuffled with ``seed``, so a seed sets the folds as well as the
+    bootstrap draws.
     """
     from sklearn.model_selection import GroupKFold, KFold
 
@@ -242,7 +259,7 @@ def folds(n_or_groups, n_splits: int, seed: int):
         g = np.asarray(n_or_groups)
         if len(np.unique(g)) < n_splits:
             raise BenchError(f"{len(np.unique(g))} groups cannot fill {n_splits} folds")
-        yield from GroupKFold(n_splits=n_splits).split(np.zeros(len(g)), groups=g)
+        yield from GroupKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(np.zeros(len(g)), groups=g)
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +293,12 @@ def identify(S: np.ndarray, correct: np.ndarray, allowed: np.ndarray | None = No
         allowed = np.ones_like(S, dtype=bool)
     allowed = allowed.copy()
     allowed[np.arange(n), correct] = True
+    bad = allowed & ~np.isfinite(S)
+    if bad.any():
+        # nothing compares above or equal to NaN, so a NaN correct score would rank first and a NaN
+        # distractor would count as beaten
+        raise BenchError(f"{int(bad.any(axis=1).sum())} row(s) carry a non-finite similarity among their "
+                         "candidates; identification cannot rank them")
     s_true = S[np.arange(n), correct][:, None]
     distract = allowed.copy()
     distract[np.arange(n), correct] = False
@@ -452,7 +475,8 @@ def input_views(inputs: Sequence[str | Path]) -> dict:
 
 
 def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, summary: dict, *,
-              params: dict, inputs: Sequence[str | Path], view: dict | None = None) -> Path:
+              params: dict, inputs: Sequence[str | Path], view: dict | None = None,
+              bench_schema_version: str | None = None) -> Path:
     """``<task>__<tag>.items.csv`` (every scored item) + ``<task>__<tag>.json`` (sidecar).
 
     The items file is the result; the sidecar's summary is a convenience
@@ -460,6 +484,11 @@ def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, sum
 
     ``view`` ({input: metric view record}) defaults to what the inputs'
     ``.meta.json`` files declare (:func:`input_views`).
+
+    ``bench_schema_version`` defaults to :data:`BENCH_SCHEMA_VERSION`. A run
+    derived from other runs (``bench select``, ``bench compare``) passes its
+    inputs' agreed version instead, so it carries the schema of the values it
+    was built from and cannot pass for a current-schema run.
     """
     from psytwill import __version__
 
@@ -469,7 +498,7 @@ def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, sum
     items.to_csv(out / f"{stem}.items.csv", index=False)
     side = out / f"{stem}.json"
     side.write_text(json.dumps({
-        "bench_schema_version": BENCH_SCHEMA_VERSION,
+        "bench_schema_version": BENCH_SCHEMA_VERSION if bench_schema_version is None else bench_schema_version,
         "psytwill_version": __version__,
         "task": task,
         "tag": tag,

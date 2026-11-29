@@ -4,12 +4,17 @@ Two runs of the same task (two models, or one model in two modes) score the
 same items. Comparing their separate CIs answers the wrong question and is
 conservative; the CI that matters is the one on the per-item difference,
 resampled over the task's unit. This module joins the two items files on the
-items they share, refuses a pair whose scoring parameters differ, and
-bootstraps the difference ``a - b``:
+items they share, refuses a pair whose scoring parameters differ or whose
+sidecars carry different ``bench_schema_version`` values (:func:`check_schema`),
+and bootstraps the difference ``a - b``:
 
 - ``retrieval``: per item, the two directions' scores averaged; resampled over
-  stimuli when the runs scored within stimulus, else over items.
-- ``oddoneout``: per triplet, correct (1/0); resampled over triplets.
+  stimuli when the runs scored within stimulus, else over items. ``top1``'s
+  chance is 1/n_candidates, so when the joined items' candidate counts differ
+  (zero-shot against mapped) its difference is kept but marked
+  ``top1_comparable: false`` with verdict ``n/a``; ``pct_beaten`` (chance .5
+  at any count) is compared as usual.
+- ``oddoneout``: per triplet, correct (1, 0, or 1/k on a k-way tie); resampled over triplets.
 - ``congruence``: per outcome, the within-subject Spearman of each arm,
   differenced per subject and averaged over subjects; pairs resampled within
   subject with the same draw for both arms, subjects fixed.
@@ -40,7 +45,8 @@ from .core import bootstrap_mean, in_subset, paired_bootstrap, stimulus_of
 # comparison only if the panel says so; that is the caller's call), but the
 # item set, folds and grouping may not.
 MUST_MATCH = {
-    "retrieval": ("n_splits", "seed", "within_stimulus", "target_segments", "target_window"),
+    "retrieval": ("n_splits", "seed", "within_stimulus", "target_segments", "target_window", "query_segments",
+                  "query_window", "drop_ids"),
     "oddoneout": ("triplets", "split", "only_ids"),
     "congruence": ("pairs", "n_splits", "seed"),
     "rdm": ("pairs", "seed", "drop_ids"),
@@ -64,6 +70,34 @@ def check_params(task: str, pa: dict, pb: dict) -> None:
     if bad:
         raise BenchError(f"the two {task} runs differ in {bad}: "
                          + "; ".join(f"{k}: {pa.get(k)!r} vs {pb.get(k)!r}" for k in bad))
+
+
+def _schema_key(v) -> tuple:
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return (-1,)
+
+
+def check_schema(sides: dict[str, dict]) -> None:
+    """Refuse runs whose sidecars were written under different bench schemas (or carry none).
+
+    A bench schema bump marks a change that moves the values themselves, so a
+    run written before it and one written after are not scored the same way,
+    even with the same parameters. ``sides`` maps a name for each run (a or b,
+    or a path) to its sidecar. Every bench sidecar has carried
+    ``bench_schema_version``; one without it cannot be dated and is treated as
+    the older side.
+    """
+    vers = {name: sd.get("bench_schema_version") for name, sd in sides.items()}
+    if None not in vers.values() and len(set(map(str, vers.values()))) == 1:
+        return
+    newest = max((v for v in vers.values() if v is not None), key=_schema_key, default=None)
+    older = [n for n, v in vers.items() if v is None or str(v) != str(newest)]
+    raise BenchError("the runs were written under different bench schemas ("
+                     + ", ".join(f"{n}: {v if v is not None else 'none recorded'}" for n, v in vers.items())
+                     + "), and values moved between them; rerun the older side ("
+                     + ", ".join(older) + ") with this psytwill before comparing")
 
 
 def _view_keys(side: dict) -> set:
@@ -103,12 +137,15 @@ def _joined(a: pd.DataFrame, b: pd.DataFrame, key: Sequence[str], cols: Sequence
 
 def _retrieval_stats(m: pd.DataFrame, within_stimulus: bool, n_boot: int, seed: int) -> dict:
     unit = m["stimulus_id"].map(stimulus_of).to_numpy() if within_stimulus else None
-    out: dict = {"n_items": int(len(m))}
+    # top1's chance is 1/n_candidates: two arms scored among different candidate counts differ by that alone
+    comparable = bool(np.allclose(m["n_candidates_a"], m["n_candidates_b"]))
+    out: dict = {"n_items": int(len(m)), "top1_comparable": comparable}
     for stat in ("pct_beaten", "top1"):
         # pct_beaten's chance is 0.5 whatever the candidate count; top1's varies per item, so no retention
         pb = paired_bootstrap(m[f"{stat}_a"], m[f"{stat}_b"], unit, chance=0.5 if stat == "pct_beaten" else None,
                               n_boot=n_boot, seed=seed)
-        out[stat] = {"a": pb["a"]["mean"], "b": pb["b"]["mean"], "diff": pb["diff"], "verdict": verdict(pb["diff"]),
+        call = "n/a" if stat == "top1" and not comparable else verdict(pb["diff"])
+        out[stat] = {"a": pb["a"]["mean"], "b": pb["b"]["mean"], "diff": pb["diff"], "verdict": call,
                      "a_interval": pb["a"], "b_interval": pb["b"]}
         if "retention" in pb:
             out[stat] |= {"retention": pb["retention"], "retention_chance": pb["retention_chance"],
@@ -122,12 +159,15 @@ def compare_retrieval(a: pd.DataFrame, b: pd.DataFrame, *, within_stimulus: bool
 
     ``subsets`` ({name: ids}) repeats the comparison on the items whose label
     or stimulus is listed, each with its own resampling over its own units.
+    ``top1_comparable`` (per comparison and per subset) is false when an item
+    was scored among different candidate counts in the two runs; ``top1``'s
+    verdict is then ``n/a``.
     """
     def per_item(d):
         return d.assign(top1=d["top1"].astype(float)).groupby("stimulus_id", as_index=False)[
-            ["pct_beaten", "top1"]].mean()
+            ["pct_beaten", "top1", "n_candidates"]].mean()
 
-    m = _joined(per_item(a), per_item(b), ["stimulus_id"], ["pct_beaten", "top1"])
+    m = _joined(per_item(a), per_item(b), ["stimulus_id"], ["pct_beaten", "top1", "n_candidates"])
     for stat in ("pct_beaten", "top1"):
         m[f"{stat}_diff"] = m[f"{stat}_a"] - m[f"{stat}_b"]
     summary = {"ci_unit": "stimulus" if within_stimulus else "item"}
@@ -170,17 +210,24 @@ def compare_congruence(a: pd.DataFrame, b: pd.DataFrame, outcomes: Sequence[str]
     key = ["subject", "image_id", "word_id"]
     a = a.astype({k: str for k in key})
     b = b.astype({k: str for k in key})
-    missing = [o for o in outcomes if o not in a.columns]
-    if missing:
-        raise BenchError(f"outcome column(s) {missing} are not in the items file")
+    for name, d in (("a", a), ("b", b)):
+        missing = [o for o in outcomes if o not in d.columns]
+        if missing:
+            raise BenchError(f"outcome column(s) {missing} are not in items file {name}")
     m = _joined(a[[*key, "congruence", *outcomes]], b[[*key, "congruence"]], key, ["congruence"])
     m = m.merge(a[[*key, *outcomes]], on=key, how="left")
-    rng = np.random.default_rng(seed)
+    ob = m[key].merge(b[[*key, *outcomes]], on=key, how="left")
+    differ = [o for o in outcomes if not np.allclose(m[o].to_numpy(dtype=float), ob[o].to_numpy(dtype=float),
+                                                      equal_nan=True)]
+    if differ:
+        raise BenchError(f"the two runs carry different {differ} for the same pairs; they were scored against "
+                         "different outcomes")
     summary: dict = {"n_items": int(len(m)), "ci_unit": "pairs within subject; subjects fixed"}
     for oc in outcomes:
+        rng = np.random.default_rng(seed)  # each outcome's draws do not depend on which others are listed
         per_sub, boots = {}, []
         for s, d in m.groupby("subject"):
-            d = d[d[oc].notna()]
+            d = d[d[oc].notna() & np.isfinite(d["congruence_a"]) & np.isfinite(d["congruence_b"])]
             xa, xb, y = d["congruence_a"].to_numpy(), d["congruence_b"].to_numpy(), d[oc].to_numpy(dtype=float)
             ra, rb = _rho(xa, y), _rho(xb, y)
             per_sub[s] = {"rho_a": ra, "rho_b": rb, "diff": ra - rb, "n": int(len(y))}
@@ -190,7 +237,7 @@ def compare_congruence(a: pd.DataFrame, b: pd.DataFrame, outcomes: Sequence[str]
         mean_b = np.nanmean(np.vstack(boots), axis=0)
         diff = float(np.nanmean([v["diff"] for v in per_sub.values()]))
         ci = {"mean": diff, "lo": float(np.nanquantile(mean_b, .025)), "hi": float(np.nanquantile(mean_b, .975)),
-              "n": int(len(m[m[oc].notna()])), "n_units": len(per_sub)}
+              "n": sum(v["n"] for v in per_sub.values()), "n_units": len(per_sub)}
         summary[oc] = {"a": float(np.nanmean([v["rho_a"] for v in per_sub.values()])),
                        "b": float(np.nanmean([v["rho_b"] for v in per_sub.values()])),
                        "diff": ci, "verdict": verdict(ci), "per_subject": per_sub}

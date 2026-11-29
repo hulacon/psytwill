@@ -75,8 +75,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-# The shared prefix always records; any other prefix only when asked.
-[[ "$PREFIX" == "$SHARED_PREFIX" ]] && RECORD=1
+# Absolute, without a trailing slash, symlinks kept as spelled (it is what the
+# markers record). The shared prefix always records, however it is spelled;
+# any other prefix only when asked.
+PREFIX="$(realpath -m -s -- "$PREFIX")"
+[[ "$(realpath -m -- "$PREFIX")" == "$(realpath -m -- "$SHARED_PREFIX")" ]] && RECORD=1
 
 # conda: a bare `conda` on $PATH here is FSL's — load the module explicitly.
 source /etc/profile.d/z00_lmod.sh 2>/dev/null || source /etc/profile.d/modules.sh 2>/dev/null || true
@@ -133,9 +136,12 @@ echo "==> pip install (one resolve: all four repos + deepgaze; ~10 GB cold)"
 # Verify channel purity on the conda side (the FSL condarc trap again).
 echo
 echo "==> verifying conda channel purity"
-strays="$(conda list --prefix "$PREFIX" --show-channel-urls 2>/dev/null \
-          | grep -vE '^#' | awk 'NF{print $NF}' \
-          | grep -viE 'conda-forge|^pypi$' || true)"
+listing="$(conda list --prefix "$PREFIX" --show-channel-urls)" || {
+  echo "FAIL: conda list --prefix $PREFIX failed; channel purity not verified" >&2
+  exit 1
+}
+strays="$(printf '%s\n' "$listing" | grep -vE '^#' | awk 'NF{print $NF}' \
+          | grep -viE 'conda-forge|^pypi$' || true)"   # no match is the passing case
 if [[ -n "$strays" ]]; then
   echo "FAIL: packages from a channel other than conda-forge:" >&2
   echo "$strays" | sort | uniq -c >&2
@@ -149,8 +155,11 @@ echo "ok — conda-forge (+ pypi payload) only"
 echo
 "$PY" - "$PREFIX" <<'PYCHECK'
 import sys
-prefix = sys.argv[1]
-assert sys.executable.startswith(prefix), sys.executable
+import os
+# a path inside the prefix, not one that merely starts with its spelling (/x/env vs /x/env2)
+root = os.path.join(os.path.realpath(sys.argv[1]), '')
+inside = lambda path: os.path.realpath(path).startswith(root)
+assert inside(sys.executable), sys.executable
 import viz2psy, aud2psy, word2psy, psytwill              # the family
 import numpy, torch, torchvision, transformers, gensim   # the shared core
 import open_clip, faster_whisper, librosa, ultralytics
@@ -164,7 +173,7 @@ for m in (viz2psy, aud2psy, word2psy, psytwill, numpy, torch, torchvision,
           ultralytics, fasttext, deepgaze_pytorch, cv2, sentence_transformers):
     where = getattr(m, '__file__', '') or ''
     print(f'{m.__name__:<14}', getattr(m, '__version__', 'unknown'))
-    if m.__name__ not in editable and not where.startswith(prefix):
+    if m.__name__ not in editable and not inside(where):
         bad.append(f'{m.__name__} imported from {where}')
 if bad:
     print('\nFAIL: modules resolved from outside the environment:', file=sys.stderr)
@@ -228,19 +237,22 @@ export _STIMFEAT_SAVED_WORD2PSY_CACHE="\${WORD2PSY_CACHE:-}"
 export _STIMFEAT_SAVED_NLTK_DATA="\${NLTK_DATA:-}"
 export _STIMFEAT_SAVED_YOLO_CONFIG_DIR="\${YOLO_CONFIG_DIR:-}"
 export PYTHONNOUSERSITE=1
-export HF_HOME=$CACHE/huggingface
+export HF_HOME="$CACHE/huggingface"
 export HF_TOKEN_PATH="\${HF_TOKEN_PATH:-\$HOME/.cache/huggingface/token}"
-export TORCH_HOME=$CACHE/torch
-export WORD2PSY_CACHE=$CACHE/word2psy
-export NLTK_DATA=$CACHE/nltk_data
-export YOLO_CONFIG_DIR=$CACHE/ultralytics
+export TORCH_HOME="$CACHE/torch"
+export WORD2PSY_CACHE="$CACHE/word2psy"
+export NLTK_DATA="$CACHE/nltk_data"
+export YOLO_CONFIG_DIR="$CACHE/ultralytics"
 HOOK
+# POSIX sh (eval, not bash's ${!name}): conda sources it in the user's own shell.
 cat > "$PREFIX/etc/conda/deactivate.d/stimfeat-env.sh" <<'HOOK'
 for v in PYTHONNOUSERSITE HF_HOME HF_TOKEN_PATH TORCH_HOME WORD2PSY_CACHE NLTK_DATA YOLO_CONFIG_DIR; do
   saved="_STIMFEAT_SAVED_$v"
-  if [ -n "${!saved:-}" ]; then export "$v=${!saved}"; else unset "$v"; fi
+  eval "_stimfeat_val=\${$saved:-}"
+  if [ -n "$_stimfeat_val" ]; then export "$v=$_stimfeat_val"; else unset "$v"; fi
   unset "$saved"
 done
+unset v saved _stimfeat_val
 HOOK
 
 # Record the prefix in each family repo (gitignored, like duckbrain's).

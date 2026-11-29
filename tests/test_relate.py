@@ -75,7 +75,7 @@ def tables(tmp_path):
 
 def test_planted_prefix_is_recovered():
     A, B, _ = _latents()
-    fit = fit_relation(A, B, name="PQ", n_perm=50)
+    fit = fit_relation(A, B, name="PQ", n_perm=100)
     assert fit.k == K_SHARED
     assert fit.map.U.shape[1] == K_SHARED and fit.map.Vt.shape[0] == K_SHARED
     r = fit.manifest["r_cv"]
@@ -85,7 +85,24 @@ def test_planted_prefix_is_recovered():
 def test_independent_blocks_are_refused_not_saved():
     rng = np.random.RandomState(1)
     with pytest.raises(SpaceError, match="measured shared k is 0"):
-        fit_relation(rng.randn(300, 8), rng.randn(300, 6), name="PQ", n_perm=20)
+        fit_relation(rng.randn(300, 8), rng.randn(300, 6), name="PQ", n_perm=100)
+
+
+def test_k_rule_gates_on_the_permutation_p_as_cv_cca_does():
+    """The first component clears the interpolated q99 but has p = 2/101 > .01: decompose
+    calls it not shared, so relate's k rule does too (k = 0, refused)."""
+    rng = np.random.RandomState(7)
+    z = rng.randn(200, 1)
+    a = np.hstack([z + 4.5 * rng.randn(200, 1), rng.randn(200, 3)])
+    b = np.hstack([z + 4.5 * rng.randn(200, 1), rng.randn(200, 3)])
+    res = cv_cca(a, b, n_perm=100, rank_cap=20)
+    assert res.r_cv[0] > res.null_q[0] and res.p_values[0] > 0.01 and res.shared_dims == 0
+    with pytest.raises(SpaceError, match=r"does not clear the permutation null \(p 0.0198"):
+        fit_relation(a, b, name="PQ", n_perm=100, r_min=0.0)
+    with pytest.raises(SpaceError, match="minimum permutation p"):
+        fit_relation(a, b, name="PQ", n_perm=50, r_min=0.0)  # 1/51 > prefix_alpha .01
+    fit = fit_relation(*_latents()[:2], name="PQ", n_perm=100)
+    assert fit.manifest["k_rule"] == "prefix: held-out r >= r_min and permutation p <= prefix_alpha"
 
 
 def test_prefix_not_count():
@@ -132,6 +149,21 @@ def test_check_scores_held_out_rows_without_refit():
 # --- pairing and provenance -------------------------------------------------
 
 
+def test_check_counts_only_components_that_clear_the_null():
+    """On 4 held-out rows the null quantile reaches r: components at r >= r_min that do not
+    exceed it are not counted, as the fit's k rule would not count them."""
+    A, B, _ = _latents()
+    fit = fit_relation(A[4:], B[4:], name="PQ", n_perm=0)
+    assert fit.k == K_SHARED
+    res = check_relation(fit, A[:4], B[:4], n_perm=200)
+    rm = fit.manifest["r_min"]
+    assert (res.r[:2] >= rm).all() and res.r[2] < rm
+    assert not (res.r > res.null_q).any()
+    assert res.count == 0 and res.prefix == 0
+    plain = check_relation(fit, A[:4], B[:4], n_perm=0)  # no null: r_min alone, as before
+    assert plain.count == 2 and plain.prefix == 2
+
+
 def test_repeated_keys_need_a_declared_pool(tables):
     a, b, _, _ = tables
     with pytest.raises(SpaceError, match="Declare how they pool"):
@@ -152,7 +184,7 @@ def test_cli_fit_check_project_and_provenance(tables, tmp_path, capsys):
     a, b, A, _ = tables
     out = tmp_path / "rel"
     assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--pool-b", "mean",
-                 "--n-perm", "20", "--scope", "test pairing", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
+                 "--n-perm", "100", "--scope", "test pairing", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
     m = json.loads((out / "PQ_v0.1.json").read_text())
     assert m["k"] == K_SHARED and m["scope"] == "test pairing"
     assert m["sides"]["a"]["block"] == "P" and len(m["sides"]["a"]["manifest_sha256"]) == 64
@@ -165,7 +197,12 @@ def test_cli_fit_check_project_and_provenance(tables, tmp_path, capsys):
     capsys.readouterr()
     assert main(["space", "relate", "check", "--relation", str(out / "PQ_v0.1.json"), "--a", str(a), "--b", str(b),
                  "--n-perm", "20", "--alpha", "0.05", "-o", str(out / "check95.csv")]) == 0
-    assert "null q95 max" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "null q95 max" in printed
+    assert f"components at r >= {m['r_min']:.3f} and > null q95, prefix" in printed  # the rule count uses
+    assert main(["space", "relate", "check", "--relation", str(out / "PQ_v0.1.json"), "--a", str(a), "--b", str(b),
+                 "--n-perm", "0"]) == 0
+    assert f"components at r >= {m['r_min']:.3f}, prefix" in capsys.readouterr().out  # no null, r_min alone
     q95, q99 = pd.read_csv(out / "check95.csv"), pd.read_csv(out / "check.csv")
     assert (q95.alpha == 0.05).all() and (q99.alpha == 0.01).all()
     assert (q95.null_q <= q99.null_q + 1e-12).all()
@@ -198,8 +235,8 @@ def test_cv_cca_unchanged_by_fit_cca_refactor():
     A = np.hstack([z, rng.randn(500, 17)]) @ rng.randn(20, 20) + 0.3 * rng.randn(500, 20)
     B = np.hstack([z, rng.randn(500, 27)]) @ rng.randn(30, 30) + 0.3 * rng.randn(500, 30)
     g = np.repeat(np.arange(25), 20)
-    ung = cv_cca(A, B, n_perm=50, rank_cap=16, random_state=0)
-    grp = cv_cca(A, B, groups=g, n_perm=50, rank_cap=16, random_state=0)
+    ung = cv_cca(A, B, n_perm=100, rank_cap=16, random_state=0)
+    grp = cv_cca(A, B, groups=g, n_perm=100, rank_cap=16, random_state=0)
     np.testing.assert_allclose(ung.r_cv[:4], [0.48141377792295853, 0.49675668675239154,
                                               0.2793962651393823, 0.02345702065099453], rtol=1e-9)
     np.testing.assert_allclose(grp.r_cv[:4], [0.4845029201444371, 0.48697230332125796,
@@ -314,7 +351,7 @@ def test_cli_registers_from_label(tmp_path):
     a = _write_block(tmp_path, "P", A, {"stimulus_id": ids})
     b = _write_block(tmp_path, "Q", B, {"stimulus_id": ids})
     out = tmp_path / "rel"
-    assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--n-perm", "20",
+    assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--n-perm", "100",
                  "--registers-from-label", "-o", str(out), "--stem", "PQ_v0.2"]) == 0
     m = json.loads((out / "PQ_v0.2.json").read_text())
     assert m["relate_schema_version"] == "1.4" and m["register_key"].startswith("corpus")
@@ -377,7 +414,7 @@ def test_cli_registers_derives_a_pinned_version_and_never_overwrites(tables, tmp
     a, b, A, Bc = tables
     out = tmp_path / "rel"
     assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--pool-b", "mean",
-                 "--n-perm", "20", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
+                 "--n-perm", "100", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
     src = out / "PQ_v0.1.json"
     before = src.read_bytes()
     # another corpus's rows, scored through the same blocks (byte-identical block manifests)
@@ -532,3 +569,85 @@ def test_a_sidecar_naming_an_unknown_view_is_refused(tmp_path):
     path = _write_block(tmp_path, "P", np.zeros((2, 2)), {"stimulus_id": ["a", "b"]}, view="correlation")
     with pytest.raises(InputError, match="view"):
         read_scores(path)
+
+
+# --- degenerate inputs --------------------------------------------------------
+
+
+def _moment_fit(k, n, cov, mean=None):
+    from psytwill.relate import RegisterMoments, RelationFit
+
+    mean = np.zeros(2 * k) if mean is None else mean
+    return RelationFit(name="PQ", k=k, map=None, manifest={},
+                       registers={"r": RegisterMoments(n=n, mean=mean, cov=np.asarray(cov, dtype=float))})
+
+
+def test_conditional_refuses_a_register_with_fewer_than_two_rows():
+    fit = _moment_fit(1, 1, np.full((2, 2), np.nan))
+    with pytest.raises(SpaceError, match="fit row"):
+        fit.conditional("r", diagonal=True)
+
+
+def test_conditional_refuses_a_zero_variance_given_variate():
+    fit = _moment_fit(1, 10, [[0.0, 0.0], [0.0, 1.0]])
+    with pytest.raises(SpaceError, match="variance"):
+        fit.conditional("r", diagonal=True)
+    with pytest.raises(SpaceError, match="variance"):
+        fit.conditional("r")
+
+
+def test_conditional_names_a_singular_covariance():
+    cov = np.eye(4)
+    cov[:2, :2] = [[1.0, 1.0], [1.0, 1.0]]  # the two given variates are collinear
+    fit = _moment_fit(2, 50, cov)
+    with pytest.raises(SpaceError, match="singular"):
+        fit.conditional("r")
+
+
+def test_pairing_an_empty_table_is_refused():
+    from pathlib import Path
+
+    from psytwill.relate import ScoreTable, _pooled
+
+    t = ScoreTable(path=Path("P_scores.parquet"), frame=pd.DataFrame({"stimulus_id": [], "P_000": []}),
+                   block="P", key=["stimulus_id"], columns=["P_000"], manifest=Path("P.json"), manifest_sha256="0")
+    with pytest.raises(SpaceError, match="no rows"):
+        _pooled(t, ["stimulus_id"], "none")
+
+
+@pytest.mark.parametrize("n_rows", [0, 1, 2])
+def test_check_refuses_too_few_finite_rows(n_rows):
+    A, B, _ = _latents()
+    fit = fit_relation(A, B, name="PQ", n_perm=0)
+    Xh, Yh = A[:4].copy(), B[:4].copy()
+    Xh[n_rows:] = np.nan
+    with pytest.raises(SpaceError, match="finite"):
+        check_relation(fit, Xh, Yh, n_perm=10)
+
+
+def test_fit_refuses_sides_of_different_lengths():
+    A, B, _ = _latents()
+    with pytest.raises(SpaceError, match="rows"):
+        fit_relation(A, B[:-1], name="PQ", n_perm=0)
+    with pytest.raises(SpaceError, match="groups"):
+        fit_relation(A, B, name="PQ", n_perm=0, groups=np.arange(len(A) - 1))
+
+
+def test_k_zero_from_the_null_alone_says_so():
+    # r_min -1 passes every component on r alone; only the null can refuse them
+    rng = np.random.RandomState(1)
+    with pytest.raises(SpaceError, match="null"):
+        fit_relation(rng.randn(300, 8), rng.randn(300, 6), name="PQ", n_perm=100, r_min=-1.0)
+
+
+def test_fit_refuses_a_full_map_with_fewer_directions_than_k():
+    # A relative whitener tolerance plus the between-group mean shift that
+    # all-row centring adds to the top singular value can leave the full fit
+    # with a lower rank than every fold reached: k must not exceed its map.
+    rng = np.random.RandomState(0)
+    g = np.repeat([0, 1], 100)
+    z0, z1 = rng.randn(200), rng.randn(200)
+    X = np.c_[z0 + 1e4 * g, 1e-6 * z1]
+    Y = np.c_[z0 + 0.3 * rng.randn(200), z1 + 0.3 * rng.randn(200)]
+    with pytest.raises(SpaceError, match="whitener rank"):
+        fit_relation(X, Y, name="PQ", groups=g, n_splits=2, n_perm=0)

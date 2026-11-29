@@ -469,3 +469,57 @@ def test_a_window_selection_refuses_columns_without_window_labels(labelled_table
     err = capsys.readouterr().err
     assert "reads window_sec, and these columns declare none" in err and "aud2psy >= 0.22.0" in err
     assert not (tmp_path / "space" / "V_nowin.json").exists()
+
+
+def test_created_at_orders_by_instant_and_unparseable_sorts_oldest():
+    from psytwill.labels import _when
+
+    assert _when("not-a-date") < _when("2026-01-01T00:00:00+00:00")
+    assert _when(None) <= _when("not-a-date")
+    # 10:00 at UTC-5 is 15:00 UTC, later than 12:00 UTC
+    assert _when("2026-01-01T10:00:00-05:00") > _when("2026-01-01T12:00:00+00:00")
+    assert _when("2026-01-01T12:00:00Z") == _when("2026-01-01T12:00:00+00:00")
+    # a naive stamp reads as UTC, so it compares with an aware one
+    assert _when("2026-01-01T13:00:00") > _when("2026-01-01T12:00:00+00:00")
+
+
+def test_window_values_must_be_finite():
+    from psytwill.labels import _is_seconds
+
+    assert not _is_seconds(float("inf")) and not _is_seconds(float("nan"))
+    for bad in ("nan", "inf"):
+        with pytest.raises(SpaceError):
+            parse_select(f"window_sec<={bad}")
+
+
+def test_write_labels_writes_nothing_when_the_column_dictionary_refuses(tmp_path):
+    from psytwill.labels import write_labels
+
+    entry = {"interpretability": "nameable", "derivation": "probe", "derived_from": "ck"}
+    man = lambda block, deriv: {"block": block, "members": ["m"], "per_member": {"m": {"labels": {
+        "m_000": {**entry, "derivation": deriv}}}}}
+    csv = tmp_path / "labels.csv"
+    with pytest.raises(SpaceError):
+        write_labels([man("a", "probe"), man("b", "formula")], csv)
+    assert not csv.exists()
+
+
+def test_refresh_labels_records_an_input_change_the_kept_block_hides(tmp_path):
+    # the older input's labels change, but the newer input's block is still the
+    # one kept: the table's model_labels do not move, its input digests must
+    old = labelled_fixture(tmp_path, name="a.csv", created_at="2026-01-01T00:00:00+00:00")
+    new = labelled_fixture(tmp_path, name="b.csv", created_at="2026-03-01T00:00:00+00:00",
+                           ids=[f"other{i:03d}" for i in range(60)])
+    table = _features(tmp_path, [old, new])
+    meta0 = json.loads(table.with_suffix(".meta.json").read_text())
+    side = old.with_suffix(".meta.json")
+    m = json.loads(side.read_text())
+    m["models"]["clip"]["labels"]["default"]["Description"] = "a reworded description"
+    side.write_text(json.dumps(m))
+    with pytest.warns(UserWarning, match="descriptive labels differ"):
+        assert main(["features", "--refresh-labels", str(table)]) == 0
+    meta1 = json.loads(table.with_suffix(".meta.json").read_text())
+    assert meta1["model_labels"] == meta0["model_labels"]
+    sha = lambda m: m["inputs"][0]["models"]["clip"]["labels_sha256"]
+    assert sha(meta1) != sha(meta0)
+    assert meta1["refreshed"]
