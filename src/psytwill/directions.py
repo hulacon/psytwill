@@ -162,7 +162,10 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
       two rhos averaged, each part centred on its own rows. A rotation fitted
       on the rows it is scored on fits noise once k is a sizeable share of the
       rows (rho on independent noise is then clearly positive); fitted on
-      other rows it cannot. It needs 3 finite rows in each part.
+      other rows it cannot. It needs 3 finite rows in each part, and at least
+      k + 1: a part's centred rank is at most its rows - 1, and below k the
+      rotation is arbitrary on the leftover directions, which drags rho on a
+      real signal down. Fewer are refused.
 
       ``labels`` (one per row of the inputs) forms the two parts from whole
       units: a row's unit is its label's first key part
@@ -201,6 +204,12 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
         raise SpaceError(f"a cross-fitted Procrustes alignment needs 3 finite rows in each of the two row parts "
                          f"of the cross-fit; the parts have {len(parts[0])} and {len(parts[1])} of the {n} rows "
                          "finite in the reference and both halves")
+    k = R.shape[1]
+    if min(len(p) for p in parts) - 1 < k:
+        raise SpaceError(f"a cross-fitted Procrustes alignment of {k} directions is underdetermined: the parts "
+                         f"have {len(parts[0])} and {len(parts[1])} rows, so a part's centred rank is at most "
+                         f"{min(len(p) for p in parts) - 1} < k and its rotation is arbitrary on the rest; "
+                         f"give each part at least k + 1 = {k + 1} finite rows, fewer directions, or align='sign'")
     rhos = []
     for fit_rows, score_rows in (parts, parts[::-1]):
         Rf, Af, Bf = (x[fit_rows] - x[fit_rows].mean(0) for x in (R, A, B))

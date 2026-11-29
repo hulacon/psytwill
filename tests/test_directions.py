@@ -155,9 +155,12 @@ def test_k_below_one_is_refused(k):
 
 
 def test_procrustes_reliability_is_unbiased_on_independent_noise():
-    """In-sample, a k-dim rotation fitted on n rows fits noise (mean rho ~ .42 at n 500, k 300); cross-fitted, ~0."""
+    """In-sample, a k-dim rotation fitted on n rows fits noise (mean rho ~ .42 at n 500, k 300); cross-fitted, ~0.
+
+    Run with each cross-fit part (500 rows) above k, where the rotation is determined.
+    """
     rng = np.random.default_rng(5)
-    ref, half_a, half_b = (rng.normal(size=(500, 300)) for _ in range(3))
+    ref, half_a, half_b = (rng.normal(size=(1000, 300)) for _ in range(3))
     assert abs(direction_reliability(ref, half_a, half_b).mean()) < 0.02
     assert abs(direction_reliability(ref, half_a, half_b, align="sign").mean()) < 0.02
 
@@ -228,3 +231,26 @@ def test_procrustes_unit_split_refuses_an_empty_part_or_misaligned_labels(labels
     R, A, B = (rng.normal(size=(8, 2)) for _ in range(3))
     with pytest.raises(SpaceError, match=msg):
         direction_reliability(R, A, B, labels=labels)
+
+
+def test_procrustes_recovers_a_planted_signal_as_sign_does():
+    rng = np.random.default_rng(10)
+    R = rng.normal(size=(2000, 50))
+    A, B = (R + 0.3 * rng.normal(size=R.shape) for _ in range(2))
+    pro, sgn = direction_reliability(R, A, B), direction_reliability(R, A, B, align="sign")
+    assert sgn.mean() > 0.9
+    assert abs(pro.mean() - sgn.mean()) < 0.02
+
+
+@pytest.mark.parametrize("n, k", [(40, 30), (100, 60), (60, 30)])
+def test_procrustes_refuses_an_underdetermined_rotation(n, k):
+    """A part's centred rank is at most its rows - 1; below k the rotation is arbitrary on the rest."""
+    rng = np.random.default_rng(11)
+    R = rng.normal(size=(n, k))
+    A, B = (R + 0.3 * rng.normal(size=R.shape) for _ in range(2))
+    with pytest.raises(SpaceError, match=rf"{k} directions.*parts have {n // 2} and {n - n // 2} rows"):
+        direction_reliability(R, A, B)
+    assert direction_reliability(R, A, B, align="sign").shape == (k,)  # sign needs no rotation
+    # one more row in each part (rows - 1 == k) is determined
+    R2 = rng.normal(size=(2 * k + 2, k))
+    assert np.isfinite(direction_reliability(R2, R2 + 0.1 * rng.normal(size=R2.shape), R2)).all()
