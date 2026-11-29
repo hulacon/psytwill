@@ -330,13 +330,34 @@ def discover_families(features_dir: Path) -> list[tuple[str, str, Path]]:
 def _battery_times(features_dir: Path, stream: str, slugs) -> pd.DataFrame | None:
     """Distinct ``(model, time)`` rows of the battery table for ``stream``
     over the shown films (``slugs``) — the stamp reference for a family
-    table's time stream; None when there is no battery table."""
+    table's time stream; None when there is no battery table.
+
+    Streamed: a battery table has a row per (film, model, feature, time),
+    every feature of a model on one grid, so a whole-table read costs GBs
+    for a few thousand distinct stamps. Batches of the three needed columns
+    are filtered to the shown films and reduced to per-(film, model) unique
+    times as they arrive; the peak is about one row group of three columns,
+    and the result is the same as reading every row and dropping
+    duplicates."""
+    import pyarrow.parquet as pq
+
     ref_path = Path(features_dir) / f"movies_{stream}_features.parquet"
     if not ref_path.exists():
         return None
-    ref = pd.read_parquet(ref_path, columns=["model", "time"],
-                          filters=[("stimulus_id", "in", list(slugs))])
-    return ref.dropna().drop_duplicates()
+    shown = list(slugs)
+    seen: dict[tuple[str, str], set[float]] = {}
+    for batch in pq.ParquetFile(ref_path).iter_batches(
+            columns=["stimulus_id", "model", "time"]):
+        df = batch.to_pandas()
+        df = df[df["stimulus_id"].isin(shown)].dropna(subset=["model", "time"])
+        for (film, model), t in df.groupby(["stimulus_id", "model"],
+                                           sort=False, observed=True)["time"]:
+            seen.setdefault((str(film), str(model)), set()).update(
+                t.to_numpy(dtype=float).tolist())
+    models = [m for (_, m), ts in seen.items() for _ in ts]
+    times = [t for ts in seen.values() for t in ts]
+    return (pd.DataFrame({"model": models, "time": np.asarray(times, dtype=float)})
+            .drop_duplicates().reset_index(drop=True))
 
 
 def _battery_stamp(ref: pd.DataFrame | None, stream: str,

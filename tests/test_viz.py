@@ -372,6 +372,53 @@ def test_family_stamp_window_is_inferred_per_film(features_dir, films_dir):
     assert proj["film-b"][0]["t"] == centers   # already on the battery's stamp
 
 
+def test_battery_times_streams_to_the_simple_readers_stamps(
+        features_dir, monkeypatch):
+    # many features per model share one grid; three films, two shown; small
+    # row groups so the reduction spans batches. The streamed reader must
+    # give the whole-table read's distinct (model, time) rows and stamps
+    # without materializing the table.
+    import pyarrow.parquet as pq
+
+    rows = []
+    for film, t0 in (("film-a", 0.25), ("film-b", 0.25), ("film-c", 0.0)):
+        for feat in range(4):
+            rows += _rows(film, "loudness", f"loudness_{feat:03d}",
+                          [(t0 + i * 0.5, float(i)) for i in range(6)],
+                          modality="audio")
+            rows += _rows(film, "pitch", f"pitch_{feat:03d}",
+                          [(0.25 + i * 1.0, float(i)) for i in range(3)],
+                          modality="audio")
+    rows += _rows("film-a", "pitch", "pitch_000", [(None, 1.0)], modality="audio")
+    path = features_dir / "movies_audio_frames_features.parquet"
+    pd.DataFrame(rows, columns=COLUMNS).to_parquet(path, row_group_size=7)
+    assert pq.ParquetFile(path).num_row_groups > 10
+    shown = {"film-a": {}, "film-b": {}}
+    simple = (pd.read_parquet(path, columns=["model", "time"],
+                              filters=[("stimulus_id", "in", list(shown))])
+              .dropna().drop_duplicates())
+
+    def whole_table(*a, **k):
+        raise AssertionError("battery stamp read materialized the table")
+    monkeypatch.setattr(pd, "read_parquet", whole_table)
+    monkeypatch.setattr(pq, "read_table", whole_table)
+    streamed = M._battery_times(features_dir, "audio_frames", shown)
+
+    def norm(df):
+        return (df[["model", "time"]].astype({"model": str, "time": float})
+                .sort_values(["model", "time"]).reset_index(drop=True))
+    pd.testing.assert_frame_equal(norm(streamed), norm(simple))
+    for window in (0.5, 1.0):
+        try:
+            want = M._battery_stamp(simple, "audio_frames", window)
+        except InputError as exc:
+            with pytest.raises(InputError, match=re.escape(str(exc)[:40])):
+                M._battery_stamp(streamed, "audio_frames", window)
+        else:
+            assert M._battery_stamp(streamed, "audio_frames", window) == want
+    assert M._battery_times(features_dir, "frames_missing", shown) is None
+
+
 @pytest.mark.parametrize("reference", ["battery", "family"])
 def test_family_chunk_trajectory_rebases_on_the_film_not_its_own_rows(
         features_dir, films_three_chunks, reference):
