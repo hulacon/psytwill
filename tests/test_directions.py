@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from psytwill.directions import direction_reliability, direction_table, member_energy, universality
+from psytwill import shared_unique as su
 from psytwill.exceptions import SpaceError
 from psytwill.space import fit_block_map
 from psytwill.store import SpaceMatrix
@@ -177,11 +178,53 @@ def test_sign_reliability_is_unchanged_and_procrustes_is_cross_fitted():
         x, y = x - x.mean(0), y - y.mean(0)
         return (x * y).sum(0) / np.sqrt((x * x).sum(0) * (y * y).sum(0))
 
-    h = [slice(0, 20), slice(20, 40)]
-    by_hand = []
-    for f, s in (h, h[::-1]):
-        Rf, Af, Bf = (x[f] - x[f].mean(0) for x in (R, A, B))
-        by_hand.append(corr(A[s] @ rot(Af, Rf), B[s] @ rot(Bf, Rf)))
-    np.testing.assert_allclose(direction_reliability(R, A, B), np.mean(by_hand, axis=0), rtol=1e-12)
-    with pytest.raises(SpaceError, match="3 finite rows in each half"):
+    def by_hand(h):
+        out = []
+        for f, s in (h, h[::-1]):
+            Rf, Af, Bf = (x[f] - x[f].mean(0) for x in (R, A, B))
+            out.append(corr(A[s] @ rot(Af, Rf), B[s] @ rot(Bf, Rf)))
+        return np.mean(out, axis=0)
+
+    # no labels: alternating rows
+    np.testing.assert_allclose(direction_reliability(R, A, B), by_hand([np.arange(0, 40, 2), np.arange(1, 40, 2)]),
+                               rtol=1e-12)
+    # labels: whole units by sha256 parity of the unit id (shared_unique.unit_halves)
+    labels = [f"u{i // 4}|{i % 4}" for i in range(40)]
+    side = su.unit_halves(labels, 3)
+    np.testing.assert_allclose(direction_reliability(R, A, B, labels=labels, seed=3),
+                               by_hand([np.flatnonzero(side == 0), np.flatnonzero(side == 1)]), rtol=1e-12)
+    with pytest.raises(SpaceError, match="3 finite rows in each of the two row parts"):
         direction_reliability(R[:5], A[:5], B[:5])
+
+
+def test_procrustes_parts_are_whole_units_whatever_the_row_order():
+    """Rows sorted by corpus: a positional split would fit on one corpus and score on the other."""
+    rng = np.random.default_rng(8)
+    n_units, per = 60, 5
+    labels = [f"{'a' if u < 30 else 'b'}{u}|{f}" for u in range(n_units) for f in range(per)]
+    R = rng.normal(size=(n_units * per, 4))
+    A, B = (R + 0.5 * rng.normal(size=R.shape) for _ in range(2))
+    side = su.unit_halves(labels, 0)
+    units = np.array([su.unit_of(x) for x in labels])
+    assert all(len(set(side[units == u])) == 1 for u in set(units))  # a unit's frames stay together
+    corpus = np.array([x[0] for x in labels])
+    assert {(c, h) for c, h in zip(corpus, side)} == {("a", 0), ("a", 1), ("b", 0), ("b", 1)}  # corpora mix
+    rho = direction_reliability(R, A, B, labels=labels)
+    perm = rng.permutation(len(labels))
+    np.testing.assert_allclose(direction_reliability(R[perm], A[perm], B[perm], labels=[labels[i] for i in perm]),
+                               rho, rtol=1e-10)
+    # a non-finite row is dropped with its label
+    A2 = A.copy()
+    A2[0, 0] = np.nan
+    assert np.isfinite(direction_reliability(R, A2, B, labels=labels)).all()
+
+
+@pytest.mark.parametrize("labels, msg", [
+    (["one|0", "one|1", "one|2", "one|3", "one|4", "one|5", "one|6", "one|7"], "all fall in one part"),
+    ([f"u{i}" for i in range(7)], "labels has 7 entries"),
+])
+def test_procrustes_unit_split_refuses_an_empty_part_or_misaligned_labels(labels, msg):
+    rng = np.random.default_rng(9)
+    R, A, B = (rng.normal(size=(8, 2)) for _ in range(3))
+    with pytest.raises(SpaceError, match=msg):
+        direction_reliability(R, A, B, labels=labels)

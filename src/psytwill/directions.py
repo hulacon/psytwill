@@ -18,8 +18,11 @@ And, from two fits of the same block on disjoint halves of the fit corpus:
 
 - **Reliability** ``rho_d``: the correlation of d's scores between the two
   half fits, each aligned to the reference fit (:func:`direction_reliability`).
-  A Procrustes alignment is cross-fitted (rotation fitted on one half of the
-  rows, rho scored on the other), so it does not fit noise into rho.
+  A Procrustes alignment is cross-fitted (rotation fitted on one part of the
+  rows, rho scored on the other), so it does not fit noise into rho. The two
+  parts are whole units (sha256 parity of each row's unit id, as
+  :func:`psytwill.shared_unique.unit_halves`) when row labels are given, and
+  alternating rows otherwise.
   A low-eigenvalue direction that one member carries alone may be a noisy
   estimate, and that alone would lower any score read from it.
 
@@ -41,6 +44,7 @@ import numpy as np
 import pandas as pd
 
 from psytwill.exceptions import SpaceError
+from psytwill.shared_unique import unit_halves, unit_of
 
 #: How each half fit is aligned to the reference before its scores are correlated.
 ALIGNMENTS = ("procrustes", "sign")
@@ -120,7 +124,23 @@ def _align(S: np.ndarray, ref: np.ndarray, how: str) -> np.ndarray:
     return S * sgn
 
 
-def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes") -> np.ndarray:
+def _cross_fit_parts(n: int, labels, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Row indices of the cross-fit's two parts: whole units by hash parity, else alternating rows."""
+    if labels is None:
+        idx = np.arange(n)
+        return idx[0::2], idx[1::2]
+    side = unit_halves(labels, seed)
+    parts = (np.flatnonzero(side == 0), np.flatnonzero(side == 1))
+    if not len(parts[0]) or not len(parts[1]):
+        n_units = len({unit_of(lab) for lab in labels})
+        raise SpaceError(f"the {n} finite rows' {n_units} unit(s) all fall in one part of the cross-fit "
+                         f"(sha256 parity, seed {seed}), so the other part is empty; give rows from more "
+                         "units, another seed, or align='sign'")
+    return parts
+
+
+def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes",
+                          labels=None, seed: int = 0) -> np.ndarray:
     """``rho_d``: correlation of each direction's scores between two half fits, after aligning both to ``reference``.
 
     All three are (rows x k) block scores on the **same rows** (typically every
@@ -142,8 +162,18 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
       two rhos averaged, each part centred on its own rows. A rotation fitted
       on the rows it is scored on fits noise once k is a sizeable share of the
       rows (rho on independent noise is then clearly positive); fitted on
-      other rows it cannot. A contiguous split keeps neighbouring rows (frames
-      of one clip) mostly on one side. It needs 3 finite rows in each part.
+      other rows it cannot. It needs 3 finite rows in each part.
+
+      ``labels`` (one per row of the inputs) forms the two parts from whole
+      units: a row's unit is its label's first key part
+      (:func:`psytwill.shared_unique.unit_of`, the stimulus id, so a bare unit
+      id works too), and a unit's side is the sha256 parity of
+      ``"<seed>:<unit>"`` (:func:`psytwill.shared_unique.unit_halves`). The
+      frames of one unit stay in one part, and the parts mix corpora and
+      stimulus sets rather than following the rows' order. Without
+      ``labels`` the parts are alternating finite rows. A split that leaves a
+      part empty is refused. ``labels`` and ``seed`` (default 0) shape only
+      this split; ``"sign"`` does not use them.
     - ``"sign"``: no rotation, each half's direction d flipped to agree with
       the reference's d. Strict: two near-equal eigenvalues that swap order
       between halves score low although the span is stable.
@@ -154,6 +184,10 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
     if R.ndim != 2 or A.shape != R.shape or B.shape != R.shape:
         raise SpaceError(f"reference and both halves must be (rows x k) of one shape; got "
                          f"{R.shape}, {A.shape}, {B.shape}")
+    if labels is not None:
+        labels = [str(x) for x in labels]
+        if len(labels) != R.shape[0]:
+            raise SpaceError(f"labels has {len(labels)} entries; the inputs have {R.shape[0]} rows")
     keep = np.isfinite(R).all(1) & np.isfinite(A).all(1) & np.isfinite(B).all(1)
     if keep.sum() < 3:
         raise SpaceError(f"only {int(keep.sum())} rows are finite in the reference and both halves")
@@ -162,9 +196,10 @@ def direction_reliability(reference, half_a, half_b, *, align: str = "procrustes
         return _colwise_corr(_align(A, R, align), _align(B, R, align))
     R, A, B = (x[keep] for x in (R, A, B))
     n = R.shape[0]
-    parts = (slice(0, n // 2), slice(n // 2, n))
-    if n // 2 < 3:
-        raise SpaceError(f"a cross-fitted Procrustes alignment needs 3 finite rows in each half; {n} rows are "
+    parts = _cross_fit_parts(n, None if labels is None else [lab for lab, k in zip(labels, keep) if k], seed)
+    if min(len(p) for p in parts) < 3:
+        raise SpaceError(f"a cross-fitted Procrustes alignment needs 3 finite rows in each of the two row parts "
+                         f"of the cross-fit; the parts have {len(parts[0])} and {len(parts[1])} of the {n} rows "
                          "finite in the reference and both halves")
     rhos = []
     for fit_rows, score_rows in (parts, parts[::-1]):
