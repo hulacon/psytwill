@@ -1010,3 +1010,66 @@ def test_split_half_reliability_survives_anticorrelated_halves_and_ignores_non_r
     assert b["half_size"] == 3 and b["reliability"] == pytest.approx(a["reliability"])
     with pytest.raises(BenchError, match="at least 4"):
         split_half_reliability(np.vstack([raters[:3], np.full((3, 40), np.nan)]))
+
+
+def _shared_space_pairs(rng, n_img=40, subjects=2):
+    """Each subject pairs every image once with a random word, in one shared space."""
+    Z = rng.normal(size=(n_img, 4))
+    image = _sm("img", [f"img{i:03d}" for i in range(n_img)], Z)
+    word = _sm("w", [f"w{i:03d}" for i in range(n_img)], Z + 0.3 * rng.normal(size=Z.shape))
+    rows = []
+    for s in range(subjects):
+        for i, j in zip(range(n_img), rng.permutation(n_img)):
+            c = Z[i] @ Z[j] / (np.linalg.norm(Z[i]) * np.linalg.norm(Z[j]))
+            rows.append({"subject": f"s{s}", "image_id": f"img{i:03d}", "word_id": f"w{j:03d}",
+                         "rating": c + 0.2 * rng.normal(), "recall": rng.normal()})
+    return image, word, pd.DataFrame(rows)
+
+
+def test_congruence_zero_shot_leaves_out_an_undefined_cosine_and_records_cosine():
+    rng = np.random.default_rng(26)
+    image, word, pairs = _shared_space_pairs(rng)
+    X = image.X.copy()
+    X[0] = 0.0  # an all-zero embedding has no direction
+    image = _sm("img", image.labels, X)
+    items, s = congruence(image, word, pairs, ["rating"], mode="zero-shot", metric="correlation", n_boot=50)
+    hit = items["image_id"] == "img000"
+    assert hit.any() and items.loc[hit, "congruence"].isna().all()
+    for sub in s["rating"]["per_subject"].values():
+        assert np.isfinite(sub["rho"])  # one undefined pair does not void its subject
+    assert s["rating"]["per_subject"]["s0"]["n"] == int(((items["subject"] == "s0") & ~hit).sum())
+    assert s["metric"] == "cosine"  # zero-shot always reads cosine, whatever --metric says
+
+
+def test_congruence_bootstrap_of_an_outcome_does_not_depend_on_the_others_listed():
+    rng = np.random.default_rng(27)
+    image, word, pairs = _shared_space_pairs(rng)
+    _, both = congruence(image, word, pairs, ["rating", "recall"], mode="zero-shot", n_boot=50)
+    _, alone = congruence(image, word, pairs, ["recall"], mode="zero-shot", n_boot=50)
+    assert both["recall"]["lo"] == alone["recall"]["lo"] and both["recall"]["hi"] == alone["recall"]["hi"]
+    a, _ = congruence(image, word, pairs, ["rating", "recall"], mode="zero-shot", n_boot=10)
+    b = a.assign(congruence=a["congruence"] + rng.normal(size=len(a)))
+    _, c_both = C.compare_congruence(a, b, ["rating", "recall"], n_boot=50)
+    _, c_alone = C.compare_congruence(a, b, ["recall"], n_boot=50)
+    assert c_both["recall"]["diff"] == c_alone["recall"]["diff"]
+
+
+def test_compare_congruence_refuses_runs_scored_against_different_outcomes():
+    rng = np.random.default_rng(28)
+    image, word, pairs = _shared_space_pairs(rng)
+    a, _ = congruence(image, word, pairs, ["rating"], mode="zero-shot", n_boot=10)
+    b = a.assign(rating=a["rating"] + 1.0)
+    with pytest.raises(BenchError, match="different"):
+        C.compare_congruence(a, b, ["rating"], n_boot=10)
+    with pytest.raises(BenchError, match="outcome"):
+        C.compare_congruence(a, b.drop(columns="rating"), ["rating"], n_boot=10)
+
+
+def test_compare_congruence_leaves_out_an_undefined_congruence():
+    rng = np.random.default_rng(29)
+    image, word, pairs = _shared_space_pairs(rng)
+    a, _ = congruence(image, word, pairs, ["rating"], mode="zero-shot", n_boot=10)
+    b = a.copy()
+    b.loc[0, "congruence"] = np.nan
+    _, s = C.compare_congruence(a, b, ["rating"], n_boot=20)
+    assert all(np.isfinite(v["diff"]) for v in s["rating"]["per_subject"].values())

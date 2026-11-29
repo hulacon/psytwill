@@ -171,17 +171,24 @@ def compare_congruence(a: pd.DataFrame, b: pd.DataFrame, outcomes: Sequence[str]
     key = ["subject", "image_id", "word_id"]
     a = a.astype({k: str for k in key})
     b = b.astype({k: str for k in key})
-    missing = [o for o in outcomes if o not in a.columns]
-    if missing:
-        raise BenchError(f"outcome column(s) {missing} are not in the items file")
+    for name, d in (("a", a), ("b", b)):
+        missing = [o for o in outcomes if o not in d.columns]
+        if missing:
+            raise BenchError(f"outcome column(s) {missing} are not in items file {name}")
     m = _joined(a[[*key, "congruence", *outcomes]], b[[*key, "congruence"]], key, ["congruence"])
     m = m.merge(a[[*key, *outcomes]], on=key, how="left")
-    rng = np.random.default_rng(seed)
+    ob = m[key].merge(b[[*key, *outcomes]], on=key, how="left")
+    differ = [o for o in outcomes if not np.allclose(m[o].to_numpy(dtype=float), ob[o].to_numpy(dtype=float),
+                                                      equal_nan=True)]
+    if differ:
+        raise BenchError(f"the two runs carry different {differ} for the same pairs; they were scored against "
+                         "different outcomes")
     summary: dict = {"n_items": int(len(m)), "ci_unit": "pairs within subject; subjects fixed"}
     for oc in outcomes:
+        rng = np.random.default_rng(seed)  # each outcome's draws do not depend on which others are listed
         per_sub, boots = {}, []
         for s, d in m.groupby("subject"):
-            d = d[d[oc].notna()]
+            d = d[d[oc].notna() & np.isfinite(d["congruence_a"]) & np.isfinite(d["congruence_b"])]
             xa, xb, y = d["congruence_a"].to_numpy(), d["congruence_b"].to_numpy(), d[oc].to_numpy(dtype=float)
             ra, rb = _rho(xa, y), _rho(xb, y)
             per_sub[s] = {"rho_a": ra, "rho_b": rb, "diff": ra - rb, "n": int(len(y))}
