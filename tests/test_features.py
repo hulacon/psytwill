@@ -714,3 +714,27 @@ def test_csv_null_keys_stay_empty(tmp_path):
     build_features([image_fixture(tmp_path)], out)
     text = pd.read_csv(out, dtype=str, keep_default_na=False)
     assert (text[["time", "onset", "offset"]] == "").all().all()
+
+
+@pytest.mark.parametrize("prefixes", ["clip", [1], {"clip": True}])
+def test_prefixes_that_are_not_a_list_of_strings_are_refused(tmp_path, prefixes):
+    """A bare string would otherwise attribute by its letters ('c', 'l', ...)."""
+    path = image_fixture(tmp_path)
+    side = json.loads(path.with_suffix(".meta.json").read_text())
+    side["models"]["clip"]["prefixes"] = prefixes
+    path.with_suffix(".meta.json").write_text(json.dumps(side))
+    with pytest.raises(InputError, match=r"img_scores\.csv: models\.clip\.prefixes must be a list"):
+        build_features([path], tmp_path / "features.csv")
+
+
+def test_declared_extra_prefixes_still_attribute(tmp_path):
+    path = image_fixture(tmp_path)
+    df = pd.read_csv(path)
+    df["sunattr_open"] = 0.5
+    df.to_csv(path, index=False)
+    side = json.loads(path.with_suffix(".meta.json").read_text())
+    side["models"]["resmem"]["prefixes"] = ["sunattr"]
+    path.with_suffix(".meta.json").write_text(json.dumps(side))
+    build_features([path], tmp_path / "features.csv")
+    table = pd.read_csv(tmp_path / "features.csv")
+    assert set(table.loc[table["feature"] == "sunattr_open", "model"]) == {"resmem"}

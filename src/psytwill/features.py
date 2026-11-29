@@ -88,17 +88,23 @@ KEY_COLUMNS = ["stimulus_id", "voice", "time", "onset", "offset",
 MODALITY_MAP = {"viz2psy": "visual", "aud2psy": "audio", "word2psy": "text"}
 
 
-def _model_prefixes(sidecar: dict[str, Any] | None) -> list[tuple[str, str]]:
+def _model_prefixes(
+    sidecar: dict[str, Any] | None, source: str | Path | None = None,
+) -> list[tuple[str, str]]:
     """(prefix, model) pairs from the sidecar's models map, longest first.
 
     §4.1: the default prefix is the model's registry name; a model may
-    declare additional ``prefixes`` (places' ``sunattr``). Longest-match
-    keeps ``clip_text_###`` out of ``clip``.
+    declare additional ``prefixes`` (places' ``sunattr``), a list of
+    strings; any other shape is refused. Longest-match keeps
+    ``clip_text_###`` out of ``clip``.
     """
     pairs: list[tuple[str, str]] = []
     for name, entry in (sidecar or {}).get("models", {}).items():
         prefixes = entry.get("prefixes", []) if isinstance(entry, dict) else []
-        for prefix in list(prefixes) + [name]:
+        if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
+            raise InputError(f"{source or 'sidecar'}: models.{name}.prefixes must be a list of "
+                             f"strings, got {prefixes!r}.")
+        for prefix in prefixes + [name]:
             pairs.append((prefix, name))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)
     return pairs
@@ -107,6 +113,7 @@ def _model_prefixes(sidecar: dict[str, Any] | None) -> list[tuple[str, str]]:
 def _resolve_models(
     columns: list[str],
     sidecar: dict[str, Any] | None,
+    source: str | Path | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Map each feature column to its model; return (mapping, unattributed).
 
@@ -114,7 +121,7 @@ def _resolve_models(
     embedding space fall back to the space prefix (legacy inputs). What
     remains is kept in the table with a null model, and reported.
     """
-    prefixes = _model_prefixes(sidecar)
+    prefixes = _model_prefixes(sidecar, source)
     embedded = {
         col: space.name
         for space in detect_embedding_spaces(columns).values()
@@ -159,7 +166,7 @@ def _melt_input(
     feature_cols = [c for c in df.columns if c not in INDEX_COLUMNS]
     if not feature_cols:
         raise InputError(f"{path} has no feature columns (only reserved ones).")
-    models, unattributed = _resolve_models(feature_cols, meta)
+    models, unattributed = _resolve_models(feature_cols, meta, path)
     if unattributed:
         warnings.warn(
             f"{path}: {len(unattributed)} feature column(s) match no "
@@ -506,7 +513,7 @@ def refresh_group_labels(table: str | Path) -> dict[str, dict | None]:
             raise InputError(f"{table}: input {entry['path']} had a sidecar when aggregated but "
                              "none is found now; cannot refresh its `labels`.")
         cols = _header_columns(entry["path"])
-        models, _ = _resolve_models([c for c in cols if c not in INDEX_COLUMNS], side)
+        models, _ = _resolve_models([c for c in cols if c not in INDEX_COLUMNS], side, entry["path"])
         sources = _label_sources(entry["path"], side, models)
         for name, info in entry["models"].items():
             src = sources.get(name)
