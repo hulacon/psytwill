@@ -266,6 +266,10 @@ def load_spaces(
     p = Path(path)
     if not p.exists():
         raise InputError(f"No such feature table: '{p}'.")
+    if models is not None:
+        models = list(models)  # read twice below: a generator would be spent by the first
+    if window is not None and not (np.isfinite(window) and window > 0):
+        raise SpaceError(f"window={window} must be a finite number of seconds > 0.")
     if window is not None and "time" not in key:
         raise SpaceError(
             f"window={window} needs 'time' in the key to bin, but the key is "

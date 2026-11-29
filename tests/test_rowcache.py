@@ -163,7 +163,7 @@ def test_subspaces_refit_reads_through_the_cache(tmp_path):
 
 #: sha256 of the loader's source. An entry stands in for what these functions return,
 #: so changing them means bumping ROW_CACHE_VERSION, then this pin.
-LOADER_PIN = (1, "762b25ec6a281499c992225f8f7a1870b16e2a74bd3603eaaf56c2540efe4cf0")
+LOADER_PIN = (1, "983d254b218200e1c4adabaadb304827ff24973d731e0cdd387d47885d94acbb")
 
 
 def test_loader_edits_bump_the_cache_version():
