@@ -330,3 +330,48 @@ def test_packed_units_are_item_masked_as_space_project_masks_them(tmp_path):
                                rtol=1e-5, atol=1e-5)
     meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
     assert meta["input"]["grains"]["base"]["window_reads"]["a"]["item_masked_rows"] == 7 * len(held)
+
+
+def test_a_key_map_onto_numeric_looking_registry_ids(space, tmp_path):
+    reg = tmp_path / "numeric.tsv"
+    pd.DataFrame({"stimulus_id": [str(5000 + i) for i in range(N_HELD)], "tid": range(N_HELD)}).to_csv(
+        reg, sep="\t", index=False)
+    kmap = tmp_path / "num_map.csv"
+    pd.DataFrame([{"src_stimulus_id": f"ext-t-{i:04d}", "src_chunk_idx": 1000 + N_CAP * i + c,
+                   "stimulus_id": str(5000 + i), "chunk_idx": N_CAP * i + c}
+                  for i in range(N_HELD) for c in range(N_CAP)]).to_csv(kmap, index=False)
+    out = tmp_path / "num" / "psytwill_space"
+    argv = _argv(space, out, registry=reg, kmap=False) + ["--key-map", f"chunks={kmap}"]
+    assert main(argv) == 0
+    cap = pd.read_csv(out.parent / "psytwill_space_chunks.csv", dtype={"stimulus_id": str})
+    assert cap["stimulus_id"].iloc[0] == "5000"
+
+
+def test_read_key_map_keeps_ids_as_text_and_refuses_missing_keys(tmp_path):
+    from psytwill.release_project import read_key_map
+    from psytwill.exceptions import SpaceError
+
+    p = tmp_path / "m.csv"
+    p.write_text("src_stimulus_id,src_chunk_idx,stimulus_id,chunk_idx\n007,10,0042,0\n008,11,NA,1\n")
+    m = read_key_map(p, ["stimulus_id", "chunk_idx"])
+    assert m[("007", 10.0)] == ("0042", 0.0) and m[("008", 11.0)] == ("NA", 1.0)
+    p.write_text("src_stimulus_id,src_chunk_idx,stimulus_id,chunk_idx\na,10,x,\nb,11,y,\n")
+    with pytest.raises(SpaceError, match="missing"):
+        read_key_map(p, ["stimulus_id", "chunk_idx"])
+
+
+def test_relation_leak_guard_honours_the_fit_exclusion_list(tmp_path):
+    from psytwill.exceptions import SpaceError
+    from psytwill.release_project import relation_leak_guard
+
+    a, b, ex = tmp_path / "a.csv", tmp_path / "b.csv", tmp_path / "ex.txt"
+    for p in (a, b):
+        p.write_text("stimulus_id,x_000\n001,0.1\n002,0.2\n")
+    manifest = {"name": "R", "sides": {"a": {"scores": str(a)}, "b": {"scores": str(b)}}}
+    with pytest.raises(SpaceError, match="a leak"):  # ids read as text: "001" is not "1"
+        relation_leak_guard(manifest, {"001"})
+    ex.write_text("001\n")
+    out = relation_leak_guard({**manifest, "exclude_ids_file": str(ex)}, {"001"})
+    assert out["exclude_ids_file"] == str(ex)
+    with pytest.raises(SpaceError, match="a leak"):
+        relation_leak_guard({**manifest, "exclude_ids_file": str(ex)}, {"001", "002"})

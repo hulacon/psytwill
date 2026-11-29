@@ -183,16 +183,28 @@ def _require_bijection(m: dict, targets: Sequence[str], *, what: str, partial: b
                          "legitimately lacks them, pass --partial-coverage (they are listed in the sidecar)")
 
 
+def _map_key(row: Sequence, where: str) -> tuple:
+    """One key-map row's key: ``stimulus_id`` (first) as text, the rest numbers where they parse."""
+    if any(v is None or v is pd.NA or (isinstance(v, float) and np.isnan(v)) or v == "" for v in row):
+        raise SpaceError(f"{where} has a row with a missing key value ({list(row)}); every key must be given")
+    return (str(row[0]), *(_key_value(v) for v in row[1:]))
+
+
 def read_key_map(path: str | Path, key: Sequence[str]) -> dict[tuple, tuple]:
-    """A key-map table: ``src_<k>`` and ``<k>`` columns for every key column, one to one."""
+    """A key-map table: ``src_<k>`` and ``<k>`` columns for every key column, one to one.
+
+    ``stimulus_id`` values are ids, kept as text (``0042`` stays ``0042``);
+    the other key columns compare as numbers where they parse.
+    """
     p = Path(path)
-    df = pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_csv(p)
+    df = pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_csv(p, dtype=str, keep_default_na=False)
     need = [f"src_{k}" for k in key] + list(key)
     missing = [c for c in need if c not in df.columns]
     if missing:
         raise InputError(f"key map {p.name} lacks column(s) {missing}; it needs {need}")
-    src = [tuple(_key_value(v) for v in r) for r in df[[f"src_{k}" for k in key]].itertuples(index=False)]
-    dst = [tuple(_key_value(v) for v in r) for r in df[list(key)].itertuples(index=False)]
+    where = f"key map {p.name}"
+    src = [_map_key(r, where) for r in df[[f"src_{k}" for k in key]].itertuples(index=False)]
+    dst = [_map_key(r, where) for r in df[list(key)].itertuples(index=False)]
     for side, rows in (("source", src), ("target", dst)):
         if len(set(rows)) != len(rows):
             raise SpaceError(f"key map {p.name} repeats a {side} key; it must be one to one")
@@ -238,19 +250,29 @@ def block_leak_guard(manifest: dict, features: Sequence[str], src_ids: set[str])
 
 
 def relation_leak_guard(manifest: dict, src_ids: set[str]) -> dict:
-    """Refuse unless no projected source id is a row of either score table the relation was fitted on."""
+    """Refuse unless no projected source id is a row of either score table the relation was fitted on.
+
+    Ids the relation fit excluded (its ``exclude_ids_file``) were not rows of the fit.
+    """
     out = {"rule": "no projected id is a row of the score tables the relation was fitted on", "scores": {}}
+    ex = manifest.get("exclude_ids_file")
+    if ex and Path(ex).exists():
+        excluded = _read_ids(ex)
+        out.update(exclude_ids_file=str(ex), exclude_ids_sha256=sha256_file(ex))
+    else:
+        excluded = set()
     for side in ("a", "b"):
         p = Path(manifest["sides"][side]["scores"])
         if not p.exists():
             raise SpaceError(f"relation {manifest['name']} side {side}: its fit table {p} is missing, so its "
                              "rows cannot be checked against the projected ids. Restore it.")
         ids = pd.read_parquet(p, columns=["stimulus_id"]) if p.suffix == ".parquet" else \
-            pd.read_csv(p, usecols=["stimulus_id"])
-        leaked = sorted(src_ids & set(ids["stimulus_id"].astype(str)))
+            pd.read_csv(p, usecols=["stimulus_id"], dtype=str, keep_default_na=False)
+        leaked = sorted((src_ids & set(ids["stimulus_id"].astype(str))) - excluded)
         if leaked:
+            gone = f" (its exclude_ids_file {ex} is missing)" if ex and "exclude_ids_file" not in out else ""
             raise SpaceError(f"relation {manifest['name']}: {len(leaked)} projected id(s) were rows of its "
-                             f"fit (side {side}, {p.name}; e.g. {leaked[:3]}): a leak.")
+                             f"fit (side {side}, {p.name}; e.g. {leaked[:3]}){gone}: a leak.")
         out["scores"][side] = {"path": str(p), "sha256": sha256_file(p)}
     return out
 
@@ -339,14 +361,14 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
     for lab in universe:
         parts = lab.split("|")
         if kmap is not None:
-            src = tuple(_key_value(v) for v in parts)
+            src = (parts[0], *(_key_value(v) for v in parts[1:]))
             if src not in kmap:
                 raise SpaceError(f"key map {Path(grain.key_map).name} has no entry for source row {parts}")
             dst = kmap[src]
             if str(dst[0]) != id_map[parts[0]]:
                 raise SpaceError(f"key map sends {parts} to stimulus {dst[0]!r}, but the registry maps "
                                  f"{parts[0]!r} to {id_map[parts[0]]!r}")
-            keys.append(tuple(_key_out(v) for v in dst))
+            keys.append((dst[0], *(_key_out(v) for v in dst[1:])))
         else:
             keys.append((id_map[parts[0]], *(_key_out(v) for v in parts[1:])))
     if len(set(keys)) != len(keys):
