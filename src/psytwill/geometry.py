@@ -153,6 +153,8 @@ def compare_spaces(
 ) -> GeometryResult:
     """Run ``measures`` over every pair of ``spaces``.
 
+    A measure named more than once in ``measures`` is run once (order kept).
+
     ``groups`` (one entry per row, e.g. a clip id) is passed to ridge so folds
     split by group; on any temporally ordered grid it is not optional. Set
     ``block_size`` to match, so the neighbour-overlap null shuffles blocks
