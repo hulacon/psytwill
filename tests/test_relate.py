@@ -75,7 +75,7 @@ def tables(tmp_path):
 
 def test_planted_prefix_is_recovered():
     A, B, _ = _latents()
-    fit = fit_relation(A, B, name="PQ", n_perm=50)
+    fit = fit_relation(A, B, name="PQ", n_perm=100)
     assert fit.k == K_SHARED
     assert fit.map.U.shape[1] == K_SHARED and fit.map.Vt.shape[0] == K_SHARED
     r = fit.manifest["r_cv"]
@@ -85,7 +85,24 @@ def test_planted_prefix_is_recovered():
 def test_independent_blocks_are_refused_not_saved():
     rng = np.random.RandomState(1)
     with pytest.raises(SpaceError, match="measured shared k is 0"):
-        fit_relation(rng.randn(300, 8), rng.randn(300, 6), name="PQ", n_perm=20)
+        fit_relation(rng.randn(300, 8), rng.randn(300, 6), name="PQ", n_perm=100)
+
+
+def test_k_rule_gates_on_the_permutation_p_as_cv_cca_does():
+    """The first component clears the interpolated q99 but has p = 2/101 > .01: decompose
+    calls it not shared, so relate's k rule does too (k = 0, refused)."""
+    rng = np.random.RandomState(7)
+    z = rng.randn(200, 1)
+    a = np.hstack([z + 4.5 * rng.randn(200, 1), rng.randn(200, 3)])
+    b = np.hstack([z + 4.5 * rng.randn(200, 1), rng.randn(200, 3)])
+    res = cv_cca(a, b, n_perm=100, rank_cap=20)
+    assert res.r_cv[0] > res.null_q[0] and res.p_values[0] > 0.01 and res.shared_dims == 0
+    with pytest.raises(SpaceError, match=r"does not clear the permutation null \(p 0.0198"):
+        fit_relation(a, b, name="PQ", n_perm=100, r_min=0.0)
+    with pytest.raises(SpaceError, match="minimum permutation p"):
+        fit_relation(a, b, name="PQ", n_perm=50, r_min=0.0)  # 1/51 > prefix_alpha .01
+    fit = fit_relation(*_latents()[:2], name="PQ", n_perm=100)
+    assert fit.manifest["k_rule"] == "prefix: held-out r >= r_min and permutation p <= prefix_alpha"
 
 
 def test_prefix_not_count():
@@ -152,7 +169,7 @@ def test_cli_fit_check_project_and_provenance(tables, tmp_path, capsys):
     a, b, A, _ = tables
     out = tmp_path / "rel"
     assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--pool-b", "mean",
-                 "--n-perm", "20", "--scope", "test pairing", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
+                 "--n-perm", "100", "--scope", "test pairing", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
     m = json.loads((out / "PQ_v0.1.json").read_text())
     assert m["k"] == K_SHARED and m["scope"] == "test pairing"
     assert m["sides"]["a"]["block"] == "P" and len(m["sides"]["a"]["manifest_sha256"]) == 64
@@ -198,8 +215,8 @@ def test_cv_cca_unchanged_by_fit_cca_refactor():
     A = np.hstack([z, rng.randn(500, 17)]) @ rng.randn(20, 20) + 0.3 * rng.randn(500, 20)
     B = np.hstack([z, rng.randn(500, 27)]) @ rng.randn(30, 30) + 0.3 * rng.randn(500, 30)
     g = np.repeat(np.arange(25), 20)
-    ung = cv_cca(A, B, n_perm=50, rank_cap=16, random_state=0)
-    grp = cv_cca(A, B, groups=g, n_perm=50, rank_cap=16, random_state=0)
+    ung = cv_cca(A, B, n_perm=100, rank_cap=16, random_state=0)
+    grp = cv_cca(A, B, groups=g, n_perm=100, rank_cap=16, random_state=0)
     np.testing.assert_allclose(ung.r_cv[:4], [0.48141377792295853, 0.49675668675239154,
                                               0.2793962651393823, 0.02345702065099453], rtol=1e-9)
     np.testing.assert_allclose(grp.r_cv[:4], [0.4845029201444371, 0.48697230332125796,
@@ -314,7 +331,7 @@ def test_cli_registers_from_label(tmp_path):
     a = _write_block(tmp_path, "P", A, {"stimulus_id": ids})
     b = _write_block(tmp_path, "Q", B, {"stimulus_id": ids})
     out = tmp_path / "rel"
-    assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--n-perm", "20",
+    assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--n-perm", "100",
                  "--registers-from-label", "-o", str(out), "--stem", "PQ_v0.2"]) == 0
     m = json.loads((out / "PQ_v0.2.json").read_text())
     assert m["relate_schema_version"] == "1.4" and m["register_key"].startswith("corpus")
@@ -377,7 +394,7 @@ def test_cli_registers_derives_a_pinned_version_and_never_overwrites(tables, tmp
     a, b, A, Bc = tables
     out = tmp_path / "rel"
     assert main(["space", "relate", "fit", "--a", str(a), "--b", str(b), "--name", "PQ", "--pool-b", "mean",
-                 "--n-perm", "20", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
+                 "--n-perm", "100", "-o", str(out), "--stem", "PQ_v0.1"]) == 0
     src = out / "PQ_v0.1.json"
     before = src.read_bytes()
     # another corpus's rows, scored through the same blocks (byte-identical block manifests)

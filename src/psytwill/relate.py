@@ -12,7 +12,9 @@ Conventions (psytwill-space, DECIDED 2026-10-01):
 
 - **k is a prefix.** The count is the leading run of components whose
   held-out correlation is at least ``r_min`` (default sqrt(.5), i.e. half the
-  variance shared) and clears the permutation null. The saved directions are
+  variance shared) and clears the permutation null (permutation p at most
+  ``prefix_alpha``, the rule :func:`psytwill.decompose.cv_cca` counts shared
+  components by; an ``n_perm`` whose smallest p is above it is refused). The saved directions are
   the top k, so a component past the first failure is never kept. The
   non-contiguous count is recorded beside k.
 - **k = 0 is refused**, not saved: a measured absence is a fact about the
@@ -312,14 +314,14 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
     r_cv = np.asarray(res.r_cv)
     ok = r_cv >= r_min
     if n_perm:
-        ok &= r_cv > np.asarray(res.null_q)
+        ok &= np.asarray(res.p_values) <= prefix_alpha  # the rule cv_cca's shared_dims uses
     k = _prefix(ok) if fixed_k is None else int(fixed_k)
     if fixed_k is not None and not 1 <= k <= len(r_cv):
         raise SpaceError(f"{name}: fixed k {k} is outside 1..{len(r_cv)} canonical components")
     if k == 0:
         why = (f"no component reaches held-out r >= {r_min:.3f} (first {r_cv[0]:.3f})" if r_cv[0] < r_min else
                f"the first component's held-out r {r_cv[0]:.3f} does not clear the permutation null "
-               f"quantile {res.null_q[0]:.3f}")
+               f"(p {res.p_values[0]:.4f} > prefix_alpha {prefix_alpha})")
         raise SpaceError(
             f"{name}: {why}, so the "
             "measured shared k is 0. A relation is not saved for an absent pair; record the absence "
@@ -353,7 +355,7 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
         "name": name,
         "k": k,
         "k_rule": ("fixed (given; the prefix count below is a diagnostic)" if fixed_k is not None else
-                   f"prefix: held-out r >= r_min{' and > null quantile' if n_perm else ''}"),
+                   f"prefix: held-out r >= r_min{' and permutation p <= prefix_alpha' if n_perm else ''}"),
         "fixed_k": None if fixed_k is None else int(fixed_k),
         "prefix_k": int(_prefix(ok)),
         "r_min": r_min,
