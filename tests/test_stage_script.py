@@ -664,3 +664,21 @@ def test_captions_all_dropped_still_write_both_tables(tmp_path):
     inputs = args.durable_root / "avcaps" / "inputs"
     assert list(csv.DictReader(open(inputs / "captions.csv", encoding="utf-8"))) == []
     assert len(list(csv.DictReader(open(inputs / "captions_dropped.csv", encoding="utf-8")))) == 1
+
+
+def test_an_interrupted_caption_copy_in_a_restage_is_redone_on_rerun(tmp_path, monkeypatch):
+    old = _packed_root(tmp_path, monkeypatch, TestRestage.ITEMS)
+    body = "stimulus_id,caption_type,caption\n" + "".join(f"ext-fma-{g},audio,caption {g}\n" for g in "abc")
+    (old / "durable" / "fma" / "inputs" / "captions.csv").write_text(body)
+    real = Path.write_bytes
+
+    def dies(self, data):
+        real(self, data[:len(data) // 2])  # half the table lands, then the job is killed
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "write_bytes", dies)
+    with pytest.raises(KeyboardInterrupt):
+        stage.restage("fma", _restage_args(tmp_path, old))
+    monkeypatch.setattr(Path, "write_bytes", real)
+    stage.restage("fma", _restage_args(tmp_path, old))
+    assert (tmp_path / "new" / "durable" / "fma" / "inputs" / "captions.csv").read_text() == body

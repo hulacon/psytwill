@@ -952,15 +952,19 @@ def restage(corpus: str, args) -> list[dict]:
                          "duration_sec": round(pc.duration, 3), "n_segments": len(pc.segments),
                          "audio_sec": round(sum(float(r["duration"]) for r in seg_rows), 3)})
     _write_csv(new_in / RECORDING_MAP, mrows, list(mrows[0]))
+    # keyed by clip id, unchanged by the re-stage. Copied through a .part file and before the
+    # layout record, which makes a rerun refuse: a copy cut short is redone, never kept.
+    for name in ("captions.csv", "captions_dropped.csv"):
+        if (old_in / name).exists() and not (new_in / name).exists():
+            tmp = new_in / (name + ".part")
+            tmp.write_bytes((old_in / name).read_bytes())
+            tmp.replace(new_in / name)
     (new_in / LAYOUT_FILE).write_text(json.dumps({
         "layout": "per-recording", "hop": HOP, "gap_within_item": gap, "trailing_gap": 0.0,
         "media_dir": str(args.scratch_root / corpus / "recordings"),
         "restaged_from": str((old / corpus).resolve()), "recording_map": RECORDING_MAP,
         "note": "units holding one recording are kept as they are (same id, wav, tables, trailing gap)",
         "decided": DECIDED}, indent=1) + "\n")
-    for name in ("captions.csv", "captions_dropped.csv"):  # keyed by clip id, unchanged by the re-stage
-        if (old_in / name).exists() and not (new_in / name).exists():
-            (new_in / name).write_bytes((old_in / name).read_bytes())
     print(f"wrote {new_in / RECORDING_MAP} ({len(mrows)} rows)")
     return rows
 
