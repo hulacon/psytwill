@@ -906,6 +906,13 @@ def _plan_pass(pm: PassManifest, rows: list, outside: dict[str, list[str]], args
             print(f"  not in pass (carried if done; new extraction refused): {key} {', '.join(models)}")
 
 
+def _shard_to_csv(df, path: Path) -> None:
+    """Write an input shard through a .part file: a shard that exists is taken as written."""
+    tmp = path.with_name(path.name + ".part")
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
+
+
 def cmd_inputs(args: argparse.Namespace) -> int:
     """Derived input CSVs: NSD caption shards; transcript inputs; clip-corpus caption shards."""
     import pandas as pd
@@ -921,7 +928,7 @@ def cmd_inputs(args: argparse.Namespace) -> int:
             if p.exists() and not args.force:
                 continue
             shard = df[(df.nsd_id > k) & (df.nsd_id <= k + NSD_UNIT)].sort_values(["nsd_id"])
-            shard[["stimulus_id", "caption"]].to_csv(p, index=False)
+            _shard_to_csv(shard[["stimulus_id", "caption"]], p)
             n_written += 1
         print(f"nsd captions: {NSD_TOTAL // NSD_UNIT} shards under {out_dir} ({n_written} written)")
     else:
@@ -954,7 +961,7 @@ def cmd_inputs(args: argparse.Namespace) -> int:
                 p = out_dir / f"{ctype}-{k // CAPTION_SHARD:03d}.csv"
                 if p.exists() and not args.force:
                     continue
-                sub.iloc[k:k + CAPTION_SHARD].to_csv(p, index=False)
+                _shard_to_csv(sub.iloc[k:k + CAPTION_SHARD], p)
                 n_new += 1
             print(f"{corpus} {ctype} captions: {len(sub)} rows in {-(-len(sub) // CAPTION_SHARD)} shards "
                   f"({n_new} written)")

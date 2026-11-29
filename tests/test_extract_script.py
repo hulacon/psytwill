@@ -818,3 +818,29 @@ def test_carry_parses_its_unit_slice_like_the_other_verbs(tmp_path, monkeypatch)
     args = argparse.Namespace(corpus="c", unit_slice="3", force=False, dry_run=True, unkeyed="report")
     with pytest.raises(SystemExit, match="START:END"):
         extract.cmd_carry(args)
+
+
+def test_an_interrupted_caption_shard_is_rewritten_by_the_next_inputs_run(tmp_path, monkeypatch):
+    import pandas as pd
+
+    durable = tmp_path / "durable"
+    inputs = durable / "clotho" / "inputs"
+    inputs.mkdir(parents=True)
+    pd.DataFrame({"stimulus_id": ["ext-clotho-a", "ext-clotho-b"], "caption_type": ["audio"] * 2,
+                  "caption": ["a dog barks", "rain falls"]}).to_csv(inputs / "captions.csv", index=False)
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    for name in ("_video_units", "_staged_units"):
+        monkeypatch.setattr(extract, name, lambda corpus: [])
+    monkeypatch.setattr(extract, "_ensure_ava_ids", lambda force=False: 0)
+    real = pd.DataFrame.to_csv
+
+    def dies(self, path, **kw):
+        Path(path).write_text("stimulus_id,caption\n")  # header only, then the job is killed
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", dies)
+    with pytest.raises(KeyboardInterrupt):
+        extract.cmd_inputs(argparse.Namespace(force=False))
+    monkeypatch.setattr(pd.DataFrame, "to_csv", real)
+    extract.cmd_inputs(argparse.Namespace(force=False))
+    assert len(pd.read_csv(inputs / "captions" / "audio-000.csv")) == 2
