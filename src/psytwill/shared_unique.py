@@ -433,9 +433,13 @@ def draw_subspaces(objects: dict[str, Subspace], block_map, W: np.ndarray, *, n:
 
 
 def _orth(A: np.ndarray) -> np.ndarray:
-    # Columns constant over the rows centre to rounding noise, not to exact zeros:
-    # a span at that level relative to the uncentred data is no span.
-    floor = 1e-12 * np.linalg.norm(A)
+    # Columns constant over the rows centre to rounding noise, not to exact zeros.
+    # A second centring pass removes the summation error of the first mean (which
+    # grows with n); what is left is about eps * |column mean| per entry, so a centred
+    # top singular value within a margin of that is no span, and variation above it is kept.
+    mean = A.mean(axis=0)
+    floor = 1e2 * np.finfo(float).eps * np.sqrt(A.shape[0]) * np.linalg.norm(mean)
+    A = A - mean
     A = A - A.mean(axis=0)
     U, s, _ = np.linalg.svd(A, full_matrices=False)
     return U[:, s > s[0] * 1e-8] if s.size and s[0] > floor else U[:, :0]

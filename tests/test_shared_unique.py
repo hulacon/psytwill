@@ -364,3 +364,18 @@ def test_span_overlap_reads_constant_columns_as_no_span():
     const = np.full((50, 2), 3.7) @ rng.normal(size=(2, 3))  # constant per column, centres to rounding noise
     ov = su.span_overlap(const, rng.normal(size=(50, 3)))
     assert ov["dim_a"] == 0 and ov["msc"] is None
+
+
+def test_span_overlap_keeps_small_variation_on_a_large_offset():
+    # sd 1e-6 on means of 1e6 is ~5000x the centring rounding error: a real span
+    rng = np.random.default_rng(0)
+    A = 1e6 + 1e-6 * rng.normal(size=(100, 3))
+    ov = su.span_overlap(A, rng.normal(size=(100, 3)))
+    assert ov["dim_a"] == 3
+
+
+def test_span_overlap_reads_constant_columns_as_no_span_on_many_rows():
+    # the first mean's summation error grows with n; it must not read as a span
+    rng = np.random.default_rng(1)
+    const = np.tile(3.7 * rng.normal(size=8), (200_000, 1))
+    assert su.span_overlap(const, rng.normal(size=(200_000, 3)))["dim_a"] == 0
