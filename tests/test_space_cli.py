@@ -576,3 +576,26 @@ def test_target_features_with_like_keep_the_block_rows(two_corpora, tmp_path, ca
     assert main(["space", "fit", "--like", str(out / "P.json"), "--target-features", str(cand),
                  "-o", str(out)]) != 0
     assert "name them with --targets" in capsys.readouterr().err
+
+
+def test_target_features_table_never_feeds_a_member(two_corpora, tmp_path, capsys):
+    """A target table that also carries a member's model (a whole extraction of
+    one corpus) is read for the targets alone: the member keeps its own rows."""
+    members = []
+    for path in two_corpora:
+        df = pd.read_parquet(path)
+        m = tmp_path / f"members_{path.name}"
+        df[df["model"] == "a"].to_parquet(m, index=False)
+        members.append(m)
+    cand = two_corpora[0]  # holds a AND b for the first corpus
+    out = tmp_path / "space"
+    fit_args = [x for x in FIT_ARGS if x not in ("--members", "a,b")]
+    assert main(["space", "fit", "--features", *map(str, members), "--key", "stimulus_id,time",
+                 "--window", "0.5", "--members", "a", "-o", str(out), "--stem", "P", *fit_args]) == 0
+    p = json.loads((out / "P.json").read_text())
+    assert main(["space", "fit", "--like", str(out / "P.json"), "--target-features", str(cand),
+                 "--targets", "b", "--target-rows", "block", "-o", str(out), "--stem", "P_b"]) == 0
+    got = json.loads((out / "P_b.json").read_text())
+    assert got["n_rows"] == p["n_rows"] == 2 * N_STIM * N_BINS
+    assert np.allclose(got["block_eigenvalues"], p["block_eigenvalues"])
+    assert got["per_target"]["b"]["rows_present"] == N_STIM * N_BINS

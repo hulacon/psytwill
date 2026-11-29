@@ -644,7 +644,7 @@ def _assert_tables_framing(paths: list[str]) -> None:
 
 def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                 partial_features: dict[str, list[str]] | None = None, verbose: bool = True,
-                want_labels: bool = False):
+                want_labels: bool = False, targets: list[str] | tuple[str, ...] = ()):
     """Load member spaces one model at a time (a 300 M-row group table does
     not fit in pandas whole), dropping --exclude-ids rows. Returns
     (spaces, members, n_excluded, report).
@@ -663,6 +663,10 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     corpus while reporting seven. Two tables contributing the same row label
     is refused rather than pooled: on a multi-corpus fit a duplicate key
     means the same stimulus was extracted twice, not a replicate.
+
+    ``targets`` names the members that are outside targets (`space fit
+    --targets`): only they are read from ``args.target_features`` tables; every
+    other member is read from ``args.features`` alone.
     """
     import numpy as np
 
@@ -686,20 +690,25 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         from psytwill.rowcache import RowCache
 
         cache = RowCache(Path(args.row_cache))
+    member_tables = {str(path) for path in args.features}
     for path in tables:
         models_in = cache.models(path, lambda p: distinct_values(p, "model")) if cache else \
             distinct_values(path, "model")
         for m in sorted(models_in):
             where.setdefault(m, []).append(str(path))
+    # a --target-features table feeds the targets only, never a member
+    where_members = {model: kept for model, paths in where.items()
+                     if (kept := [p for p in paths if p in member_tables])}
     if members is None:
-        members = _space_members(args, list(where))
+        members = _space_members(args, list(where_members))
     from psytwill.space import member_source, select_features
 
     source = {m: member_source(m) for m in members}
-    missing = [m for m in members if source[m][0] not in where]
+    tables_of = {m: (where if m in targets else where_members).get(source[m][0], []) for m in members}
+    missing = [m for m in members if not tables_of[m]]
     if missing:
         raise SpaceError(f"member(s) {missing} not in the given tables; available {sorted(where)}")
-    _assert_tables_framing(sorted({p for m in members for p in where[source[m][0]]}))
+    _assert_tables_framing(sorted({p for m in members for p in tables_of[m]}))
     ids: set[str] = set()
     if args.exclude_ids:
         ids = {line.strip() for line in Path(args.exclude_ids).read_text().splitlines() if line.strip()}
@@ -708,11 +717,12 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     loaded: dict = {}
     for m in members:
         model, cols = source[m]
-        if model in loaded:
-            parts = loaded[model]
+        tabs = tables_of[m]
+        if (model, tuple(tabs)) in loaded:
+            parts = loaded[model, tuple(tabs)]
         else:
             parts = []
-            for path in where[model]:
+            for path in tabs:
                 if cache is not None:
                     got = cache.load(path, model, key=key, window=args.window, report=rep, loader=load_spaces)
                 else:
@@ -725,7 +735,7 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                     raise SpaceError(f"model {model!r} in {path} loaded as none of {sorted(got)} "
                                      "(string-valued or empty?)")
                 parts.append(got[model])
-            loaded[model] = parts
+            loaded[model, tuple(tabs)] = parts
         if not parts:
             feats = list(partial_features[m])
             spaces[m] = SpaceMatrix(name=m, labels=[], X=np.empty((0, len(feats))), features=feats)
@@ -738,11 +748,11 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         sm = parts[0]
         if len(parts) > 1:
             feats = parts[0].features
-            for part, path in zip(parts[1:], where[model][1:]):
+            for part, path in zip(parts[1:], tabs[1:]):
                 if part.features != feats:
                     raise SpaceError(
                         f"model {m!r} has {len(part.features)} feature columns in {path} but "
-                        f"{len(feats)} in {where[model][0]}; a member must carry the same columns "
+                        f"{len(feats)} in {tabs[0]}; a member must carry the same columns "
                         "in every table it is stacked from")
             labels = [lab for part in parts for lab in part.labels]
             if len(set(labels)) != len(labels):
@@ -767,11 +777,11 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                                  features=sm.features, modality=sm.modality, extractor=sm.extractor,
                                  n_replicates=sm.n_replicates)
         spaces[m] = sm
-        declared = [table_nulls[p].get(model) for p in where[model]]
+        declared = [table_nulls[p].get(model) for p in tabs]
         if any(d != declared[0] for d in declared[1:]):
             raise SpaceError(
                 f"model {model!r} carries different `nulls` declarations across its tables "
-                f"({', '.join(where[model])}); refresh every input so they agree "
+                f"({', '.join(tabs)}); refresh every input so they agree "
                 "(`<extractor> sidecar refresh`, then `psytwill features --refresh-nulls`)")
         nulls = declared[0]
         if cols is not None and nulls is not None:
@@ -780,15 +790,15 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         # Contract B 1.2 labels, stacked across tables by the rule the
         # features aggregation uses (structural disagreement refused)
         held = None
-        for p in (where[model] if want_labels else []):
+        for p in (tabs if want_labels else []):
             got, origin = table_labels[p]
             held = stack_labels(model, held, LabelSource(got.get(model), p,
                                                          (origin.get(model) or {}).get("created_at"),
                                                          frozenset(sm.features)),
                                 what="fit", fix="`psytwill features --refresh-labels` every table")
         rep.labels[m] = held.labels if held is not None else None
-        rep.label_sources[m] = list(where[model])
-        rep.checkpoints[m] = next((table_ckpts[p][model] for p in where[model]
+        rep.label_sources[m] = list(tabs)
+        rep.checkpoints[m] = next((table_ckpts[p][model] for p in tabs
                                    if model in table_ckpts.get(p, {})), None)
         src = f" from {len(parts)} tables" if len(parts) > 1 else ""
         of = f" (split from {model})" if cols is not None else ""
@@ -956,7 +966,7 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
                          "can never be read as a member")
     if targets:
         spaces, loaded, n_excl, rep = _space_load(args, members=_split(args.members) + targets,
-                                                  want_labels=True)
+                                                  want_labels=True, targets=targets)
         members = [m for m in loaded if m not in targets]
     else:
         spaces, members, n_excl, rep = _space_load(args, want_labels=True)
