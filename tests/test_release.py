@@ -281,3 +281,31 @@ def test_cli_write_takes_an_attached_spec(fitted, store, capsys):
     spec.write_text(json.dumps([_entry()]))
     assert main(["space", "release", "write", "--name", "sp", "--version", "0.2.1", "--blocks", str(fitted["P"]),
                  "--attached", str(spec), "-o", str(out)]) == 1
+
+
+def test_attached_ignores_psytwill_and_malformed_sidecars(fitted, store):
+    # a features aggregate (models as a list), a composed run (models without columns)
+    # and a JSON list under the root are not producer cells
+    (store / "agg.meta.json").write_text(json.dumps({"extractor": "psytwill", "models": ["head"]}))
+    (store / "run").mkdir()
+    (store / "run" / "movies_frames_features.meta.json").write_text(json.dumps(
+        {"extractor": "psytwill", "models": {"head": {"checkpoint": None}}}))
+    (store / "odd.meta.json").write_text("[1, 2]")
+    rel = build_release(name="sp", version="0.2.0", blocks=[fitted["P"]], attached_root=store,
+                        attached=[_entry()])
+    assert rel["attached"][0]["n_cells"] == 2
+
+
+def test_attached_refuses_producers_that_disagree(fitted, store):
+    _cell(store / "audio", "head", "head", ["head_x", "head_y"], extractor="aud2psy")
+    with pytest.raises(SpaceError, match="extractors"):
+        build_release(name="sp", version="0.2.0", blocks=[fitted["P"]], attached_root=store,
+                      attached=[_entry()])
+
+
+def test_absent_pairs_name_two_blocks_once(fitted):
+    with pytest.raises(SpaceError, match="two different blocks"):
+        parse_absent("P,P: x")
+    with pytest.raises(SpaceError, match="given twice"):
+        build_release(name="sp", version="0.1.0", blocks=[fitted["P"], fitted["R"]],
+                      absent=[parse_absent("P,R: x"), parse_absent("R,P: y")])
