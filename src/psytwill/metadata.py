@@ -17,7 +17,9 @@ from psytwill.spaces import SpaceConfig
 def _space_entry(space: SpaceConfig) -> dict[str, Any]:
     entry: dict[str, Any] = {"kind": space.kind, "n_dims": space.n_dims}
     if space.kind == "embedding":
-        entry["pattern"] = f"{space.name}_{{NNN}}"
+        # one N per index digit, as the producers write it (ebind_{NNNN})
+        width = len(space.columns[0]) - len(space.name) - 1
+        entry["pattern"] = f"{space.name}_{{{'N' * width}}}"
         entry["range"] = [0, space.n_dims - 1]
     else:
         entry["columns"] = list(space.columns)
