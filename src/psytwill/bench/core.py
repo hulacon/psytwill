@@ -239,10 +239,12 @@ def fit_map(X: np.ndarray, Y: np.ndarray, alphas: Sequence[float] = DEFAULT_ALPH
 
 
 def folds(n_or_groups, n_splits: int, seed: int):
-    """Item folds (shuffled KFold) or, given a group per row, GroupKFold.
+    """Item folds (shuffled KFold) or, given a group per row, shuffled GroupKFold.
 
     Yields (train_idx, test_idx). Grouped folds are what keep a film's
     neighbouring windows, or one image's replicate captions, on one side.
+    Both are shuffled with ``seed``, so a seed sets the folds as well as the
+    bootstrap draws.
     """
     from sklearn.model_selection import GroupKFold, KFold
 
@@ -253,7 +255,7 @@ def folds(n_or_groups, n_splits: int, seed: int):
         g = np.asarray(n_or_groups)
         if len(np.unique(g)) < n_splits:
             raise BenchError(f"{len(np.unique(g))} groups cannot fill {n_splits} folds")
-        yield from GroupKFold(n_splits=n_splits).split(np.zeros(len(g)), groups=g)
+        yield from GroupKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(np.zeros(len(g)), groups=g)
 
 
 # ---------------------------------------------------------------------------

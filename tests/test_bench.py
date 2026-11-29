@@ -1323,3 +1323,32 @@ def test_compare_retrieval_marks_top1_not_comparable_across_candidate_counts():
     mp2, _ = retrieval(_sm("q", ids, Z + 1.5 * rng.normal(size=Z.shape)), t, mode="mapped", n_boot=20)
     _, same = C.compare_retrieval(mp, mp2, within_stimulus=False, n_boot=100)
     assert same["top1_comparable"] is True and same["top1"]["verdict"] in {"win", "loss", "tie"}
+
+
+# ------------------------------------------------ the seed sets grouped folds too
+
+
+def test_grouped_folds_follow_the_seed_and_keep_groups_whole():
+    from psytwill.bench.core import folds
+
+    g = np.repeat(np.arange(10), 3)  # 10 groups of 3 rows
+
+    def test_sets(seed):
+        return sorted(tuple(sorted(set(g[te]))) for _, te in folds(g, 5, seed))
+
+    assert test_sets(0) == test_sets(0)
+    assert test_sets(0) != test_sets(123)
+    for _, te in folds(g, 5, 7):
+        assert all((g == k).sum() == (g[te] == k).sum() for k in set(g[te]))  # a group is never split
+    assert len({k for _, te in folds(g, 5, 7) for k in g[te]}) == 10
+
+
+def test_nextwindow_ridge_folds_follow_the_seed():
+    rng = np.random.default_rng(57)
+    emb = _films(rng, n_films=10, T=30)
+    kw = {"horizon": 1, "predictors": ("ridge",), "n_boot": 5, "n_splits": 5}
+    a, _ = next_window(emb, seed=0, **kw)
+    a2, _ = next_window(emb, seed=0, **kw)
+    b, _ = next_window(emb, seed=5, **kw)
+    pd.testing.assert_frame_equal(a, a2)
+    assert not np.allclose(a["pct_beaten"], b["pct_beaten"])
