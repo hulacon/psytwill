@@ -172,7 +172,8 @@ def label_windows(columns: dict[str, dict] | None, fallback: dict | None = None)
 
     A model-level declaration in ``fallback`` (sidecar or registry) must agree
     with the labels where both speak: a number equal to the shared number of
-    a member whose columns all have it, or "grid" for an all-grid member.
+    a member whose columns all have it, or "grid" ("event") for an all-grid
+    (all-event) member.
     """
     if not columns:
         return None
@@ -193,7 +194,7 @@ def label_windows(columns: dict[str, dict] | None, fallback: dict | None = None)
     fb = (fallback or {}).get("window_sec")
     if fb is not None and not undeclared:
         shared = (longest if len(set(nums)) == 1 and len(nums) == len(wins) else
-                  "grid" if n_grid == len(wins) else None)
+                  "grid" if n_grid == len(wins) else "event" if n_event == len(wins) else None)
         if shared is None or not (fb == shared or (not isinstance(fb, str) and not isinstance(shared, str)
                                                     and abs(float(fb) - float(shared)) < 1e-9)):
             raise SpaceError(f"window labels ({out['window_columns']}, longest {longest}) contradict the "
@@ -580,7 +581,11 @@ class BlockMap:
 
     def scores_from_concat(self, W: np.ndarray, k: int | None = None) -> np.ndarray:
         """Block scores for an already-concatenated matrix (rows of :meth:`concat`)."""
+        if k is not None and int(k) < 0:
+            raise SpaceError(f"k {k} must be >= 0")
         k = self.k_max if k is None else min(int(k), self.k_max)
+        if k == 0:
+            return np.zeros((np.asarray(W).shape[0], 0))
         Wc = np.asarray(W, dtype=float) - self.block_mean
         present = ~np.isnan(Wc)
         if present.all():
@@ -603,6 +608,8 @@ class BlockMap:
 
     def scores(self, spaces: dict[str, SpaceMatrix], rows: np.ndarray | None = None,
                k: int | None = None) -> np.ndarray:
+        if k is not None and int(k) < 0:
+            raise SpaceError(f"k {k} must be >= 0")
         W = self.concat(spaces, rows)
         if not np.isnan(W).any():  # the 0.20.0 path, bit for bit
             S = (W - self.block_mean) @ self.block_components.T
@@ -1963,6 +1970,8 @@ def fit_block(
         raise SpaceError(f"unknown member scaling {member_scaling!r}; use one of {MEMBER_SCALINGS}")
     if not score and fixed_k is None:
         raise SpaceError("without the criterion nothing can choose k: give fixed_k")
+    if fixed_k is not None and int(fixed_k) < 1:
+        raise SpaceError(f"fixed k {fixed_k} must be >= 1")
     if criterion not in CRITERIA:
         raise SpaceError(f"unknown criterion {criterion!r}; use one of {CRITERIA}")
     ridge = criterion == "ridge"

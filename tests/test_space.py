@@ -1561,3 +1561,32 @@ def test_unweighted_whitener_survives_a_gesdd_failure(members, monkeypatch):
     ref = fit_whitener(sp["b"], sp["b"].X)
     assert w.rank == ref.rank
     assert w.participation_ratio == pytest.approx(ref.participation_ratio, rel=1e-10)
+
+
+def test_fixed_k_below_one_is_refused(members):
+    sp, _ = members
+    for fk in (0, -1):
+        with pytest.raises(SpaceError, match="fixed k"):
+            fit_block(sp, ["a", "b"], block="T", fixed_k=fk, score=False, **_fit_kwargs())
+
+
+def test_scores_from_concat_at_k_zero_and_below(members):
+    sp, _ = members
+    bm = fit_block_map(sp, ["a", "b"], np.arange(N))
+    W = bm.concat(sp)
+    W[:5, :bm.whiteners["a"].rank] = np.nan  # member a absent from five rows
+    assert bm.scores_from_concat(W, 0).shape == (N, 0)
+    with pytest.raises(SpaceError, match="k"):
+        bm.scores_from_concat(W, -1)
+    with pytest.raises(SpaceError, match="k"):
+        bm.scores(sp, k=-1)
+
+
+def test_an_all_event_member_agrees_with_an_event_declaration():
+    from psytwill.space import label_windows
+
+    cols = TestLabelWindows.cols(a="event", b="event")
+    got = label_windows(cols, {"window_sec": "event", "window_source": "battery"})
+    assert got["window_sec"] == "event"
+    with pytest.raises(SpaceError, match="contradict"):
+        label_windows(TestLabelWindows.cols(a="event", b="grid"), {"window_sec": "event", "window_source": "battery"})
