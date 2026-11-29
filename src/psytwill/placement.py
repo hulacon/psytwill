@@ -81,7 +81,12 @@ def member_gates(members: Sequence[str], declared: Mapping[str, Sequence[str]] |
 def _gate_table(gate_table: Mapping | None):
     from psytwill.battery import GATES
 
-    return GATES if gate_table is None else gate_table
+    if gate_table is None:
+        return GATES
+    for g in gate_table:  # the battery refuses a cycle when it is built; a given table is checked here
+        if g in _closure(set(gate_table[g].implies), gate_table):
+            raise SpaceError(f"gate {g!r} implies itself through a cycle of implications")
+    return gate_table
 
 
 def _closure(gates: set[str], table) -> set[str]:
@@ -211,7 +216,7 @@ def placement_contract(bm, k: int | None = None, *, gates: Mapping[str, Sequence
     return {
         "rule": PLACEMENT_RULE,
         "cond_max": float(cond_max),
-        "battery_version": BATTERY_VERSION if gates is None else None,
+        "battery_version": BATTERY_VERSION if gates is None and gate_table is None else None,
         "gates": {g: {"detector": table[g].detector, "implies": list(table[g].implies)} for g in used},
         "member_gates": {m: list(v) for m, v in mg.items()},
         "classes": [{"name": c.name, "gates": list(c.gates), "present": list(c.present),
@@ -239,6 +244,8 @@ def row_census(contract: dict, bm, k: int, present: Mapping[str, np.ndarray],
     pats, inv, counts = np.unique(P, axis=0, return_inverse=True, return_counts=True)
     inv = np.asarray(inv).ravel()
     corp = None if corpora is None else np.asarray(corpora)
+    if corp is not None and corp.shape[0] != P.shape[0]:
+        raise SpaceError(f"corpora names {corp.shape[0]} rows; the presence masks hold {P.shape[0]}")
     names = sorted(set(corp.tolist())) if corp is not None and len(set(corp.tolist())) > 1 else []
     by_class = {c["name"]: {"n_rows": 0, "per_corpus": {n: 0 for n in names}} for c in contract["classes"]}
     undeclared = []

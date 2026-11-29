@@ -296,3 +296,33 @@ def test_k_prime_at_k_zero_is_json_safe_and_negative_k_is_refused():
     json.dumps(kp, allow_nan=False)
     with pytest.raises(SpaceError, match="k"):
         k_prime(bm, ["a"], k=-1)
+
+
+def _small_map():
+    rng = np.random.default_rng(4)
+    Z = rng.normal(size=(200, 3))
+    sp = {"a": _member("a", rng, Z, 6), "b": _member("b", rng, Z, 5)}
+    return fit_block_map(sp, ["a", "b"], np.arange(200))
+
+
+def test_a_custom_gate_table_is_not_stamped_with_the_battery_version():
+    bm = _small_map()
+    pc = placement_contract(bm, gate_table=TABLE)
+    assert pc["battery_version"] is None
+    assert placement_contract(bm)["battery_version"] is not None
+
+
+def test_a_cyclic_custom_gate_table_is_refused():
+    cyc = {"x": Gate("x", "one", implies=("y",)), "y": Gate("y", "two", implies=("x",))}
+    with pytest.raises(SpaceError, match="cycle"):
+        gate_classes(["a", "b"], {"a": (), "b": ("x",)}, cyc)
+
+
+def test_row_census_refuses_corpora_of_the_wrong_length():
+    from psytwill.placement import row_census
+
+    bm = _small_map()
+    pc = placement_contract(bm, gates={"a": (), "b": ()})
+    present = {"a": np.ones(10, bool), "b": np.ones(10, bool)}
+    with pytest.raises(SpaceError, match="corpora"):
+        row_census(pc, bm, 2, present, ["c1", "c2"] * 4)
