@@ -1085,8 +1085,9 @@ class TestCorpusWeights:
         m1, v1, e1, n1 = _pairwise_block_pca(W, weights=np.ones(200))
         assert np.allclose(m0, m1) and np.allclose(e0, e1) and n0 == n1
         assert _same_directions(v0, v1)
-        # w_both - sum(w^2)/w_both is n - 1 exactly at w = 1
-        assert np.array_equal(m0, m1) and np.array_equal(e0, e1) and np.array_equal(v0, v1)
+        # w_both - sum(w^2)/w_both is n - 1 at w = 1; the weighted product runs on a new
+        # array, so multithreaded BLAS can differ in the last bits: compare to rounding
+        assert np.allclose(m0, m1, rtol=1e-12, atol=1e-14) and np.allclose(e0, e1, rtol=1e-12, atol=1e-14)
 
     def test_weighted_pairwise_entries_use_the_reliability_weighted_bessel_term(self):
         # each entry is sum(w x y) / (V1 - V2 / V1) over the rows where both of
@@ -1152,7 +1153,8 @@ class TestCorpusWeights:
         assert np.array_equal(bm.block_eigenvalues, (s ** 2) / (N - 1))
         assert np.array_equal(bm.block_components, vt)
         u = fit_block_map(sp, ["b", "c"], np.arange(N), weights=np.ones(N))
-        assert np.array_equal(u.block_eigenvalues, bm.block_eigenvalues)
+        # unit weights take the weighted branch: equal to rounding, not to the bit
+        assert np.allclose(u.block_eigenvalues, bm.block_eigenvalues, rtol=1e-12, atol=1e-14)
 
     def test_weighted_whitener_uses_the_reliability_weighted_bessel_term(self, members):
         # a weighted whitener's eigenvalues divide by V1 - V2/V1 over its rows,
