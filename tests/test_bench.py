@@ -1000,6 +1000,12 @@ def test_split_half_reliability_survives_anticorrelated_halves_and_ignores_non_r
     R = np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [3.0, 2.0, 1.0], [3.0, 2.0, 1.0]])
     rel = split_half_reliability(R, n_splits=50)
     assert np.isnan(rel["reliability"]) or rel["reliability"] < 1
+    # an affine anti-correlated pair whose floating-point r lands just above -1 is undefined too, not ~ -1e15
+    x = np.array([1.0, 2.0, 4.0])
+    y = -1.3 * x + 0.1
+    assert -1 < np.corrcoef(x, y)[0, 1] < -1 + 1e-12
+    near = split_half_reliability(np.array([x, x, y, y]), n_splits=50)
+    assert near["lo"] >= -1e6 and near["reliability"] == pytest.approx(1.0)
     # a participant who rated nothing on this dimension is not one of its raters
     rng = np.random.default_rng(25)
     truth = rng.normal(size=40)
