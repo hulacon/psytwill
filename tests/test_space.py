@@ -1085,6 +1085,41 @@ class TestCorpusWeights:
         m1, v1, e1, n1 = _pairwise_block_pca(W, weights=np.ones(200))
         assert np.allclose(m0, m1) and np.allclose(e0, e1) and n0 == n1
         assert _same_directions(v0, v1)
+        # w_both - sum(w^2)/w_both is n - 1 exactly at w = 1
+        assert np.array_equal(m0, m1) and np.array_equal(e0, e1) and np.array_equal(v0, v1)
+
+    def test_weighted_pairwise_entries_use_the_reliability_weighted_bessel_term(self):
+        # each entry is sum(w x y) / (V1 - V2 / V1) over the rows where both of
+        # its columns are present (V1 = sum w, V2 = sum w^2 there): a gated pair
+        # on few low-weight rows is scaled like the fully present entries
+        rng = np.random.default_rng(5)
+        corpora = np.array(["x"] * 240 + ["y"] * 40 + ["z"] * 20)
+        W = rng.normal(size=(300, 4)) @ rng.normal(size=(4, 4))
+        W[:200, 2:] = np.nan  # columns 2 and 3 present on 40 x-rows and every y and z row
+        w = corpus_row_weights(corpora, "tempered")
+        w = w * (W.shape[0] / w.sum())
+        mean, comps, eig, n_neg = _pairwise_block_pca(W, weights=w)
+        P = ~np.isnan(W)
+        W0 = np.where(P, W - mean, 0.0)
+        want = np.empty((4, 4))
+        for i in range(4):
+            for j in range(4):
+                both = P[:, i] & P[:, j]
+                v1, v2 = w[both].sum(), (w[both] ** 2).sum()
+                want[i, j] = (w[both] * W0[both, i] * W0[both, j]).sum() / (v1 - v2 / v1)
+        assert n_neg == 0 and comps.shape[0] == 4
+        np.testing.assert_allclose(comps.T @ np.diag(eig) @ comps, want, rtol=1e-10, atol=1e-12)
+
+    def test_weighted_pair_with_effective_count_below_two_refuses(self):
+        # two co-present rows, one of them nearly weightless: n_both is 2 but the
+        # effective count (sum w)^2 / sum w^2 is ~1, so the entry is unidentifiable
+        W = np.arange(40, dtype=float).reshape(20, 2) % 7
+        W[2:, 1] = np.nan
+        w = np.ones(20)
+        w[1] = 1e-3
+        with pytest.raises(SpaceError, match="effective"):
+            _pairwise_block_pca(W, weights=w)
+        _pairwise_block_pca(W)  # unweighted, the same two rows identify it
 
     def test_minority_corpus_directions_are_kept_under_equal_weights(self):
         # corpus x (540 rows) and y (60 rows) vary along different latent

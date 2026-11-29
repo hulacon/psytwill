@@ -627,7 +627,12 @@ def _pairwise_block_pca(W: np.ndarray, rel_tol: float = 1e-10, weights: np.ndarr
     """Mean and PCA of ``W`` from its pairwise-complete covariance.
 
     With ``weights`` (normalized to sum to the row count) every sum is
-    weighted, so a column pair's count is its summed weight."""
+    weighted. Each entry is the reliability-weighted unbiased covariance over
+    the rows where both of its columns are present,
+    ``sum(w x y) / (V1 - V2 / V1)`` with ``V1 = sum(w)`` and ``V2 = sum(w^2)``
+    there, which is ``n_both - 1`` at unit weights; a pair whose effective
+    count ``V1^2 / V2`` is below two is refused, as an unweighted pair present
+    together on fewer than two rows is."""
     present = ~np.isnan(W)
     P = present.astype(float)
     n_both = P.T @ P
@@ -645,7 +650,15 @@ def _pairwise_block_pca(W: np.ndarray, rel_tol: float = 1e-10, weights: np.ndarr
         cnt = (P * w).sum(axis=0)
         mean = np.where(cnt > 0, np.nansum(W * w, axis=0) / np.where(cnt > 0, cnt, 1.0), 0.0)
         W0 = np.where(present, W - mean, 0.0)  # zero where absent, so absent rows add nothing
-        C = ((W0 * w).T @ W0) / ((P * w).T @ P - 1)
+        w_both = (P * w).T @ P
+        w2_both = (P * w * w).T @ P
+        n_eff = w_both ** 2 / w2_both
+        if (n_eff < 2).any():
+            i, j = np.argwhere(n_eff < 2)[0]
+            raise SpaceError(f"block columns {i} and {j} are present together on rows whose effective "
+                             f"weighted count is {n_eff[i, j]:.3g} (< 2), so their covariance is "
+                             "unidentifiable without filling a value")
+        C = ((W0 * w).T @ W0) / (w_both - w2_both / w_both)
     eig, vec = np.linalg.eigh(C)
     order = np.argsort(eig)[::-1]
     eig, vec = eig[order], vec[:, order]
