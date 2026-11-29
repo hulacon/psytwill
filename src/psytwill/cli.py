@@ -2010,7 +2010,9 @@ def _run_release_project(args: argparse.Namespace) -> None:
     if stray:
         raise SpaceError(f"--key-map / --skip-member for table(s) {sorted(stray)} that no --grain writes")
     reg = Path(args.registry)
-    registry = pd.read_csv(reg, sep="\t" if reg.suffix in (".tsv", ".tab") else ",")
+    # ids as written: no number parsing (leading zeros) and no NA words ("NA", "null")
+    registry = pd.read_csv(reg, sep="\t" if reg.suffix in (".tsv", ".tab") else ",", dtype=str,
+                           keep_default_na=False, na_values=[""])
     results = []
     for g in grains:
         if g.block not in rel.meta["blocks"]:

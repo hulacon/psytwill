@@ -328,3 +328,14 @@ def test_cli_string_valued_member_table_is_refused_not_skipped(space, tmp_path, 
     assert main(argv) == 1
     err = capsys.readouterr().err
     assert "string-valued" in err and str(op) in err
+
+
+def test_cli_registry_ids_are_read_as_written(space, tmp_path):
+    """Numeric-looking registry ids keep their leading zeros (read as text, not numbers)."""
+    reg = tmp_path / "padded.tsv"
+    want = [f"{i + 1:04d}" for i in range(N_HELD)]
+    pd.DataFrame({"stimulus_id": want, "tid": range(N_HELD)}).to_csv(reg, sep="\t", index=False)
+    out = tmp_path / "padded" / "psytwill_space"
+    assert main(_argv(space, out, registry=reg, kmap=False)) == 0
+    img = pd.read_csv(out.parent / "psytwill_space.csv", dtype={"stimulus_id": str})
+    assert list(img["stimulus_id"]) == want
