@@ -40,7 +40,8 @@ from .core import bootstrap_mean, in_subset, paired_bootstrap, stimulus_of
 # comparison only if the panel says so; that is the caller's call), but the
 # item set, folds and grouping may not.
 MUST_MATCH = {
-    "retrieval": ("n_splits", "seed", "within_stimulus", "target_segments", "target_window"),
+    "retrieval": ("n_splits", "seed", "within_stimulus", "target_segments", "target_window", "query_segments",
+                  "query_window", "drop_ids"),
     "oddoneout": ("triplets", "split", "only_ids"),
     "congruence": ("pairs", "n_splits", "seed"),
     "rdm": ("pairs", "seed", "drop_ids"),

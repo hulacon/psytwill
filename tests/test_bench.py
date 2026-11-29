@@ -982,3 +982,12 @@ def test_boundary_scores_a_film_with_no_cut():
                         n_boot=20)
     f0 = items[items["stimulus_id"] == "film0"]
     assert len(f0) == 6 and not f0["dropped"].any() and (f0["n_pool"] >= 3).all()
+
+
+@pytest.mark.parametrize("k", ["query_segments", "query_window", "drop_ids"])
+def test_compare_refuses_retrieval_runs_that_pooled_or_dropped_the_query_side_differently(k):
+    base = {"n_splits": 5, "seed": 0, "within_stimulus": True, "target_segments": "s.csv", "target_window": 0.5,
+            "query_segments": "s.csv", "query_window": 1.0, "drop_ids": None}
+    C.check_params("retrieval", base, dict(base))
+    with pytest.raises(BenchError, match=k):
+        C.check_params("retrieval", base, base | {k: "other"})
