@@ -328,3 +328,28 @@ def test_space_project_writes_subspace_coordinates_whole_or_chunked(tmp_path, ca
     assert main(["space", "project", "--features", str(table), *key, "--space", str(out / "T2.json"),
                  "--subspaces", str(sub / "T_subspaces.json"), "-o", str(tmp_path / "x.parquet")]) == 1
     assert "not on" in capsys.readouterr().err
+
+
+def test_the_gate_fails_an_object_with_no_span_on_the_common_rows_rather_than_crashing():
+    sp, _ = _planted(7)
+    halves = _halves(sp)
+    W = halves[0][2]
+    flat = su.Subspace(name="flat", kind="unique", reads=["a", "b", "c"], weights=np.zeros((W.shape[1], 2)),
+                       center=np.zeros(W.shape[1]))
+    for objs, _, _ in halves:
+        objs["flat"] = flat
+    g = su.reproducibility(halves, W, n_random=5).set_index("object")
+    assert g.loc["flat", "passed"] is False and pd.isna(g.loc["flat", "msc"])
+    assert "span" in g.loc["flat", "reason"]
+
+
+@pytest.mark.parametrize("ref", [np.ones((1, 4)), np.ones((10, 4))])
+def test_random_span_msc_is_none_on_a_degenerate_reference(ref):
+    assert su.random_span_msc(ref, 2, n=3) is None
+
+
+def test_span_overlap_reads_constant_columns_as_no_span():
+    rng = np.random.default_rng(0)
+    const = np.full((50, 2), 3.7) @ rng.normal(size=(2, 3))  # constant per column, centres to rounding noise
+    ov = su.span_overlap(const, rng.normal(size=(50, 3)))
+    assert ov["dim_a"] == 0 and ov["msc"] is None

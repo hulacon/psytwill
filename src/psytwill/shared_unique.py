@@ -433,9 +433,12 @@ def draw_subspaces(objects: dict[str, Subspace], block_map, W: np.ndarray, *, n:
 
 
 def _orth(A: np.ndarray) -> np.ndarray:
+    # Columns constant over the rows centre to rounding noise, not to exact zeros:
+    # a span at that level relative to the uncentred data is no span.
+    floor = 1e-12 * np.linalg.norm(A)
     A = A - A.mean(axis=0)
     U, s, _ = np.linalg.svd(A, full_matrices=False)
-    return U[:, s > s[0] * 1e-8] if s.size and s[0] > 0 else U[:, :0]
+    return U[:, s > s[0] * 1e-8] if s.size and s[0] > floor else U[:, :0]
 
 
 def span_overlap(A: np.ndarray, B: np.ndarray) -> dict:
@@ -456,7 +459,10 @@ def span_overlap(A: np.ndarray, B: np.ndarray) -> dict:
 
 
 def random_span_msc(X: np.ndarray, d: int, n: int = DEFAULT_N_RANDOM, seed: int = 0) -> float | None:
-    """Mean msc of ``n`` pairs of independent random ``d``-dimensional spans of ``X``'s columns."""
+    """Mean msc of ``n`` pairs of independent random ``d``-dimensional spans of ``X``'s columns.
+
+    None when ``d <= 0`` or ``X`` has no span on its rows (fewer than two rows, or constant).
+    """
     X = np.asarray(X, dtype=float)
     if d <= 0:
         return None
@@ -466,7 +472,10 @@ def random_span_msc(X: np.ndarray, d: int, n: int = DEFAULT_N_RANDOM, seed: int 
     vals = []
     for _ in range(n):
         Ra, Rb = rng.normal(size=(X.shape[1], d)), rng.normal(size=(X.shape[1], d))
-        vals.append(span_overlap(X @ Ra, X @ Rb)["msc"])
+        msc = span_overlap(X @ Ra, X @ Rb)["msc"]
+        if msc is None:
+            return None
+        vals.append(msc)
     return float(np.mean(vals))
 
 
@@ -524,11 +533,18 @@ def reproducibility(halves: Sequence[tuple], reference: np.ndarray, *, n_random:
             ov = span_overlap(A[ok], B[ok])
             d = min(ov["dim_a"], ov["dim_b"])
             rnd = random_span_msc(ref, d, n_random, seed + i)
-            passed = ov["msc"] is not None and ov["msc"] >= msc_min and ov["msc"] - rnd >= margin
+            if ov["msc"] is None:
+                passed, reason = False, "no span on the common rows in one half"
+            elif rnd is None:
+                passed, reason = False, "no random baseline: the reference has no span"
+            elif ov["msc"] < msc_min:
+                passed, reason = False, f"msc < {msc_min}"
+            elif ov["msc"] - rnd < margin:
+                passed, reason = False, f"msc - random < {margin}"
+            else:
+                passed, reason = True, ""
             row.update(msc=ov["msc"], share_ge_90=ov["share_ge_90"], random_msc=rnd, n_rows=int(ok.sum()),
-                       passed=bool(passed),
-                       reason="" if passed else (f"msc < {msc_min}" if ov["msc"] < msc_min
-                                                 else f"msc - random < {margin}"))
+                       passed=passed, reason=reason)
         rows.append(row)
     return pd.DataFrame(rows)
 
