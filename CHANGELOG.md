@@ -13,9 +13,11 @@ Minor: the membership pass (psytwill-space 0.3.0 rules 6.1–6.10). Space schema
   0.78.0's refusal. A target never decides k. At the fit's k it is scored by
   `target_variance_kept_cells`: an unpenalised least-squares map (with
   intercept) from the block's scores to the target's whitened coordinates,
-  fit per train fold where the target is present. It is scored held out at
-  the target's own scale, pooled and per corpus, with rule 5.2's cell
-  statuses. `per_target[t]` carries the variance-kept summary, `covered`
+  fit per train fold where the target is present. It is scored on every
+  held-out row where the target is present, at the target's own scale,
+  pooled and per corpus, with rule 5.2's cell statuses. A row the block
+  can't place at k recovers nothing: it is predicted by the training mean,
+  and `placed_share` records how many rows were placed. `per_target[t]` carries the variance-kept summary, `covered`
   (worst scored cell ≥ the floor), `k` and `estimator`. Curve rows are
   `role: target`.
 - **`space fit --drop-members`** (with `--like`) drops members without

@@ -209,6 +209,24 @@ class TestWalk:
         assert pt["rows_present"] == N - N // 4
         assert sum(pt["n_rows_per_fold"]) == N - N // 4 and pt["covered"] is True
 
+    def test_unplaced_target_rows_recover_nothing(self, spaces):
+        """The V finding (build log 11-29): at k = the block's rank, a row lacking a gated member is unplaced.
+        It still counts for the target, as recovering nothing, so coverage can't rise by scoring fewer rows."""
+        sp = dict(spaces)
+        X = sp["b"].X.copy()
+        X[N // 3:] = np.nan  # b present on the first third only
+        sp["b"] = SpaceMatrix(name="b", labels=sp["b"].labels, X=X, features=sp["b"].features)
+        nulls = {"a": None, "b": {f: {"means": "undefined", "when": "gate"} for f in sp["b"].features}, "c": None}
+        kw = dict(block="T", targets=["c"], target_rows="block", nulls=nulls, n_splits=3)
+        top = fit_block(sp, ["a", "b"], fixed_k=500, cap_fixed_k=True, **kw)  # k = rank: needs b present
+        low = fit_block(sp, ["a", "b"], fixed_k=4, **kw)  # a alone places every row
+        t_top, t_low = top.manifest["per_target"]["c"], low.manifest["per_target"]["c"]
+        assert sum(t_top["scored_per_fold"]) == sum(t_low["scored_per_fold"]) == N
+        assert t_top["placed_share"] == pytest.approx(1 / 3, abs=0.02) and t_low["placed_share"] == 1.0
+        assert t_low["covered"] is True and t_low["var_kept_worst"] > 0.95
+        # two thirds of c's rows recover nothing at the top k
+        assert t_top["covered"] is False and t_top["var_kept_worst"] < 0.5
+
     def test_fixed_k_above_rank_is_capped_only_when_asked(self, spaces):
         with pytest.raises(SpaceError, match="exceeds"):
             fit_block(spaces, ["c", "r"], block="T", fixed_k=40, **KW)
