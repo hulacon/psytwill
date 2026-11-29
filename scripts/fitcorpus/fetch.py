@@ -33,9 +33,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -45,6 +47,10 @@ import zipfile
 from pathlib import Path
 
 MANIFEST = "MANIFEST.sha256"
+TIMEOUT = 120  # seconds a stalled connection may sit silent before it is dropped and retried
+# What a dropped or garbled transfer raises (an HTTP error is a URLError).
+TRANSFER_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError,
+                   http.client.HTTPException)
 
 COCO_ANNOTATIONS_URL = (
     "http://images.cocodataset.org/annotations/annotations_trainval2017.zip"
@@ -139,22 +145,36 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def write_manifest(corpus_dir: Path, files: list[Path]) -> None:
-    lines = [
-        f"{sha256(p)}  {p.relative_to(corpus_dir)}"
-        for p in sorted(files)
-    ]
+def write_manifest(corpus_dir: Path, files: list[Path], carried: dict[str, str] | None = None) -> None:
+    """Hash ``files`` into the manifest; ``carried`` ({relative path: sha256}) are earlier
+    entries copied through with the digest they were recorded with, never re-hashed."""
+    entries = {p.relative_to(corpus_dir).as_posix(): sha256(p) for p in files}
+    for rel, digest in (carried or {}).items():
+        entries.setdefault(rel, digest)
+    lines = [f"{digest}  {rel}" for rel, digest in sorted(entries.items(), key=lambda e: Path(e[0]))]
     (corpus_dir / MANIFEST).write_text("\n".join(lines) + "\n")
 
 
-def manifest_ok(corpus_dir: Path) -> bool:
+def _manifest_entries(corpus_dir: Path) -> list[tuple[str, str]]:
+    """(sha256, relative path) per non-blank manifest line; [] when there is no manifest."""
     manifest = corpus_dir / MANIFEST
     if not manifest.exists():
-        return False
+        return []
+    out = []
     for line in manifest.read_text().splitlines():
-        digest, _, rel = line.partition("  ")
+        digest, _, rel = line.strip().partition("  ")
+        if digest:
+            out.append((digest, rel))
+    return out
+
+
+def manifest_ok(corpus_dir: Path) -> bool:
+    entries = _manifest_entries(corpus_dir)
+    if not entries:  # no manifest, or one that lists nothing, vouches for nothing
+        return False
+    for digest, rel in entries:
         path = corpus_dir / rel
-        if not path.exists() or sha256(path) != digest:
+        if not rel or not path.is_file() or sha256(path) != digest:
             return False
     return True
 
@@ -165,8 +185,13 @@ def download(url: str, dest: Path) -> None:
         return
     print(f"fetching {url} -> {dest}")
     tmp = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(url) as r, tmp.open("wb") as f:
+    with urllib.request.urlopen(url, timeout=TIMEOUT) as r, tmp.open("wb") as f:
         shutil.copyfileobj(r, f, length=1 << 20)
+        expected = r.headers.get("Content-Length")
+    got = tmp.stat().st_size
+    if expected is not None and got != int(expected):
+        tmp.unlink()  # a connection closed early reads as a clean end of file
+        raise SystemExit(f"{url}: got {got} of {expected} bytes (connection closed early); rerun to fetch again")
     tmp.rename(dest)
 
 
@@ -227,8 +252,10 @@ def _unzip(zip_path: Path, dest: Path, members=None, skip_prefixes=("__MACOSX/",
             if out.exists():
                 continue
             out.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(member) as src, out.open("wb") as dst:
+            tmp = out.with_name(out.name + ".part")  # an interrupted member is not taken as extracted
+            with z.open(member) as src, tmp.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
+            tmp.replace(out)
             n += 1
     return n
 
@@ -320,14 +347,18 @@ def fetch_narratives(scratch_root: Path) -> Path:
             continue
         r = subprocess.run(["git", "annex", "whereis", "--json", str(p.relative_to(ds))],
                            cwd=ds, capture_output=True, text=True, check=True)
-        urls = [u for w in json.loads(r.stdout.splitlines()[0])["whereis"] for u in w.get("urls", [])]
+        lines = r.stdout.splitlines()
+        urls = [u for w in (json.loads(lines[0]).get("whereis", []) if lines else [])
+                for u in w.get("urls", [])]
         if not urls:
             print(f"  {p.name}: no URL recorded — left missing")
             continue
         direct.mkdir(parents=True, exist_ok=True)
         download(urls[0], out)
     n_ok = len(stories) - len(missing) + sum((direct / p.name).exists() for p in missing)
-    print(f"narratives ready: {n_ok}/{len(stories)} stories ({len(missing)} via direct URL)")
+    print(f"narratives: {n_ok}/{len(stories)} stories ({len(missing)} via direct URL)")
+    if n_ok < len(stories):
+        raise SystemExit(f"narratives: {len(stories) - n_ok} of {len(stories)} stories missing (listed above)")
     return corpus_dir
 
 
@@ -377,15 +408,20 @@ def download_zenodo(files: dict[str, tuple[str, str, int]], key: str, dest_dir: 
         try:
             if have < size:
                 req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
-                with urllib.request.urlopen(req) as r:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                     mode = "ab" if have and r.status == 206 else "wb"
                     with tmp.open(mode) as f:
                         shutil.copyfileobj(r, f, length=1 << 20)
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
-            print(f"  {key}: {exc}", flush=True)
+        except TRANSFER_ERRORS as exc:
+            print(f"  {key}: {exc!r}", flush=True)
             time.sleep(min(60, 5 * 2 ** i))
             continue
-        if tmp.stat().st_size == size and md5(tmp) == digest:
+        got = tmp.stat().st_size if tmp.exists() else 0
+        if got < size:  # the server closed the connection early: resume from here
+            print(f"  {key}: connection closed at {got / 1e9:.2f} GB, resuming", flush=True)
+            time.sleep(min(60, 5 * 2 ** i))
+            continue
+        if got == size and md5(tmp) == digest:
             tmp.rename(dest)
             return dest
         print(f"  {key}: size/md5 mismatch, restarting from zero", flush=True)
@@ -428,7 +464,12 @@ def fetch_clotho(scratch_root: Path, splits: tuple[str, ...] = CLOTHO_DEFAULT_SP
         archive = download_zenodo(files, f"clotho_audio_{split}.7z", corpus_dir)
         kept.append(archive)
         _un7z(archive, corpus_dir)
-    write_manifest(corpus_dir, kept)
+    # keep the entries of splits an earlier run fetched (a one-split run must not drop them),
+    # with their recorded digests: a file damaged since then must not be vouched for anew
+    mine = {p.relative_to(corpus_dir).as_posix() for p in kept}
+    carried = {rel: digest for digest, rel in _manifest_entries(corpus_dir)
+               if rel not in mine and (corpus_dir / rel).is_file()}
+    write_manifest(corpus_dir, kept, carried)
     print(f"clotho ready: {', '.join(splits)} under {corpus_dir}")
     return corpus_dir
 

@@ -1,10 +1,13 @@
 """Offline checks on scripts/fitcorpus/extract.py's aggregate step (no extractors run)."""
 
 import argparse
+import csv
 import importlib.util
 import sys
 import types
 from pathlib import Path
+
+import pytest
 
 _SPEC = importlib.util.spec_from_file_location(
     "fitcorpus_extract", Path(__file__).parents[1] / "scripts" / "fitcorpus" / "extract.py")
@@ -662,3 +665,261 @@ def test_plan_counts_no_attached_cells_by_default(monkeypatch, capsys, tmp_path)
     assert extract.cmd_plan(_attached_args()) == 0
     row = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("c/image"))
     assert row.split()[3:5] == ["1", "1"]  # 1 model, 1 cell
+
+
+# ---- verify and batch done-marking -----------------------------------------------------------
+
+def _verify_root(tmp_path, monkeypatch):
+    durable = tmp_path / "durable"
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    return durable
+
+
+def test_verify_checks_sidecars_of_nested_unit_dirs(tmp_path, monkeypatch, capsys):
+    durable = _verify_root(tmp_path, monkeypatch)
+    meta = durable / "c" / "features" / "video" / "u0" / "clip.meta.json"  # a unit dir one level down
+    meta.parent.mkdir(parents=True)
+    meta.write_text('{"extractor": "viz2psy", "models": {"not_a_battery_model": {}}}')
+    assert extract.cmd_verify(argparse.Namespace()) == 1
+    assert "1 sidecars checked against battery pins, 1 with violations" in capsys.readouterr().out
+
+
+def test_verify_reports_an_unreadable_sidecar(tmp_path, monkeypatch, capsys):
+    durable = _verify_root(tmp_path, monkeypatch)
+    meta = durable / "c" / "features" / "u0" / "clip.meta.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text("{")  # a torn write
+    assert extract.cmd_verify(argparse.Namespace()) == 1
+    out = capsys.readouterr().out
+    assert "unreadable" in out and "1 with violations" in out
+
+
+def test_a_crashed_batch_does_not_vouch_for_sidecars_left_by_an_earlier_run(tmp_path, monkeypatch, capsys):
+    _per_item_corpus(tmp_path, monkeypatch)
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy())
+    assert extract.cmd_run(_run_args(model="loudness")) == 0
+    # --redo: the call dies before writing anything; the old sidecars are still on disk
+    monkeypatch.setattr(extract.subprocess, "run", lambda cmd, **k: types.SimpleNamespace(returncode=1))
+    assert extract.cmd_run(_run_args(model="loudness", redo=True)) == 1
+    assert "0/3 done, rc=1" in capsys.readouterr().out
+
+
+def test_a_clean_exit_that_rewrote_nothing_is_not_done_under_redo(tmp_path, monkeypatch):
+    _per_item_corpus(tmp_path, monkeypatch)
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy())
+    assert extract.cmd_run(_run_args(model="loudness")) == 0
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy(fail={("loudness", "ext-fma-x-1")}))
+    assert extract.cmd_run(_run_args(model="loudness", redo=True)) == 1
+
+
+def _packed_cells(tmp_path, monkeypatch):
+    """The per-item fixture read as packed (one call per cell); returns its loudness sidecars."""
+    durable = _per_item_corpus(tmp_path, monkeypatch)
+    (durable / "fma" / "inputs" / "layout.json").unlink()
+    extract._per_item_layout.cache.clear()
+    return [extract.sidecar_for(extract.stem_for(s, u, m)) for s, u, m in extract._filtered(_run_args(model="loudness"))]
+
+
+def test_a_torn_sidecar_from_a_single_cell_counts_one_failure(tmp_path, monkeypatch, capsys):
+    metas = _packed_cells(tmp_path, monkeypatch)
+
+    def torn(cmd, **kw):
+        for meta in metas:
+            meta.parent.mkdir(parents=True, exist_ok=True)
+            meta.write_text("{")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(extract.subprocess, "run", torn)
+    assert extract.cmd_run(_run_args(model="loudness")) == 1
+    assert "unreadable sidecar" in capsys.readouterr().out
+
+
+def test_a_single_cell_that_exits_clean_without_rewriting_is_not_done_under_redo(tmp_path, monkeypatch, capsys):
+    metas = _packed_cells(tmp_path, monkeypatch)
+    for meta in metas:  # an earlier run's sidecars
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text("{}")
+    monkeypatch.setattr(extract.subprocess, "run", lambda cmd, **k: types.SimpleNamespace(returncode=0))
+    assert extract.cmd_run(_run_args(model="loudness", redo=True)) == 1
+    assert "Done: 0 extracted, 3 failed" in capsys.readouterr().out
+
+
+def test_batch_manifests_are_named_by_their_first_and_last_unit(tmp_path, monkeypatch):
+    durable = _per_item_corpus(tmp_path, monkeypatch, n=4)
+    fake = _FakeAud2psy()
+    monkeypatch.setattr(extract.subprocess, "run", fake)
+    assert extract.cmd_run(_run_args(model="loudness", batch_items=3)) == 0
+    names = sorted(p.name for p in (durable / "fma" / "inputs" / "_batch").iterdir())
+    assert [n.rsplit("_", 1)[0] for n in names] == ["audio_loudness_x-0_x-2", "audio_loudness_x-3_x-3"]
+    fake.calls.clear()
+    assert extract.cmd_run(_run_args(model="loudness", batch_items=3, redo=True)) == 0
+    assert sorted(p.name for p in (durable / "fma" / "inputs" / "_batch").iterdir()) == names  # same rows, same name
+
+
+def test_batches_with_the_same_ends_but_other_rows_get_their_own_manifest(tmp_path, monkeypatch):
+    durable = _per_item_corpus(tmp_path, monkeypatch, n=3)
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy())
+    wav = tmp_path / "scratch" / "fma" / "items" / "x-1.wav"
+    wav.rename(wav.with_suffix(".gone"))  # one task sees x-1's input missing: its batch is x-0, x-2
+    extract.cmd_run(_run_args(model="loudness"))
+    wav.with_suffix(".gone").rename(wav)
+    extract.cmd_run(_run_args(model="loudness", redo=True))  # another sees x-0, x-1, x-2
+    assert len(list((durable / "fma" / "inputs" / "_batch").iterdir())) == 2
+
+
+# ---- transcript inputs built lazily by `run` -------------------------------------------------
+
+def _transcript_cell(tmp_path, monkeypatch, corpus):
+    durable = tmp_path / "durable"
+    unit_dir = durable / corpus / "features" / "u0"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "transcribe_transcript.csv").write_text(
+        "stimulus_id,transcribe_text,onset,offset\nx,asr words,0.0,1.0\n")
+    dst = durable / corpus / "inputs" / "u0_transcript.csv"
+    unit = extract.Unit(id="u0", out_dir=unit_dir, inputs=[str(dst)])
+    src = extract.Source(corpus, "transcript", "word2psy", "transcript_", ["minilm"], "synthetic", lambda: [unit])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable, pass_=lambda: None), raising=False)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "gpu_names", lambda: [])
+    monkeypatch.setattr(extract.subprocess, "run", lambda cmd, **k: types.SimpleNamespace(returncode=1))
+    return dst
+
+
+def test_run_never_substitutes_asr_for_a_missing_curated_transcript(tmp_path, monkeypatch, capsys):
+    dst = _transcript_cell(tmp_path, monkeypatch, "librispeech")
+    assert extract.cmd_run(_run_args(corpus="librispeech", source="transcript")) == 1
+    assert not dst.exists()
+    assert "SKIP: input missing" in capsys.readouterr().out
+
+
+def test_run_redo_rebuilds_a_whisper_transcript_input(tmp_path, monkeypatch):
+    dst = _transcript_cell(tmp_path, monkeypatch, "narratives")
+    dst.parent.mkdir(parents=True)
+    dst.write_text("stimulus_id,text,onset,offset\nx,stale words,0.0,1.0\n")
+    extract.cmd_run(_run_args(corpus="narratives", source="transcript", redo=True))
+    assert "asr words" in dst.read_text()
+
+
+# ---- carry --unkeyed link: resumable and safe across array tasks ---------------------------
+
+def _unkeyed_roots(tmp_path):
+    old, new = tmp_path / "old" / "c", tmp_path / "new" / "c"
+    for name in ("a.csv", "b.csv"):
+        p = old / "features" / "frames" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(name)
+    (new / "features").mkdir(parents=True)
+    return old, new
+
+
+def test_unkeyed_link_finishes_a_partly_linked_directory(tmp_path):
+    old, new = _unkeyed_roots(tmp_path)
+    (new / "features" / "frames").mkdir()
+    os_link = __import__("os").link
+    os_link(old / "features" / "frames" / "a.csv", new / "features" / "frames" / "a.csv")  # interrupted here
+    loose = extract._unkeyed(old, new, set())
+    assert [s.name for s, _ in loose] == ["frames"]
+    assert sum(extract._link_tree(s, d) for s, d in loose) == 1
+    assert (new / "features" / "frames" / "b.csv").read_text() == "b.csv"
+    assert extract._unkeyed(old, new, set()) == []
+
+
+def test_unkeyed_link_tolerates_another_task_linking_first(tmp_path):
+    old, new = _unkeyed_roots(tmp_path)
+    loose = extract._unkeyed(old, new, set())
+    for s, d in loose:  # a concurrent task got there between listing and linking
+        extract._link_tree(s, d)
+    assert sum(extract._link_tree(s, d) for s, d in loose) == 0
+
+
+def test_unkeyed_link_warns_when_a_different_file_holds_the_name(tmp_path, capsys):
+    old, new = _unkeyed_roots(tmp_path)
+    dst = new / "features" / "frames" / "a.csv"
+    dst.parent.mkdir()
+    dst.write_text("written by the new root itself")
+    assert extract._link_one(old / "features" / "frames" / "a.csv", dst) == 0
+    assert dst.read_text() == "written by the new root itself"  # never overwritten
+    assert "not the packed root's file" in capsys.readouterr().err
+
+
+# ---- unit selection flags agree across verbs -------------------------------------------------
+
+def test_aggregate_refuses_a_unit_slice(tmp_path, monkeypatch):
+    _one_source(monkeypatch, ["clip"])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path), raising=False)
+    args = _attached_args(unit_slice="0:1", allow_partial=True, dry_run=True, redo=False, fail_fast=False)
+    with pytest.raises(SystemExit, match="per corpus/source"):
+        extract.cmd_aggregate(args)
+
+
+def test_a_negative_unit_index_is_refused_by_plan_and_run_alike(tmp_path, monkeypatch):
+    _one_source(monkeypatch, ["clip"])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path, pass_=lambda: None), raising=False)
+    monkeypatch.setattr(extract, "is_done", lambda *a: False)
+    with pytest.raises(SystemExit, match="--unit-index"):
+        extract._filtered(_attached_args(unit_index=-1))
+    with pytest.raises(SystemExit, match="--unit-index"):
+        extract.cmd_plan(_attached_args(unit_index=-1))
+    assert extract._filtered(_attached_args(unit_index=5)) == []  # past the end: nothing, in both
+    assert extract.cmd_plan(_attached_args(unit_index=5)) == 0
+
+
+def test_carry_parses_its_unit_slice_like_the_other_verbs(tmp_path, monkeypatch):
+    durable, old = tmp_path / "new", tmp_path / "old" / "c"
+    (old / "features").mkdir(parents=True)
+    inputs = durable / "c" / "inputs"
+    inputs.mkdir(parents=True)
+    (inputs / "layout.json").write_text(f'{{"restaged_from": "{old}"}}')
+    (inputs / "recording_map.csv").write_text("new_unit,old_unit\n")
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    args = argparse.Namespace(corpus="c", unit_slice="3", force=False, dry_run=True, unkeyed="report")
+    with pytest.raises(SystemExit, match="START:END"):
+        extract.cmd_carry(args)
+
+
+def test_an_interrupted_caption_shard_is_rewritten_by_the_next_inputs_run(tmp_path, monkeypatch):
+    import pandas as pd
+
+    durable = tmp_path / "durable"
+    inputs = durable / "clotho" / "inputs"
+    inputs.mkdir(parents=True)
+    pd.DataFrame({"stimulus_id": ["ext-clotho-a", "ext-clotho-b"], "caption_type": ["audio"] * 2,
+                  "caption": ["a dog barks", "rain falls"]}).to_csv(inputs / "captions.csv", index=False)
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    for name in ("_video_units", "_staged_units"):
+        monkeypatch.setattr(extract, name, lambda corpus: [])
+    monkeypatch.setattr(extract, "_ensure_ava_ids", lambda force=False: 0)
+    real = pd.DataFrame.to_csv
+
+    def dies(self, path, **kw):
+        Path(path).write_text("stimulus_id,caption\n")  # header only, then the job is killed
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", dies)
+    with pytest.raises(KeyboardInterrupt):
+        extract.cmd_inputs(argparse.Namespace(force=False))
+    monkeypatch.setattr(pd.DataFrame, "to_csv", real)
+    extract.cmd_inputs(argparse.Namespace(force=False))
+    assert len(pd.read_csv(inputs / "captions" / "audio-000.csv")) == 2
+
+
+def test_an_interrupted_ava_ids_table_is_rewritten_by_the_next_run(tmp_path, monkeypatch):
+    durable = tmp_path / "durable"
+    (durable / "ava" / "inputs").mkdir(parents=True)
+    media = [(f"yid{i}", tmp_path / f"yid{i}.mp4", tmp_path / f"yid{i}.wav") for i in range(3)]
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    monkeypatch.setattr(extract, "_ava_media", lambda: media)
+    monkeypatch.setattr(extract, "_video_start_s", lambda path: 0.0)
+    real = csv.DictWriter.writerows
+
+    def dies(self, rows):
+        self.writerow(next(iter(rows)))  # one row lands, then the job is killed
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(csv.DictWriter, "writerows", dies)
+    with pytest.raises(KeyboardInterrupt):
+        extract._ensure_ava_ids()
+    monkeypatch.setattr(csv.DictWriter, "writerows", real)
+    assert extract._ensure_ava_ids() == 3
+    with open(durable / "ava" / "inputs" / "ids.csv", newline="") as f:
+        assert len(list(csv.DictReader(f))) == 3

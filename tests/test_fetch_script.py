@@ -1,7 +1,10 @@
 """Offline checks on scripts/fitcorpus/fetch.py helpers (no network)."""
 
 import hashlib
+import http.client
 import importlib.util
+import io
+import ssl
 import zipfile
 from pathlib import Path
 
@@ -115,3 +118,143 @@ class TestBlender:
         monkeypatch.setattr(fetch, "BLENDER_FILMS", {"sintel": (url, 999, how)})
         with pytest.raises(SystemExit, match="expected 999"):
             fetch.fetch_blender(tmp_path / "media")
+
+
+# ---- interrupted and truncated transfers --------------------------------------------------------
+
+class _Resp(io.BytesIO):
+    """A urlopen response: ``data`` served, ``length`` announced, ``status`` returned."""
+
+    def __init__(self, data: bytes, status: int = 200, length: int | None = None):
+        super().__init__(data)
+        self.status = status
+        self.headers = {} if length is None else {"Content-Length": str(length)}
+
+
+def _zenodo_server(monkeypatch, body: bytes, cut: int | None = None, fail_first: Exception | None = None):
+    """Fake urlopen for one record file. ``cut``: a request without Range closes cleanly after that
+    many bytes; ``fail_first``: the first request raises it. Records (Range header, timeout) per call."""
+    calls = []
+
+    def urlopen(req, timeout=None):
+        rng = req.get_header("Range") if hasattr(req, "get_header") else None
+        calls.append((rng, timeout))
+        if fail_first is not None and len(calls) == 1:
+            raise fail_first
+        if rng:
+            start = int(rng.split("=")[1].rstrip("-"))
+            return _Resp(body[start:], status=206)
+        return _Resp(body[:cut] if cut else body)
+
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fetch.time, "sleep", lambda s: None)
+    return calls
+
+
+def _files(body: bytes, key: str = "audio.7z") -> dict:
+    return {key: ("https://example.invalid/" + key, hashlib.md5(body).hexdigest(), len(body))}
+
+
+class TestTransfers:
+    body = b"0123456789" * 10
+
+    def test_a_clean_short_read_resumes_with_a_range_request(self, tmp_path, monkeypatch):
+        calls = _zenodo_server(monkeypatch, self.body, cut=40)
+        got = fetch.download_zenodo(_files(self.body), "audio.7z", tmp_path, attempts=2)
+        assert got.read_bytes() == self.body
+        assert [rng for rng, _ in calls] == [None, "bytes=40-"]
+
+    @pytest.mark.parametrize("exc", [http.client.IncompleteRead(b"012"), ssl.SSLError("record layer failure")])
+    def test_transport_errors_are_retried(self, tmp_path, monkeypatch, exc):
+        _zenodo_server(monkeypatch, self.body, fail_first=exc)
+        got = fetch.download_zenodo(_files(self.body), "audio.7z", tmp_path, attempts=2)
+        assert got.read_bytes() == self.body
+
+    def test_requests_carry_a_timeout(self, tmp_path, monkeypatch):
+        calls = _zenodo_server(monkeypatch, self.body)
+        fetch.download_zenodo(_files(self.body), "audio.7z", tmp_path, attempts=1)
+        fetch.download("https://example.invalid/x.zip", tmp_path / "x.zip")
+        assert all(t for _, t in calls)
+
+    def test_download_refuses_a_body_shorter_than_its_content_length(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(fetch.urllib.request, "urlopen",
+                            lambda url, timeout=None: _Resp(self.body[:40], length=len(self.body)))
+        with pytest.raises(SystemExit, match="40 of 100 bytes"):
+            fetch.download("https://example.invalid/x.zip", tmp_path / "x.zip")
+        assert not (tmp_path / "x.zip").exists()
+
+    def test_an_interrupted_unzip_is_completed_on_rerun(self, tmp_path, monkeypatch):
+        z = tmp_path / "ok.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("clips/a.mp4", self.body)
+        dest = tmp_path / "dest"
+        real = fetch.shutil.copyfileobj
+
+        def dies(src, dst, *a, **k):
+            dst.write(src.read(10))
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(fetch.shutil, "copyfileobj", dies)
+        with pytest.raises(KeyboardInterrupt):
+            fetch._unzip(z, dest)
+        monkeypatch.setattr(fetch.shutil, "copyfileobj", real)
+        fetch._unzip(z, dest)
+        assert (dest / "clips" / "a.mp4").read_bytes() == self.body
+
+
+# ---- manifests -------------------------------------------------------------------------------
+
+def _clotho_record(tmp_path, monkeypatch):
+    """A fake Zenodo record holding both Clotho splits; returns the scratch root to fetch into."""
+    src = tmp_path / "src"
+    src.mkdir()
+    files = {}
+    for key in ["LICENSE", *(f"clotho_{kind}_{s}.{ext}" for s in ("development", "evaluation")
+                             for kind, ext in (("captions", "csv"), ("metadata", "csv"), ("audio", "7z")))]:
+        (src / key).write_bytes(key.encode())
+        files.update(_record(src / key))
+    monkeypatch.setattr(fetch, "zenodo_files", lambda record: files)
+    monkeypatch.setattr(fetch, "_un7z", lambda archive, dest: (dest / archive.stem.split("_")[-1]).mkdir())
+    return tmp_path / "scratch"
+
+
+class TestManifest:
+    def test_an_empty_manifest_vouches_for_nothing(self, tmp_path):
+        (tmp_path / fetch.MANIFEST).write_text("")
+        assert not fetch.manifest_ok(tmp_path)
+
+    def test_blank_lines_are_ignored(self, tmp_path):
+        (tmp_path / "a.txt").write_text("a")
+        fetch.write_manifest(tmp_path, [tmp_path / "a.txt"])
+        with open(tmp_path / fetch.MANIFEST, "a") as f:
+            f.write("\n\n")
+        assert fetch.manifest_ok(tmp_path)
+
+    def test_a_one_split_clotho_run_keeps_the_other_splits_entries(self, tmp_path, monkeypatch):
+        scratch = _clotho_record(tmp_path, monkeypatch)
+        fetch.fetch_clotho(scratch, ("development",))
+        fetch.fetch_clotho(scratch, ("evaluation",))
+        listed = (scratch / "clotho" / fetch.MANIFEST).read_text()
+        assert "clotho_audio_development.7z" in listed and "clotho_audio_evaluation.7z" in listed
+        assert fetch.manifest_ok(scratch / "clotho")
+
+    def test_an_earlier_splits_entry_keeps_the_digest_it_was_fetched_with(self, tmp_path, monkeypatch):
+        scratch = _clotho_record(tmp_path, monkeypatch)
+        fetch.fetch_clotho(scratch, ("development",))
+        (scratch / "clotho" / "clotho_audio_development.7z").write_bytes(b"corrupted after the fetch")
+        fetch.fetch_clotho(scratch, ("evaluation",))
+        assert not fetch.manifest_ok(scratch / "clotho")  # the new run must not re-vouch for it
+
+
+# ---- narratives: stories the annex cannot serve ---------------------------------------------
+
+def test_narratives_reports_stories_it_could_not_fetch(tmp_path, monkeypatch, capsys):
+    stim = tmp_path / "narratives" / "ds002345" / "stimuli"
+    stim.mkdir(parents=True)
+    (stim / "story_audio.wav").symlink_to(tmp_path / "annex" / "missing-object")  # content not present
+    monkeypatch.setattr(fetch.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(fetch.subprocess, "run",
+                        lambda cmd, **k: __import__("types").SimpleNamespace(returncode=0, stdout=""))
+    with pytest.raises(SystemExit, match="1 of 1 stories missing"):
+        fetch.fetch_narratives(tmp_path)
+    assert "story_audio.wav: no URL recorded" in capsys.readouterr().out
