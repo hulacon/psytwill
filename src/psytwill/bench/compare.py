@@ -66,6 +66,30 @@ def check_params(task: str, pa: dict, pb: dict) -> None:
                          + "; ".join(f"{k}: {pa.get(k)!r} vs {pb.get(k)!r}" for k in bad))
 
 
+def _view_keys(side: dict) -> set:
+    from psytwill.views import view_record_key
+
+    return {view_record_key(r) for r in (side.get("view") or {}).values()}
+
+
+def check_views(a: dict, b: dict, *, allow: bool = False) -> dict:
+    """Two runs read through different metric views are not one comparison (rule 4.3).
+
+    Both sidecars must carry a view for this to bite: a raw extractor arm (a
+    reference such as E) declares none, and that pairing is recorded, not
+    refused. ``allow`` compares different views on purpose (a view sweep).
+    """
+    ka, kb = _view_keys(a), _view_keys(b)
+    rec = {"a": a.get("view") or {}, "b": b.get("view") or {}, "same": ka == kb,
+           "checked": bool(ka and kb), "allowed_different": False}
+    if ka and kb and ka != kb:
+        if not allow:
+            raise BenchError("the two runs read different metric views (alpha, g, k' or fit differ); pass "
+                             "--views-differ to compare them on purpose")
+        rec["allowed_different"] = True
+    return rec
+
+
 def _joined(a: pd.DataFrame, b: pd.DataFrame, key: Sequence[str], cols: Sequence[str]) -> pd.DataFrame:
     for name, d in (("a", a), ("b", b)):
         if d.duplicated(list(key)).any():

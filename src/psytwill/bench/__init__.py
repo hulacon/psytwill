@@ -27,4 +27,6 @@ sides share one trained space, e.g. EBind image vs EBind text) and a
 items only), which is the mode that is comparable across models.
 """
 
-BENCH_SCHEMA_VERSION = "0.1"
+#: 0.2: sidecars carry `view` ({input: metric view record}, psytwill-space 0.3.0
+#: rule 9.5); `compare` refuses two runs read through different views unless told.
+BENCH_SCHEMA_VERSION = "0.2"

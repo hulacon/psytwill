@@ -407,7 +407,9 @@ def _run_select(args) -> None:
     for k in ("query_model", "model", "tag"):
         if k in params:
             params[k] = "B2"
-    side = write_run(args.output, task, args.tag, items, summary, params=params, inputs=args.runs)
+    member_views = {k: v for sd in sides.values() for k, v in (sd.get("view") or {}).items()}
+    side = write_run(args.output, task, args.tag, items, summary, params=params, inputs=args.runs,
+                     view=member_views)
     print(f"psytwill bench select [{task}, B2 by {args.statistic}]: {len(summary['candidates'])} candidates; chose "
           + ", ".join(f"fold {p['fold']} {p['member']}" for p in summary["folds"]))
     if summary["not_candidates_incomplete"]:
@@ -451,6 +453,7 @@ def _run_compare(args) -> None:
     if sides[1]["task"] != task:
         raise BenchError(f"cannot compare a {task} run with a {sides[1]['task']} run")
     C.check_params(task, sides[0]["params"], sides[1]["params"])
+    views = C.check_views(sides[0], sides[1], allow=args.views_differ)
     items = [pd.read_csv(Path(p).parent / s["items_file"]) for p, s in zip((args.a, args.b), sides)]
     if task == "retrieval":
         within = bool(sides[0]["params"].get("within_stimulus"))
@@ -482,9 +485,10 @@ def _run_compare(args) -> None:
         joined, summary = C.compare_congruence(*items, outcomes, n_boot=args.n_boot, seed=args.seed)
         stats = outcomes
     summary |= {"task": task, "a": {"tag": sides[0]["tag"], "sidecar": str(Path(args.a).resolve())},
-                "b": {"tag": sides[1]["tag"], "sidecar": str(Path(args.b).resolve())}}
+                "b": {"tag": sides[1]["tag"], "sidecar": str(Path(args.b).resolve())}, "views": views}
     params = {k: v for k, v in vars(args).items() if k != "func"}
-    side = write_run(args.output, f"compare_{task}", args.tag, joined, summary, params=params, inputs=[args.a, args.b])
+    side = write_run(args.output, f"compare_{task}", args.tag, joined, summary, params=params, inputs=[args.a, args.b],
+                     view={})
     print(f"psytwill bench compare [{task}]: {sides[0]['tag']} - {sides[1]['tag']} on {summary['n_items']} items "
           f"(CI unit: {summary['ci_unit']})")
     print(f"  {side}")
@@ -676,4 +680,7 @@ def register(sub) -> None:
     k.add_argument("--tag", required=True, help="run name in the output filenames, e.g. pspace_v-vs-pca")
     k.add_argument("--seed", type=int, default=0)
     k.add_argument("--n-boot", type=int, default=2000)
+    k.add_argument("--views-differ", action="store_true",
+                   help="compare two runs read through different metric views on purpose (a view sweep); "
+                        "both views are recorded")
     k.set_defaults(func=_run_compare)
