@@ -1578,18 +1578,24 @@ def variance_kept_cells(ho: _HeldOut, k: int, members: Sequence[str], present: d
     return out
 
 
+#: rule 6.4: the target map is fitted only with this many placed training rows per parameter
+#: (DECIDED 2026-11-29, Ben; the membership prereg's [pass] rows_per_param)
+TARGET_ROWS_PER_PARAM = 10.0
 #: rule 6.4's read of a member outside the block (DECIDED 2026-11-28, Ben)
 TARGET_ESTIMATOR = ("ols_member_scale: an unpenalised least-squares map (with intercept) from the block's scores "
                     "at k to the target's whitened coordinates, fit on each train fold where the target is present "
                     "and the row placed; scored on every held-out row where the target is present as "
                     "1 - ||T - Y||^2 / ||T||^2 at the target's own scale (alpha 0), T centred on the train-fold "
-                    "mean, an unplaced row predicted by the training mean (psytwill-space 0.3.0 rule 6.4)")
+                    "mean, an unplaced row predicted by the target's training mean; the map needs >= "
+                    "rows_per_param_floor placed training rows per parameter, else the fold is too_few_rows "
+                    "(psytwill-space 0.3.0 rule 6.4)")
 
 
 def target_variance_kept_cells(bm: BlockMap, whiteners: dict[str, "SpaceWhitener"], aligned: dict[str, SpaceMatrix],
                                targets: Sequence[str], train: np.ndarray, test: np.ndarray,
                                present: dict[str, np.ndarray], k: int, corpora: np.ndarray | None = None, *,
                                low_variance: float = LOW_VARIANCE_RATIO, min_rows: int = MIN_CELL_ROWS,
+                               rows_per_param: float = TARGET_ROWS_PER_PARAM,
                                placed_out: dict | None = None) -> list[dict]:
     """Rule 6.4 on one fold: how much of each outside target the block recovers at ``k``.
 
@@ -1604,9 +1610,12 @@ def target_variance_kept_cells(bm: BlockMap, whiteners: dict[str, "SpaceWhitener
     placement works, which biases it upward wherever a gated member sits in
     the block. The cells are those of :func:`variance_kept_cells`, at the
     target's own scale: pooled and per corpus, with rule 5.2's
-    ``low_variance`` and ``min_rows`` statuses. A fold with too few placed
-    training rows (<= k + 1) scores every cell ``too_few_rows``.
-    ``placed_out`` ({target: [placed, scored]}) receives the pooled counts.
+    ``low_variance`` and ``min_rows`` statuses. The map is fitted only when
+    its placed training rows are >= ``rows_per_param`` x (k + 1) (DECIDED
+    2026-11-29, Ben: an unpenalised map overfits a thinly present target and
+    understates its coverage). Otherwise every cell of the fold is
+    ``too_few_rows``. ``placed_out`` ({target: [placed, scored, map training
+    rows]}) receives the counts.
     """
     k = int(k)
     S_tr = bm.scores(aligned, rows=train, k=k)
@@ -1626,12 +1635,16 @@ def target_variance_kept_cells(bm: BlockMap, whiteners: dict[str, "SpaceWhitener
         placed_te = ok_te[rows_te]
         T = w.transform(np.asarray(aligned[t].X, dtype=float)[test][rows_te]) * own
         if placed_out is not None:
-            placed_out[t] = [int(placed_te.sum()), int(rows_te.size)]
-        if int(tr.sum()) > k + 1:
-            Ttr = w.transform(np.asarray(aligned[t].X, dtype=float)[train][tr])
+            placed_out[t] = [int(placed_te.sum()), int(rows_te.size), int(tr.sum())]
+        if int(tr.sum()) >= rows_per_param * (k + 1):
+            Xt = np.asarray(aligned[t].X, dtype=float)[train]
+            Ttr = w.transform(Xt[tr])
             Xtr = np.column_stack([np.ones(int(tr.sum())), S_tr[tr]])
             B = np.linalg.lstsq(Xtr, Ttr, rcond=None)[0]
-            Y = np.tile(Ttr.mean(axis=0) * own, (rows_te.size, 1))
+            # "recovers nothing" = the target's mean over every training row it is present on,
+            # placed or not (the placed rows' mean is biased wherever placement follows a gate)
+            mean_all = w.transform(Xt[present[t][train]]).mean(axis=0)
+            Y = np.tile(mean_all * own, (rows_te.size, 1))
             pr = rows_te[placed_te]
             Y[placed_te] = (np.column_stack([np.ones(pr.size), S_te[pr]]) @ B) * own
         else:
@@ -1830,6 +1843,7 @@ def fit_block(
     member_gates: dict[str, Sequence[str]] | None = None,
     placement_cond_max: float | None = None,
     cap_fixed_k: bool = False,
+    target_rows_per_param: float = TARGET_ROWS_PER_PARAM,
 ) -> BlockFit:
     """Fit one private block; see the module docstring for the pipeline.
 
@@ -2263,6 +2277,7 @@ def fit_block(
                 cells = target_variance_kept_cells(fm, target_whiteners[fi], aligned, targets, train, test,
                                                    present, k_t, None if corp is None else corp[test],
                                                    low_variance=low_variance, min_rows=min_cell_rows,
+                                                   rows_per_param=target_rows_per_param,
                                                    placed_out=placed_fold)
                 for t, pc in placed_fold.items():
                     target_placed.setdefault(t, []).append(pc)
@@ -2529,9 +2544,11 @@ def fit_block(
             "k": rows_t[0]["k"] if rows_t else None,
             # rule 6.4 scores every held-out row where the target is present; an
             # unplaced one recovers nothing (DECIDED 2026-11-29)
-            "placed_per_fold": [p for p, _ in target_placed.get(t, [])],
-            "scored_per_fold": [n for _, n in target_placed.get(t, [])],
-            "placed_share": (sum(p for p, _ in target_placed[t]) / max(1, sum(n for _, n in target_placed[t]))
+            "placed_per_fold": [c[0] for c in target_placed.get(t, [])],
+            "scored_per_fold": [c[1] for c in target_placed.get(t, [])],
+            "map_train_rows_per_fold": [c[2] for c in target_placed.get(t, [])],
+            "rows_per_param_floor": target_rows_per_param,
+            "placed_share": (sum(c[0] for c in target_placed[t]) / max(1, sum(c[1] for c in target_placed[t]))
                              if target_placed.get(t) else None),
             **summ,
         }

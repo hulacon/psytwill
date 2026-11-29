@@ -224,8 +224,23 @@ class TestWalk:
         assert sum(t_top["scored_per_fold"]) == sum(t_low["scored_per_fold"]) == N
         assert t_top["placed_share"] == pytest.approx(1 / 3, abs=0.02) and t_low["placed_share"] == 1.0
         assert t_low["covered"] is True and t_low["var_kept_worst"] > 0.95
-        # two thirds of c's rows recover nothing at the top k
-        assert t_top["covered"] is False and t_top["var_kept_worst"] < 0.5
+        # two thirds of c's rows recover nothing at the top k: about a third of c's variance is kept, not a
+        # negative value (the unplaced rows predict c's mean over every present training row, 11-29 fix)
+        assert t_top["covered"] is False and 0.2 < t_top["var_kept_worst"] < 0.5
+
+    def test_thin_target_below_the_rows_per_parameter_floor_is_unscoreable(self, spaces):
+        sp = dict(spaces)
+        X = sp["c"].X.copy()
+        X[60:] = np.nan  # c present on 60 rows: ~40 training rows per fold
+        sp["c"] = SpaceMatrix(name="c", labels=sp["c"].labels, X=X, features=sp["c"].features)
+        nulls = {"a": None, "b": None, "c": {f: {"means": "undefined", "when": "gate"} for f in sp["c"].features}}
+        kw = dict(block="T", targets=["c"], target_rows="block", nulls=nulls, n_splits=3)
+        thin = fit_block(sp, ["a", "b"], fixed_k=8, **kw)  # 40 < 10 x 9
+        t = thin.manifest["per_target"]["c"]
+        assert t["covered"] is None and t["var_kept_worst"] is None and t["rows_per_param_floor"] == 10
+        assert all(n < 90 for n in t["map_train_rows_per_fold"])
+        ok = fit_block(sp, ["a", "b"], fixed_k=8, target_rows_per_param=4, **kw)  # 40 >= 4 x 9
+        assert ok.manifest["per_target"]["c"]["covered"] is not None
 
     def test_fixed_k_above_rank_is_capped_only_when_asked(self, spaces):
         with pytest.raises(SpaceError, match="exceeds"):

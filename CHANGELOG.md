@@ -16,8 +16,12 @@ Minor: the membership pass (psytwill-space 0.3.0 rules 6.1–6.10). Space schema
   fit per train fold where the target is present. It is scored on every
   held-out row where the target is present, at the target's own scale,
   pooled and per corpus, with rule 5.2's cell statuses. A row the block
-  can't place at k recovers nothing: it is predicted by the training mean,
-  and `placed_share` records how many rows were placed. `per_target[t]` carries the variance-kept summary, `covered`
+  can't place at k recovers nothing: it is predicted by the target's mean
+  over every training row it is present on, and `placed_share` records how
+  many rows were placed. The map is fitted only with ≥ 10 placed training
+  rows per parameter (`--target-rows-per-param`, the prereg's [pass]
+  `rows_per_param`). A thinner fold is `too_few_rows`, and a target with no
+  scoreable cell has `covered: null`. `per_target[t]` carries the variance-kept summary, `covered`
   (worst scored cell ≥ the floor), `k` and `estimator`. Curve rows are
   `role: target`.
 - **`space fit --drop-members`** (with `--like`) drops members without
@@ -41,6 +45,9 @@ Minor: the membership pass (psytwill-space 0.3.0 rules 6.1–6.10). Space schema
   - The prune set is checked jointly, greedily and highest coverage first,
     with one `joint__…` fit per step listed in `fits_joint.txt`. This
     follows 0.2.x's "joint, then greedy prune sets".
+  - An incumbent whose coverage is unscoreable is kept; a candidate in that
+    state is declined (`coverage_unscoreable`), because the AND rule needs
+    "not covered" shown.
   - Pruned nameable members keep an axis-glossary label.
   - Nothing is decided while an evidence file or a fit is missing; every
     missing one is named. A prereg or base changed after `plan` is refused.

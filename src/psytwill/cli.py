@@ -1029,7 +1029,9 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
               select=args.select, label_sources=rep.label_sources, absent=absent,
               target_rows=args.target_rows, criterion=args.criterion,
               var_kept_floor=VAR_KEPT_FLOOR if getattr(args, "var_kept_floor", None) is None else args.var_kept_floor,
-              attach=getattr(args, "attach", None) or (), cap_fixed_k=bool(getattr(args, "cap_k_at_rank", False)))
+              attach=getattr(args, "attach", None) or (), cap_fixed_k=bool(getattr(args, "cap_k_at_rank", False)),
+              **({"target_rows_per_param": args.target_rows_per_param}
+                 if getattr(args, "target_rows_per_param", None) is not None else {}))
     ctx = {"like": like, "windows": windows, "item_record": item_record, "rep": rep, "n_excl": n_excl,
            "partial": partial}
     return spaces, members, kw, ctx
@@ -2497,6 +2499,9 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--drop-members",
                    help="with --like: drop these members from the block without scoring them (the "
                         "nameable guard's block: the nameable rest, rule 6.5)")
+    f.add_argument("--target-rows-per-param", type=float,
+                   help="rule 6.4: an outside target's map is fitted only with this many placed training rows "
+                        "per parameter (default 10); thinner folds are too_few_rows")
     f.add_argument("--cap-k-at-rank", action="store_true",
                    help="a fixed k above the block's concatenation rank is lowered to that rank and "
                         "recorded (`fixed_k_capped`), instead of refused")

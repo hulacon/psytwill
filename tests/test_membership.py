@@ -257,3 +257,17 @@ def test_nothing_is_amended_mid_pass(world):
         decide(tmp / "pass" / "plan.json")
     with pytest.raises(SpaceError, match="another prereg"):
         plan(pre)
+
+
+def test_unscoreable_coverage_keeps_incumbents_and_declines_candidates(world):
+    tmp, base, cand_t = world
+    pre = _prereg(tmp, base, cand_t)
+    pre.write_text(pre.read_text().replace('block = "T"\n', 'block = "T"\nrows_per_param = 1000\n', 1))
+    plan(pre)
+    assert "--target-rows-per-param 1000" in (tmp / "pass" / "fits.txt").read_text()
+    _run(tmp / "pass" / "fits.txt")
+    _evidence(tmp, rescue_pass={})
+    doc = json.loads(decide(tmp / "pass" / "plan.json").read_text())
+    assert {r["reason"] for r in doc["incumbents"].values()} == {"coverage_unscoreable"}
+    assert {r["reason"] for r in doc["candidates"].values()} == {"coverage_unscoreable"}
+    assert doc["members_after"] == ["a", "b", "c", "d"] and doc["admitted"] == []

@@ -23,7 +23,11 @@ Rule 6.2's order, as :func:`decide` applies it:
    ``validity.alpha`` (.01), and it is item-level and beyond the nearest
    existing member. A candidate passes V0 when at least one column passes.
 2. **Redundancy** (6.4). An incumbent is covered when its leave-one-out fit
-   recovers >= ``covered_floor`` (.80) in the worst scored cell.
+   recovers >= ``covered_floor`` (.80) in the worst scored cell. A fit with
+   no scoreable cell (below ``rows_per_param`` placed training rows per map
+   parameter, 10) keeps the member as ``coverage_unscoreable``. A candidate
+   in that state is declined, because the AND rule needs "not covered"
+   shown.
 3. **Nameable guard** (6.5). A covered nameable incumbent stays covered only
    if its guard fit (the nameable rest alone) also recovers it at the floor.
    An incumbent with no nameable rest is protected. A nameable member pruned
@@ -73,11 +77,12 @@ MEMBERSHIP_SCHEMA_VERSION = "1.0"
 MEMBERSHIP_RULE = "psytwill-space 0.3.0 rules 6.1-6.10"
 DEFAULTS = {
     "covered_floor": 0.80,
+    "rows_per_param": 10.0,
     "validity": {"alpha": 0.01},
     "entry": {"alpha": 0.05},
     "rescue": {"available": True, "holm_alpha": 0.025, "min_subject_share": 2 / 3, "min_median_delta_r2": 0.002},
 }
-PASS_KEYS = {"name", "block", "base", "out", "covered_floor"}
+PASS_KEYS = {"name", "block", "base", "out", "covered_floor", "rows_per_param"}
 TOP_KEYS = {"pass", "nameable", "validity", "entry", "rescue", "candidate", "attached", "evidence"}
 CANDIDATE_REQUIRED = ("name", "construct", "grain", "window", "columns", "validity_reference", "gap",
                       "gates", "interpretability", "features")
@@ -112,7 +117,8 @@ def load_prereg(path: str | Path) -> dict:
         raise SpaceError(f"{p}: [pass] needs {missing}")
     if set(ps) - PASS_KEYS:
         raise SpaceError(f"{p}: unknown [pass] keys {sorted(set(ps) - PASS_KEYS)}")
-    out = {"pass": {**ps, "covered_floor": float(ps.get("covered_floor", DEFAULTS["covered_floor"]))}}
+    out = {"pass": {**ps, "covered_floor": float(ps.get("covered_floor", DEFAULTS["covered_floor"])),
+                    "rows_per_param": float(ps.get("rows_per_param", DEFAULTS["rows_per_param"]))}}
     for sec in ("validity", "entry", "rescue"):
         given = doc.get(sec) or {}
         bad = set(given) - set(DEFAULTS[sec])
@@ -182,7 +188,8 @@ def nameable_members(manifest: Mapping, members: Sequence[str], declared: Sequen
 
 
 def _fit_argv(base: str, out: str, stem: str, *, leave_out: str | None = None, drop: Sequence[str] = (),
-              targets: Sequence[str] = (), target_features: Sequence[str] = ()) -> list[str]:
+              targets: Sequence[str] = (), target_features: Sequence[str] = (),
+              rows_per_param: float = 10.0) -> list[str]:
     argv = ["space", "fit", "--like", base]
     if leave_out:
         argv += ["--leave-out", leave_out]
@@ -192,7 +199,8 @@ def _fit_argv(base: str, out: str, stem: str, *, leave_out: str | None = None, d
         argv += ["--targets", ",".join(targets)]
     if target_features:
         argv += ["--target-features", *target_features]
-    return argv + ["--target-rows", "block", "--cap-k-at-rank", "-o", out, "--stem", stem]
+    return argv + ["--target-rows", "block", "--cap-k-at-rank", "--target-rows-per-param", f"{rows_per_param:g}",
+                   "-o", out, "--stem", stem]
 
 
 def plan(prereg_path: str | Path) -> Path:
@@ -217,10 +225,11 @@ def plan(prereg_path: str | Path) -> Path:
             raise SpaceError(f"{plan_path} was planned from another prereg (sha {old['prereg']['sha256'][:12]}…): "
                              "one pass per release, nothing amended mid-pass (rule 6.1)")
     fits_dir = out / "fits"
+    rpp = float(ps["rows_per_param"])
     fits = []
     for m in members:
         fits.append({"id": f"lomo__{m}", "kind": "lomo", "member": m,
-                     "argv": _fit_argv(str(base), str(fits_dir), f"lomo__{m}", leave_out=m)})
+                     "argv": _fit_argv(str(base), str(fits_dir), f"lomo__{m}", leave_out=m, rows_per_param=rpp)})
     for m in members:
         if not nameable[m]:
             continue
@@ -229,11 +238,12 @@ def plan(prereg_path: str | Path) -> Path:
             continue  # no nameable rest: the guard protects m without a fit
         drop = [x for x in members if x != m and x not in rest]
         fits.append({"id": f"guard__{m}", "kind": "guard", "member": m, "rest": rest,
-                     "argv": _fit_argv(str(base), str(fits_dir), f"guard__{m}", leave_out=m, drop=drop)})
+                     "argv": _fit_argv(str(base), str(fits_dir), f"guard__{m}", leave_out=m, drop=drop,
+                                       rows_per_param=rpp)})
     for c in pr["candidate"]:
         fits.append({"id": f"cand__{c['name']}", "kind": "candidate", "member": c["name"],
                      "argv": _fit_argv(str(base), str(fits_dir), f"cand__{c['name']}", targets=[c["name"]],
-                                       target_features=list(c["features"]))})
+                                       target_features=list(c["features"]), rows_per_param=rpp)})
     for f in fits:
         f["manifest"] = str(fits_dir / f"{f['id']}.json")
     from psytwill import __version__
@@ -357,7 +367,8 @@ def _joint_prune(pl: Mapping, incumbents: dict, floor: float, base_sha: str, mis
         fid = _joint_id(trial)
         man = fits_dir / f"{fid}.json"
         if not man.exists():
-            needed.append(_fit_argv(pl["base"]["path"], str(fits_dir), fid, leave_out=",".join(trial)))
+            needed.append(_fit_argv(pl["base"]["path"], str(fits_dir), fid, leave_out=",".join(trial),
+                                    rows_per_param=float(pl["prereg"]["content"]["pass"]["rows_per_param"])))
             missing.append(str(man))
             break
         covs = {x: _coverage({}, str(man), x, base_sha) for x in trial}
@@ -400,6 +411,11 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
         f = fits[f"lomo__{m}"]
         lomo = _coverage(f, f["manifest"], m, base_sha)
         rec: dict[str, Any] = {"nameable": pl["nameable"][m], "evidence": {"lomo": lomo}}
+        if lomo["covered"] is None:
+            # no scoreable cell (rows-per-parameter floor, rule 6.4): no evidence of redundancy
+            rec.update(disposition="keep", reason="coverage_unscoreable")
+            incumbents[m] = rec
+            continue
         covered = lomo["covered"] is True and lomo["var_kept_worst"] is not None and lomo["var_kept_worst"] >= floor
         if not covered:
             rec.update(disposition="keep", reason="not_covered")
@@ -413,6 +429,10 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
                 continue
             guard = _coverage(g, g["manifest"], m, base_sha)
             rec["evidence"]["guard"] = guard
+            if guard["covered"] is None:
+                rec.update(disposition="keep", reason="guard_unscoreable")
+                incumbents[m] = rec
+                continue
             if not (guard["covered"] is True and guard["var_kept_worst"] >= floor):
                 rec.update(disposition="keep", reason="protected_by_nameable_guard")
                 incumbents[m] = rec
@@ -454,6 +474,9 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
         covered = cov["covered"] is True and cov["var_kept_worst"] >= floor
         if not vv["passed"]:
             rec.update(disposition="decline", reason="failed_validity")
+        elif cov["covered"] is None:
+            # the AND rule needs "not covered" shown; a thin candidate can't show it (rule 6.4 floor)
+            rec.update(disposition="decline", reason="coverage_unscoreable")
         elif covered:
             rec.update(disposition="decline", reason="covered_by_block")
         elif not gv["passed"]:
