@@ -1439,7 +1439,7 @@ def _run_space_subspaces(args: argparse.Namespace) -> None:
                               "n_units": int(len({su.unit_of(x) for x in fh.labels})), **ih})
             say(f"half {h}: {fh.manifest['n_rows']} rows; S {oh['S'].raw_dim} dims")
         ref = W[:, read_cols]
-        gate = su.reproducibility(halves, ref[np.isfinite(ref).all(axis=1)], n_random=args.n_random,
+        gate = su.reproducibility(halves, ref, n_random=args.n_random,
                                   seed=args.half_seed, msc_min=args.gate_msc, margin=args.gate_margin)
         gate.insert(2, "dim", [objs[n].dim if n in objs else 0 for n in gate["object"]])
         for n, p in zip(gate["object"], gate["passed"]):

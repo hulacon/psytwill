@@ -379,3 +379,31 @@ def test_span_overlap_reads_constant_columns_as_no_span_on_many_rows():
     rng = np.random.default_rng(1)
     const = np.tile(3.7 * rng.normal(size=8), (200_000, 1))
     assert su.span_overlap(const, rng.normal(size=(200_000, 3)))["dim_a"] == 0
+
+
+def test_the_gate_records_effective_dims_and_draws_its_baseline_on_the_compared_rows():
+    sp, _ = _planted(7)
+    halves = _halves(sp)
+    bm, W = halves[0][1], halves[0][2]
+    V = np.linalg.svd(W - W.mean(0), full_matrices=False)[2].T  # the block's 5 identified directions
+    rng = np.random.default_rng(0)
+    # 4 weight columns spanning 2 directions: compared at dimension 2, recorded as raw 4 and effective 2
+    thin = su.Subspace(name="thin", kind="unique", reads=["a", "b", "c"], weights=V[:, :2] @ rng.normal(size=(2, 4)),
+                       center=np.zeros(W.shape[1]))
+    # 3 dims read through member a, which is present on 4 common rows only: any 3-dim span of 4 centred
+    # rows is the whole of them, so the halves agree trivially, and so do random spans on those rows
+    sparse = su.Subspace(name="sparse", kind="unique", reads=["a"], weights=V[:, :3], center=np.zeros(W.shape[1]))
+    Wn = W.copy()
+    Wn[4:, su.member_slices(bm)["a"]] = np.nan
+    g = pd.concat([su.reproducibility([(objs, bm, Wh), (objs, bm, Wh)], W, n_random=20)
+                   for objs, Wh in (({"thin": thin}, W), ({"sparse": sparse}, Wn))]).set_index("object")
+    assert (g.loc["thin", ["dim_h0", "dim_h1", "eff_dim_h0", "eff_dim_h1"]] == [4, 4, 2, 2]).all()
+    assert bool(g.loc["thin", "passed"]) and g.loc["thin", "n_rows"] == W.shape[0]
+    assert g.loc["sparse", "n_rows"] == 4 and g.loc["sparse", "eff_dim_h0"] == 3
+    assert g.loc["sparse", "msc"] == pytest.approx(1.0)
+    assert g.loc["sparse", "random_msc"] == pytest.approx(1.0)  # baseline on the same 4 rows
+    assert not bool(g.loc["sparse", "passed"]) and g.loc["sparse", "reason"] == "msc - random < 0.25"
+    # thin's baseline is unchanged: its rows are every common row
+    assert g.loc["thin", "random_msc"] == su.random_span_msc(W, 2, 20, 0)
+    with pytest.raises(SpaceError, match="row for row"):
+        su.reproducibility(halves, W[:-1], n_random=5)
