@@ -1307,6 +1307,42 @@ def test_cli_compare_and_select_refuse_runs_from_different_bench_schemas(tmp_pat
     assert main([*select, "--tag", "y"]) == 0
 
 
+def test_cli_select_and_compare_stamp_their_runs_schema_not_the_current_one(tmp_path, capsys):
+    import json
+
+    from psytwill.bench import BENCH_SCHEMA_VERSION
+
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(63)
+    q, t, _ = _pair_sets(rng, n=40)
+    noisy = _sm("qn", q.labels, rng.normal(size=q.X.shape))
+    qp, tp = tmp_path / "q_features.parquet", tmp_path / "t_chunks_features.parquet"
+    pd.concat([_long(q, "viz2psy"), _long(noisy, "viz2psy")]).drop(columns="chunk_idx").to_parquet(qp, index=False)
+    _long(t, "word2psy").to_parquet(tp, index=False)
+    out = tmp_path / "out"
+    for m in ("q", "qn"):
+        assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", m, "--target-features",
+                     str(tp), "--target-model", "t", "-o", str(out), "--tag", f"m_{m}", "--n-boot", "20"]) == 0
+    a, b = out / "retrieval__m_q.json", out / "retrieval__m_qn.json"
+    older = "0.2"
+    assert older != BENCH_SCHEMA_VERSION
+    for p in (a, b):  # both member runs written under an older schema
+        p.write_text(json.dumps(json.loads(p.read_text()) | {"bench_schema_version": older}))
+    assert main(["bench", "select", str(a), str(b), "--statistic", "pct_beaten", "-o", str(out),
+                 "--tag", "b2"]) == 0
+    assert main(["bench", "compare", str(a), str(b), "-o", str(out), "--n-boot", "20", "--tag", "ab"]) == 0
+    b2 = out / "retrieval__b2.json"
+    assert json.loads(b2.read_text())["bench_schema_version"] == older
+    assert json.loads((out / "compare_retrieval__ab.json").read_text())["bench_schema_version"] == older
+    # so a B2 built from older runs cannot pass for a current-schema run
+    assert main(["bench", "retrieval", "--query-features", str(qp), "--query-model", "q", "--target-features",
+                 str(tp), "--target-model", "t", "-o", str(out), "--tag", "fresh", "--n-boot", "20"]) == 0
+    capsys.readouterr()
+    assert main(["bench", "compare", str(b2), str(out / "retrieval__fresh.json"), "-o", str(out),
+                 "--n-boot", "20", "--tag", "x"]) == 1
+    assert "rerun the older side (a)" in capsys.readouterr().err
+
+
 def test_check_schema_names_every_older_run():
     from psytwill.bench.compare import check_schema
 

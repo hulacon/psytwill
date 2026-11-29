@@ -475,7 +475,8 @@ def input_views(inputs: Sequence[str | Path]) -> dict:
 
 
 def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, summary: dict, *,
-              params: dict, inputs: Sequence[str | Path], view: dict | None = None) -> Path:
+              params: dict, inputs: Sequence[str | Path], view: dict | None = None,
+              bench_schema_version: str | None = None) -> Path:
     """``<task>__<tag>.items.csv`` (every scored item) + ``<task>__<tag>.json`` (sidecar).
 
     The items file is the result; the sidecar's summary is a convenience
@@ -483,6 +484,11 @@ def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, sum
 
     ``view`` ({input: metric view record}) defaults to what the inputs'
     ``.meta.json`` files declare (:func:`input_views`).
+
+    ``bench_schema_version`` defaults to :data:`BENCH_SCHEMA_VERSION`. A run
+    derived from other runs (``bench select``, ``bench compare``) passes its
+    inputs' agreed version instead, so it carries the schema of the values it
+    was built from and cannot pass for a current-schema run.
     """
     from psytwill import __version__
 
@@ -492,7 +498,7 @@ def write_run(out_dir: str | Path, task: str, tag: str, items: pd.DataFrame, sum
     items.to_csv(out / f"{stem}.items.csv", index=False)
     side = out / f"{stem}.json"
     side.write_text(json.dumps({
-        "bench_schema_version": BENCH_SCHEMA_VERSION,
+        "bench_schema_version": BENCH_SCHEMA_VERSION if bench_schema_version is None else bench_schema_version,
         "psytwill_version": __version__,
         "task": task,
         "tag": tag,

@@ -427,8 +427,9 @@ def _run_select(args) -> None:
         if k in params:
             params[k] = "B2"
     member_views = {k: v for sd in sides.values() for k, v in (sd.get("view") or {}).items()}
+    # check_schema passed, so every member run agrees on this version
     side = write_run(args.output, task, args.tag, items, summary, params=params, inputs=args.runs,
-                     view=member_views)
+                     view=member_views, bench_schema_version=first["bench_schema_version"])
     print(f"psytwill bench select [{task}, B2 by {args.statistic}]: {len(summary['candidates'])} candidates; chose "
           + ", ".join(f"fold {p['fold']} {p['member']}" for p in summary["folds"]))
     if summary["not_candidates_incomplete"]:
@@ -506,7 +507,7 @@ def _run_compare(args) -> None:
                 "b": {"tag": sides[1]["tag"], "sidecar": str(Path(args.b).resolve())}, "views": views}
     params = {k: v for k, v in vars(args).items() if k != "func"}
     side = write_run(args.output, f"compare_{task}", args.tag, joined, summary, params=params, inputs=[args.a, args.b],
-                     view={})
+                     view={}, bench_schema_version=sides[0]["bench_schema_version"])
     print(f"psytwill bench compare [{task}]: {sides[0]['tag']} - {sides[1]['tag']} on {summary['n_items']} items "
           f"(CI unit: {summary['ci_unit']})")
     print(f"  {side}")
