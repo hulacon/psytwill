@@ -1352,3 +1352,23 @@ def test_nextwindow_ridge_folds_follow_the_seed():
     b, _ = next_window(emb, seed=5, **kw)
     pd.testing.assert_frame_equal(a, a2)
     assert not np.allclose(a["pct_beaten"], b["pct_beaten"])
+
+
+# ------------------------------------------------ odd-one-out ties share the credit
+
+
+def test_oddoneout_tie_gives_fractional_credit_whatever_the_column_order():
+    emb = _sm("k", ["a", "b", "c"], np.ones((3, 4)))  # every pair is equally similar
+    tri = pd.DataFrame([{"item1": "a", "item2": "b", "item3": "c", "odd": o} for o in ("a", "b", "c")])
+    items, s = oddoneout(emb, tri, n_boot=10)
+    np.testing.assert_allclose(items["correct"], 1 / 3)
+    assert s["accuracy"]["mean"] == pytest.approx(1 / 3) and s["n_tied"] == 3 and items["tied"].all()
+    # a two-way tie for most similar: half credit for either of the two named, none for the third
+    X = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])  # a.c == b.c > a.b: tie between leaving out a and b
+    two = pd.DataFrame([{"item1": "a", "item2": "b", "item3": "c", "odd": o} for o in ("a", "b", "c")])
+    items, _ = oddoneout(_sm("t", ["a", "b", "c"], X), two, n_boot=10)
+    np.testing.assert_allclose(items["correct"], [0.5, 0.5, 0.0])
+    # no tie: the full hit or miss as before
+    X = np.array([[1.0, 0.0], [1.0, 0.1], [0.0, 1.0]])
+    items, _ = oddoneout(_sm("u", ["a", "b", "c"], X), two, n_boot=10)
+    assert items["correct"].tolist() == [0.0, 0.0, 1.0] and not items["tied"].any()

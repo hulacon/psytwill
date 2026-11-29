@@ -13,7 +13,7 @@ bootstraps the difference ``a - b``:
   (zero-shot against mapped) its difference is kept but marked
   ``top1_comparable: false`` with verdict ``n/a``; ``pct_beaten`` (chance .5
   at any count) is compared as usual.
-- ``oddoneout``: per triplet, correct (1/0); resampled over triplets.
+- ``oddoneout``: per triplet, correct (1, 0, or 1/k on a k-way tie); resampled over triplets.
 - ``congruence``: per outcome, the within-subject Spearman of each arm,
   differenced per subject and averaged over subjects; pairs resampled within
   subject with the same draw for both arms, subjects fixed.
