@@ -1085,6 +1085,124 @@ class TestCorpusWeights:
         m1, v1, e1, n1 = _pairwise_block_pca(W, weights=np.ones(200))
         assert np.allclose(m0, m1) and np.allclose(e0, e1) and n0 == n1
         assert _same_directions(v0, v1)
+        # w_both - sum(w^2)/w_both is n - 1 at w = 1; the weighted product runs on a new
+        # array, so multithreaded BLAS can differ in the last bits: compare to rounding
+        assert np.allclose(m0, m1, rtol=1e-12, atol=1e-14) and np.allclose(e0, e1, rtol=1e-12, atol=1e-14)
+
+    def test_weighted_pairwise_entries_use_the_reliability_weighted_bessel_term(self):
+        # each entry is sum(w x y) / (V1 - V2 / V1) over the rows where both of
+        # its columns are present (V1 = sum w, V2 = sum w^2 there): a gated pair
+        # on few low-weight rows is scaled like the fully present entries
+        rng = np.random.default_rng(5)
+        corpora = np.array(["x"] * 240 + ["y"] * 40 + ["z"] * 20)
+        W = rng.normal(size=(300, 4)) @ rng.normal(size=(4, 4))
+        W[:200, 2:] = np.nan  # columns 2 and 3 present on 40 x-rows and every y and z row
+        w = corpus_row_weights(corpora, "tempered")
+        w = w * (W.shape[0] / w.sum())
+        mean, comps, eig, n_neg = _pairwise_block_pca(W, weights=w)
+        P = ~np.isnan(W)
+        W0 = np.where(P, W - mean, 0.0)
+        want = np.empty((4, 4))
+        for i in range(4):
+            for j in range(4):
+                both = P[:, i] & P[:, j]
+                v1, v2 = w[both].sum(), (w[both] ** 2).sum()
+                want[i, j] = (w[both] * W0[both, i] * W0[both, j]).sum() / (v1 - v2 / v1)
+        assert n_neg == 0 and comps.shape[0] == 4
+        np.testing.assert_allclose(comps.T @ np.diag(eig) @ comps, want, rtol=1e-10, atol=1e-12)
+
+    def test_weighted_complete_block_uses_the_reliability_weighted_bessel_term(self, members):
+        # a fully present weighted block divides by V1 - V2/V1 over all N rows,
+        # the term the pairwise path uses, so its eigenvalue scale does not jump
+        # when one cell of the concatenation becomes absent
+        sp, _ = members
+        rng = np.random.default_rng(11)
+        w = rng.uniform(0.05, 3.0, size=N)
+        bm = fit_block_map(sp, ["b", "c"], np.arange(N), weights=w)
+        assert bm.block_cov == "complete"
+        W = np.concatenate([bm.whiteners[m].transform(sp[m].X) for m in ("b", "c")], axis=1)
+        wn = w * (N / w.sum())
+        v1, v2 = wn.sum(), (wn ** 2).sum()
+        W0 = W - (wn[:, None] * W).sum(axis=0) / v1
+        want = ((W0 * wn[:, None]).T @ W0) / (v1 - v2 / v1)
+        got = bm.block_components.T @ np.diag(bm.block_eigenvalues) @ bm.block_components
+        np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-12)
+        _, _, e_pw, _ = _pairwise_block_pca(W, weights=wn)
+        np.testing.assert_allclose(bm.block_eigenvalues[: e_pw.size], e_pw, rtol=1e-9)
+
+    def test_weighted_complete_block_with_effective_count_below_two_refuses(self, members):
+        # one row carries nearly all the weight: (sum w)^2 / sum w^2 is ~1, so
+        # V1 - V2/V1 is ~0 and the block covariance is unidentifiable
+        sp, _ = members
+        w = np.ones(N)
+        w[0] = 1e7
+        given = {m: fit_whitener(sp[m], sp[m].X) for m in ("b", "c")}  # reach the block's own guard
+        with pytest.raises(SpaceError, match="block's rows have effective"):
+            fit_block_map(sp, ["b", "c"], np.arange(N), weights=w, whiteners=given)
+
+    def test_unweighted_complete_block_is_unchanged(self, members):
+        # the unweighted complete path divides by N - 1, and unit weights give
+        # V1 - V2/V1 = N - 1 exactly
+        from psytwill.linalg import thin_svd
+        sp, _ = members
+        bm = fit_block_map(sp, ["b", "c"], np.arange(N))
+        W = np.concatenate([bm.whiteners[m].transform(sp[m].X) for m in ("b", "c")], axis=1)
+        mean = W.mean(axis=0)
+        _, s, vt = thin_svd(W - mean)
+        assert np.array_equal(bm.block_mean, mean)
+        assert np.array_equal(bm.block_eigenvalues, (s ** 2) / (N - 1))
+        assert np.array_equal(bm.block_components, vt)
+        u = fit_block_map(sp, ["b", "c"], np.arange(N), weights=np.ones(N))
+        # unit weights take the weighted branch: equal to rounding, not to the bit
+        assert np.allclose(u.block_eigenvalues, bm.block_eigenvalues, rtol=1e-12, atol=1e-14)
+
+    def test_weighted_whitener_uses_the_reliability_weighted_bessel_term(self, members):
+        # a weighted whitener's eigenvalues divide by V1 - V2/V1 over its rows,
+        # the block's estimator, so its whitened directions have unit variance
+        # under that estimator; unweighted it divides by N - 1, bit for bit,
+        # and unit weights give N - 1 exactly
+        from psytwill.linalg import thin_svd
+        sp, _ = members
+        X = sp["b"].X
+        rng = np.random.default_rng(13)
+        w = rng.uniform(0.05, 3.0, size=N)
+        wh = fit_whitener(sp["b"], X, weights=w)
+        wn = w * (N / w.sum())
+        v1, v2 = wn.sum(), (wn ** 2).sum()
+        Y = wh.whiten(X)
+        Y0 = Y - (wn @ Y) / v1
+        np.testing.assert_allclose(((Y0 * wn[:, None]).T @ Y0) / (v1 - v2 / v1), np.eye(wh.rank),
+                                   atol=1e-10)
+        a = fit_whitener(sp["b"], X)
+        Z = (X - np.nanmean(X, axis=0)) / np.nanstd(X, axis=0)
+        _, s, vt = thin_svd(Z)
+        assert np.array_equal(a.eigenvalues, ((s ** 2) / (N - 1))[: a.rank])
+        assert np.array_equal(a.scales, 1.0 / np.sqrt(a.eigenvalues))
+        assert np.array_equal(a.components, vt[: a.rank])
+        u = fit_whitener(sp["b"], X, weights=np.ones(N))
+        Zu = (X - u.mean) / u.std
+        _, su_, _ = thin_svd(Zu)
+        assert np.array_equal(u.eigenvalues, ((su_ ** 2) / (N - 1))[: u.rank])
+
+    def test_weighted_whitener_with_effective_count_below_two_refuses(self, members):
+        # one row carries nearly all the weight: V1^2 / V2 is ~1, so the
+        # member's covariance is unidentifiable
+        sp, _ = members
+        w = np.ones(N)
+        w[0] = 1e7
+        with pytest.raises(SpaceError, match="'b': the training rows have effective"):
+            fit_whitener(sp["b"], sp["b"].X, weights=w)
+
+    def test_weighted_pair_with_effective_count_below_two_refuses(self):
+        # two co-present rows, one of them nearly weightless: n_both is 2 but the
+        # effective count (sum w)^2 / sum w^2 is ~1, so the entry is unidentifiable
+        W = np.arange(40, dtype=float).reshape(20, 2) % 7
+        W[2:, 1] = np.nan
+        w = np.ones(20)
+        w[1] = 1e-3
+        with pytest.raises(SpaceError, match="effective"):
+            _pairwise_block_pca(W, weights=w)
+        _pairwise_block_pca(W)  # unweighted, the same two rows identify it
 
     def test_minority_corpus_directions_are_kept_under_equal_weights(self):
         # corpus x (540 rows) and y (60 rows) vary along different latent
@@ -1517,3 +1635,127 @@ class TestLabelWindows:
             label_windows(self.cols(a="grid", b=2.0), {"window_sec": "grid", "window_source": "battery"})
         with pytest.raises(SpaceError, match="contradict the sidecar window_sec 10.0"):
             label_windows(self.cols(a=2.0), {"window_sec": 10.0, "window_source": "sidecar"})
+
+
+def test_ridge_record_reads_the_walked_k_when_the_final_map_has_fewer_directions(members, monkeypatch):
+    # the final map (fitted on every row) can hold fewer directions than the
+    # fold maps the curve was scored on; the per-member record must still read
+    # the curve rows at the k they were scored at
+    import psytwill.space as space_mod
+
+    sp, _ = members
+    orig = space_mod.fit_block_map
+
+    def short_final(*a, **kw):
+        bm = orig(*a, **kw)
+        if kw.get("k_max") is not None:
+            bm.block_components = bm.block_components[:kw["k_max"] - 1]
+            bm.block_eigenvalues = bm.block_eigenvalues[:kw["k_max"] - 1]
+        return bm
+
+    monkeypatch.setattr(space_mod, "fit_block_map", short_final)
+    fit = fit_block(sp, ["a", "b", "c"], block="T", **_fit_kwargs())
+    walked = max(r["k"] for r in fit.curve)
+    assert fit.k == walked - 1
+    for m in fit.members:
+        pm = fit.manifest["per_member"][m]
+        assert len(pm["r2_per_fold"]) == 3
+        assert pm["passed_all_folds"]
+
+
+def test_unweighted_whitener_survives_a_gesdd_failure(members, monkeypatch):
+    # a gesdd non-convergence is retried with gesvd by thin_svd; nothing in the
+    # unweighted whitener may run a bare SVD ahead of it
+    sp, _ = members
+    real = np.linalg.svd
+
+    def failing(M, *a, **kw):
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    monkeypatch.setattr(np.linalg, "svd", failing)
+    with pytest.warns(RuntimeWarning, match="gesvd"):
+        w = fit_whitener(sp["b"], sp["b"].X)
+    monkeypatch.setattr(np.linalg, "svd", real)
+    ref = fit_whitener(sp["b"], sp["b"].X)
+    assert w.rank == ref.rank
+    assert w.participation_ratio == pytest.approx(ref.participation_ratio, rel=1e-10)
+
+
+def test_fixed_k_below_one_is_refused(members):
+    sp, _ = members
+    for fk in (0, -1):
+        with pytest.raises(SpaceError, match="fixed k"):
+            fit_block(sp, ["a", "b"], block="T", fixed_k=fk, score=False, **_fit_kwargs())
+
+
+def test_scores_from_concat_at_k_zero_and_below(members):
+    sp, _ = members
+    bm = fit_block_map(sp, ["a", "b"], np.arange(N))
+    W = bm.concat(sp)
+    W[:5, :bm.whiteners["a"].rank] = np.nan  # member a absent from five rows
+    assert bm.scores_from_concat(W, 0).shape == (N, 0)
+    with pytest.raises(SpaceError, match="k"):
+        bm.scores_from_concat(W, -1)
+    with pytest.raises(SpaceError, match="k"):
+        bm.scores(sp, k=-1)
+
+
+def test_an_all_event_member_agrees_with_an_event_declaration():
+    from psytwill.space import label_windows
+
+    cols = TestLabelWindows.cols(a="event", b="event")
+    got = label_windows(cols, {"window_sec": "event", "window_source": "battery"})
+    assert got["window_sec"] == "event"
+    with pytest.raises(SpaceError, match="contradict"):
+        label_windows(TestLabelWindows.cols(a="event", b="grid"), {"window_sec": "event", "window_source": "battery"})
+
+
+def test_load_fit_keeps_the_pairwise_negative_eigenvalue_count(members, tmp_path):
+    sp, _ = members
+    sp = dict(sp)
+    X = sp["b"].X.copy()
+    X[:100] = np.nan
+    sp["b"] = SpaceMatrix(name="b", labels=sp["b"].labels, X=X, features=sp["b"].features)
+    nulls = {"b": {f: _undefined() for f in sp["b"].features}}
+    fit = fit_block(sp, ["a", "b"], block="T", nulls=nulls, fixed_k=4, score=False, **_fit_kwargs())
+    assert fit.map.block_cov == "pairwise" and fit.map.n_negative_eigenvalues > 0
+    _, manifest, _ = save_fit(fit, tmp_path, stem="T")
+    assert load_fit(manifest).map.n_negative_eigenvalues == fit.map.n_negative_eigenvalues
+
+
+def test_circular_flag_reads_only_the_columns_that_entered_the_fit(members):
+    # a column derived from another member's checkpoint but dropped before
+    # whitening (here: constant, so no support) cannot make the block circular
+    sp, _ = members
+    sp = dict(sp)
+    X = sp["c"].X.copy()
+    X[:, 0] = 1.0
+    sp["c"] = SpaceMatrix(name="c", labels=sp["c"].labels, X=X, features=sp["c"].features)
+    labels = {"a": {"default": {"interpretability": "opaque", "derivation": "embedding"}},
+              "c": {"default": {"interpretability": "nameable", "derivation": "formula"},
+                    "columns": {"c_000": {"derivation": "probe", "derived_from": "ckpt-a"}}}}
+    fit = fit_block(sp, ["a", "c"], block="T", fixed_k=2, score=False, column_labels=labels,
+                    checkpoints={"a": "ckpt-a", "c": None}, **_fit_kwargs())
+    pm = fit.manifest["per_member"]["c"]
+    assert "c_000" in pm["low_support_columns"]
+    assert pm["circular_with"] == {}
+
+
+def test_legacy_structural_fill_places_the_row_but_is_not_presence(members):
+    # a schema <= 1.3 fit fills a structural column's NaN with a frozen sentinel;
+    # the row is placed through it, but the member is not present there
+    from dataclasses import replace
+
+    sp, _ = members
+    sp = {m: sp[m] for m in ("a", "b")}
+    fit = fit_block(sp, ["a", "b"], block="T", fixed_k=4, score=False, **_fit_kwargs())
+    fit.map.whiteners["b"] = replace(fit.map.whiteners["b"], structural_fill={"b_000": 0.0})
+    X = sp["b"].X.copy()
+    X[:20, 0] = np.nan
+    sp["b"] = SpaceMatrix(name="b", labels=sp["b"].labels, X=X, features=sp["b"].features)
+    S, labels, present = fit.project(sp, return_present=True)
+    assert len(labels) == N and np.isfinite(S).all()
+    filled = dict(sp, b=SpaceMatrix(name="b", labels=sp["b"].labels, X=np.nan_to_num(X, nan=0.0),
+                                    features=sp["b"].features))
+    np.testing.assert_allclose(S, fit.project(filled)[0], atol=1e-12)  # placed through the sentinel
+    assert not present["b"][:20].any() and present["b"][20:].all() and present["a"].all()

@@ -55,13 +55,13 @@ from psytwill.compare import (
     DEFAULT_ALPHAS,
     DEFAULT_K,
     neighbor_overlap_null,
-    participation_ratio,
     ridge_predictivity,
 )
 from psytwill.exceptions import SpaceError
 from psytwill.labels import (BOOKKEEPING, WINDOW_TOKENS, admits, circular_with, needs_windows, parse_select,
                              resolve, select_text)
 from psytwill.linalg import thin_svd
+from psytwill.placement import EXISTS_TOL as PLACEMENT_EXISTS_TOL
 from psytwill.store import SpaceMatrix, align_spaces
 
 DEFAULT_K_SCHEDULE: tuple[int, ...] = (8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256)
@@ -173,7 +173,8 @@ def label_windows(columns: dict[str, dict] | None, fallback: dict | None = None)
 
     A model-level declaration in ``fallback`` (sidecar or registry) must agree
     with the labels where both speak: a number equal to the shared number of
-    a member whose columns all have it, or "grid" for an all-grid member.
+    a member whose columns all have it, or "grid" ("event") for an all-grid
+    (all-event) member.
     """
     if not columns:
         return None
@@ -194,7 +195,7 @@ def label_windows(columns: dict[str, dict] | None, fallback: dict | None = None)
     fb = (fallback or {}).get("window_sec")
     if fb is not None and not undeclared:
         shared = (longest if len(set(nums)) == 1 and len(nums) == len(wins) else
-                  "grid" if n_grid == len(wins) else None)
+                  "grid" if n_grid == len(wins) else "event" if n_event == len(wins) else None)
         if shared is None or not (fb == shared or (not isinstance(fb, str) and not isinstance(shared, str)
                                                     and abs(float(fb) - float(shared)) < 1e-9)):
             raise SpaceError(f"window labels ({out['window_columns']}, longest {longest}) contradict the "
@@ -293,8 +294,9 @@ def split_members(models: Sequence[str]) -> list[str]:
 # 1.24: `placement` (psytwill-space 0.3.0 rule 5.4, :mod:`psytwill.placement`):
 # the gates and each member's gates (battery 0.5, or given), and per gate class
 # its present / absent members, rank sum, `k_prime_exists`, `k_prime_stable`
-# (cond(V[present, :k]) <= `cond_max`) and the conds; under variance kept,
-# `keeps` ({member: worst var kept at the class's k'}). `census`: the fit rows
+# (cond(V[present, :k]) <= `cond_max`, cond = max(s_max / s_min, 1 / s_min);
+# 1.24 manifests from psytwill <= 0.81 read s_max / s_min, and existence
+# relative to s_max) and the conds; under variance kept, `keeps` ({member: worst var kept at the class's k'}). `census`: the fit rows
 # per class, pooled and per corpus, and every undeclared presence pattern with
 # its own k'. Older manifests lack it; `placement_contract(fit.map, fit.k)`
 # recomputes the data-free part.
@@ -413,8 +415,14 @@ def fit_whitener(space: SpaceMatrix, X: np.ndarray, *, rank: int | None = None,
 
     ``weights`` (one per row, positive) weight the mean, the scale and the
     covariance, so a row of weight 2 counts as two copies of itself. They are
-    rescaled to sum to the row count, which keeps the eigenvalues on the
-    unweighted scale. ``None`` runs the unweighted path unchanged.
+    rescaled to sum to the row count. The eigenvalues are the
+    reliability-weighted unbiased covariance's, dividing by ``V1 - V2 / V1``
+    over these rows (``V1 = sum(w)``, ``V2 = sum(w^2)``), the estimator
+    :func:`fit_block_map` and :func:`_pairwise_block_pca` apply to the block,
+    so a whitened direction reads variance 1 under the block's own estimator;
+    rows whose effective count ``V1^2 / V2`` is below two are refused. At unit
+    weights the term is ``N - 1``. ``None`` runs the unweighted path
+    unchanged, dividing by ``N - 1``.
 
     ``X`` must be complete: the caller passes only the rows where the member
     is present, because an imputed cell would enter the member's geometry as
@@ -433,9 +441,11 @@ def fit_whitener(space: SpaceMatrix, X: np.ndarray, *, rank: int | None = None,
         std = np.nanstd(X, axis=0)
         std = np.where(std > 0, std, 1.0)  # constant columns pass through as zeros
         Z = (X - mean) / std
-        pr = float(participation_ratio(Z))
-        # eigendecomposition of the covariance via SVD of Z
+        # eigendecomposition of the covariance via SVD of Z; PR from the same
+        # singular values (one SVD, through thin_svd's gesvd fallback)
         _, s, vt = thin_svd(Z)
+        lam = s ** 2
+        pr = float(lam.sum() ** 2 / (lam ** 2).sum()) if lam.sum() > 0 else 0.0
     else:
         w = _normalized_weights(weights, X.shape[0])
         mean = (w[:, None] * X).sum(axis=0) / w.sum()
@@ -445,7 +455,10 @@ def fit_whitener(space: SpaceMatrix, X: np.ndarray, *, rank: int | None = None,
         _, s, vt = thin_svd(Z * np.sqrt(w)[:, None])
         lam = s ** 2
         pr = float(lam.sum() ** 2 / (lam ** 2).sum()) if lam.sum() > 0 else 0.0
-    eig = (s ** 2) / max(Z.shape[0] - 1, 1)
+    if weights is None:
+        eig = (s ** 2) / max(Z.shape[0] - 1, 1)
+    else:
+        eig = (s ** 2) / _weighted_bessel(w, f"'{space.name}': the training rows")
     keep = eig > eig[0] * rel_tol if eig.size else np.zeros(0, dtype=bool)
     n_ok = int(keep.sum())
     if n_ok == 0:
@@ -481,6 +494,17 @@ def _normalized_weights(weights, n: int) -> np.ndarray:
     if not np.isfinite(w).all() or (w <= 0).any():
         raise SpaceError("weights must be finite and positive")
     return w * (n / w.sum())
+
+
+def _weighted_bessel(w: np.ndarray, what: str) -> float:
+    """``V1 - V2 / V1`` (``V1 = sum(w)``, ``V2 = sum(w^2)``), the denominator of
+    the reliability-weighted unbiased covariance; ``N - 1`` at unit weights.
+    Refused when the effective count ``V1^2 / V2`` is below two."""
+    v1, v2 = w.sum(), (w ** 2).sum()
+    if v1 ** 2 / v2 < 2:
+        raise SpaceError(f"{what} have effective weighted count {v1 ** 2 / v2:.3g} (< 2), "
+                         "so the covariance is unidentifiable")
+    return v1 - v2 / v1
 
 
 CORPUS_WEIGHTINGS = ("equal", "tempered")
@@ -579,7 +603,11 @@ class BlockMap:
 
     def scores_from_concat(self, W: np.ndarray, k: int | None = None) -> np.ndarray:
         """Block scores for an already-concatenated matrix (rows of :meth:`concat`)."""
+        if k is not None and int(k) < 0:
+            raise SpaceError(f"k {k} must be >= 0")
         k = self.k_max if k is None else min(int(k), self.k_max)
+        if k == 0:
+            return np.zeros((np.asarray(W).shape[0], 0))
         Wc = np.asarray(W, dtype=float) - self.block_mean
         present = ~np.isnan(Wc)
         if present.all():
@@ -595,13 +623,15 @@ class BlockMap:
                 continue
             Vp = V[pat]
             sv = np.linalg.svd(Vp, compute_uv=False) if Vp.size else np.zeros(0)
-            if sv.size < k or sv[-1] <= sv[0] * 1e-8:
-                continue  # the present members cannot place this row at k
+            if sv.size < k or sv[-1] <= PLACEMENT_EXISTS_TOL:
+                continue  # the present members cannot place this row at k (absolute: V's columns are orthonormal)
             S[rows] = np.linalg.lstsq(Vp, Wc[np.ix_(rows, pat)].T, rcond=None)[0].T
         return S
 
     def scores(self, spaces: dict[str, SpaceMatrix], rows: np.ndarray | None = None,
                k: int | None = None) -> np.ndarray:
+        if k is not None and int(k) < 0:
+            raise SpaceError(f"k {k} must be >= 0")
         W = self.concat(spaces, rows)
         if not np.isnan(W).any():  # the 0.20.0 path, bit for bit
             S = (W - self.block_mean) @ self.block_components.T
@@ -619,7 +649,12 @@ def _pairwise_block_pca(W: np.ndarray, rel_tol: float = 1e-10, weights: np.ndarr
     """Mean and PCA of ``W`` from its pairwise-complete covariance.
 
     With ``weights`` (normalized to sum to the row count) every sum is
-    weighted, so a column pair's count is its summed weight."""
+    weighted. Each entry is the reliability-weighted unbiased covariance over
+    the rows where both of its columns are present,
+    ``sum(w x y) / (V1 - V2 / V1)`` with ``V1 = sum(w)`` and ``V2 = sum(w^2)``
+    there, which is ``n_both - 1`` at unit weights; a pair whose effective
+    count ``V1^2 / V2`` is below two is refused, as an unweighted pair present
+    together on fewer than two rows is."""
     present = ~np.isnan(W)
     P = present.astype(float)
     n_both = P.T @ P
@@ -637,7 +672,15 @@ def _pairwise_block_pca(W: np.ndarray, rel_tol: float = 1e-10, weights: np.ndarr
         cnt = (P * w).sum(axis=0)
         mean = np.where(cnt > 0, np.nansum(W * w, axis=0) / np.where(cnt > 0, cnt, 1.0), 0.0)
         W0 = np.where(present, W - mean, 0.0)  # zero where absent, so absent rows add nothing
-        C = ((W0 * w).T @ W0) / ((P * w).T @ P - 1)
+        w_both = (P * w).T @ P
+        w2_both = (P * w * w).T @ P
+        n_eff = w_both ** 2 / w2_both
+        if (n_eff < 2).any():
+            i, j = np.argwhere(n_eff < 2)[0]
+            raise SpaceError(f"block columns {i} and {j} are present together on rows whose effective "
+                             f"weighted count is {n_eff[i, j]:.3g} (< 2), so their covariance is "
+                             "unidentifiable without filling a value")
+        C = ((W0 * w).T @ W0) / (w_both - w2_both / w_both)
     eig, vec = np.linalg.eigh(C)
     order = np.argsort(eig)[::-1]
     eig, vec = eig[order], vec[:, order]
@@ -650,6 +693,16 @@ def fit_block_map(spaces: dict[str, SpaceMatrix], members: Sequence[str], rows: 
                   member_scaling: str = "pr", whiteners: dict[str, SpaceWhitener] | None = None) -> BlockMap:
     """Whiteners and block PCA on ``rows``; ``weights`` (one per entry of
     ``rows``) weight both, see :func:`fit_whitener`.
+
+    Weighted, the block covariance is the reliability-weighted unbiased
+    estimator whether or not a cell is absent: a fully present block divides
+    by ``V1 - V2 / V1`` over all N rows (``V1 = sum(w)``, ``V2 = sum(w^2)``),
+    the term :func:`_pairwise_block_pca` applies per co-present pair, and is
+    refused when ``V1^2 / V2 < 2``. At unit weights the term is ``N - 1``;
+    unweighted, the block divides by ``N - 1``. The member whiteners use the
+    same estimator on their own rows (:func:`fit_whitener`), so a direction
+    of one member that no other member shares reads eigenvalue 1, weighted or
+    not.
 
     ``whiteners`` reuses members' whiteners already fitted on the same rows,
     weights and scaling (a member's whitener reads only its own columns, so a
@@ -677,10 +730,12 @@ def fit_block_map(spaces: dict[str, SpaceMatrix], members: Sequence[str], rows: 
         if w is None:
             mean = W.mean(axis=0)
             _, s, vt = thin_svd(W - mean)
+            eig = (s ** 2) / max(W.shape[0] - 1, 1)
         else:
+            denom = _weighted_bessel(w, "the block's rows")  # the pairwise path's term over all N rows
             mean = (w[:, None] * W).sum(axis=0) / w.sum()
             _, s, vt = thin_svd((W - mean) * np.sqrt(w)[:, None])
-        eig = (s ** 2) / max(W.shape[0] - 1, 1)
+            eig = (s ** 2) / denom
         cov, n_neg = "complete", 0
     else:
         mean, vt, eig, n_neg = _pairwise_block_pca(W, weights=w)
@@ -1118,8 +1173,9 @@ MIN_ROWS_PER_K = 10
 MIN_SCORE_GROUPS = 5
 # A member is also unscoreable where the table holds almost none of its
 # variation (Ben 2026-09-29, "add variance floor"): `spread` is its mean
-# variance over its whitened directions on the scored rows, 1.0 on the fit
-# rows by construction (whitened whatever the member's scaling, so a "pcs"
+# variance over its whitened directions on the scored rows, 1.0 on an
+# unweighted fit's rows by construction, about 1.0 on a weighted fit's
+# (`member_spread`) (whitened whatever the member's scaling, so a "pcs"
 # member's floor is the same share of its own fit-row variance). R^2 is a share of the table's own variance, so on a
 # table where the member is flat it scores noise below anything the block was
 # built to keep. MEASURED over every A/L/V transfer table (workbench
@@ -1134,7 +1190,10 @@ def member_spread(whitener: "SpaceWhitener", X: np.ndarray) -> float:
     """Mean variance of complete rows ``X`` over ``whitener``'s directions."""
     if X.shape[0] < 2:
         return float("nan")
-    # ddof=1, as the whitener's eigenvalues, so the fit rows read exactly 1
+    # ddof=1, as an unweighted whitener's eigenvalues, so its fit rows read
+    # exactly 1. A weighted whitener is unit-variance under its weighted
+    # estimator (V1 - V2/V1, fit_whitener); this unweighted read of its fit
+    # rows is about 1, not exactly 1.
     return float(whitener.whiten(X).var(axis=0, ddof=1).mean())
 
 
@@ -1335,7 +1394,10 @@ class BlockFit:
 
         ``return_present`` adds a third value, {member: bool per returned row}:
         where each member was present. A metric view fixes its g from it
-        (rule 3e.2, :mod:`psytwill.views`).
+        (rule 3e.2, :mod:`psytwill.views`). Presence is read from the data,
+        before a legacy (schema <= 1.3) whitener's ``structural_fill``: a
+        sentinel cell places the row but is not presence, so its member reads
+        absent there.
         """
         aligned, labels = self.aligned(spaces, absent)
         k = self.k if k is None else int(k)
@@ -1962,6 +2024,8 @@ def fit_block(
         raise SpaceError(f"unknown member scaling {member_scaling!r}; use one of {MEMBER_SCALINGS}")
     if not score and fixed_k is None:
         raise SpaceError("without the criterion nothing can choose k: give fixed_k")
+    if fixed_k is not None and int(fixed_k) < 1:
+        raise SpaceError(f"fixed k {fixed_k} must be >= 1")
     if criterion not in CRITERIA:
         raise SpaceError(f"unknown criterion {criterion!r}; use one of {CRITERIA}")
     ridge = criterion == "ridge"
@@ -2463,7 +2527,11 @@ def fit_block(
     pr_sum = float(sum(pr.values()))
     lam = np.asarray(final.block_eigenvalues, dtype=float)
     block_pr = float(lam.sum() ** 2 / (lam ** 2).sum()) if lam.size and lam.sum() > 0 else 0.0
-    circular = circular_with({m: lp.resolved.get(m) for m in members},
+    # only the columns that entered the fit can make it circular (max_nan_frac
+    # and min_support drop columns after the labels are resolved)
+    circular = circular_with({m: None if lp.resolved.get(m) is None else
+                              {c: e for c, e in lp.resolved[m].items() if c in final.whiteners[m].features}
+                              for m in members},
                              {m: (checkpoints or {}).get(m) for m in members},
                              {m: member_source(m)[0] for m in members})
     per_member = {}
@@ -2472,7 +2540,7 @@ def fit_block(
                [r for r in curve if r["walk"] == final_walk and r["k"] == walked])
     for m in members:
         if ridge:
-            at_k = [r for r in curve if r["member"] == m and r["k"] == chosen]
+            at_k = [r for r in curve if r["member"] == m and r["k"] == walked]
             rows = [r for r in at_k if r["corpus"] == "all"]
             deciding = [r for r in at_k if r["corpus"] != "all"] if per_corpus else rows
             scored = [r for r in deciding if r["passed"] is not None]
@@ -2785,6 +2853,7 @@ def load_fit(manifest_path: str | Path) -> BlockFit:
         block_components=data["block_components"],
         block_eigenvalues=data["block_eigenvalues"],
         block_cov=meta.get("block_cov", "complete"),
+        n_negative_eigenvalues=int((meta.get("null_policy") or {}).get("n_negative_eigenvalues") or 0),
     )
     return BlockFit(block=meta["block"], members=list(meta["members"]), k=int(meta["k"]),
                     map=bm, labels=[], curve=[], manifest=meta)

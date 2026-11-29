@@ -83,3 +83,46 @@ def test_refuses_what_it_cannot_match(X):
         matched_subspaces(X, K, 0.3, n=50, n_pool=50, tol=1e-9, random_state=0)
     with pytest.raises(SpaceError, match="strictly between"):
         matched_subspaces(X, D, 0.5, random_state=0)
+
+
+def test_route_share_counts_the_route_span_not_its_column_count(X):
+    Xc = X - X.mean(0)
+    q = _top_pcs(X, 1)
+    one = route_share(X, Xc @ q)
+    # a route repeating one direction spans one dimension, however many columns
+    assert route_share(X, np.hstack([Xc @ q, 2 * (Xc @ q)])) == pytest.approx(one, abs=1e-10)
+    # a constant route spans nothing, at zero or at any other level
+    assert route_share(X, np.zeros((N, K))) == 0.0
+    assert route_share(X, np.full((N, K), 0.7)) == 0.0
+    # the span does not depend on how each coordinate is scaled
+    two = route_share(X, Xc[:, :2])
+    for s in (1e3, 1e5, 1e6):
+        assert route_share(X, np.c_[Xc[:, 0] * s, Xc[:, 1] / s]) == pytest.approx(two, abs=1e-10)
+    # one coordinate given as a vector is a one-column route
+    assert route_share(X, (Xc @ q).ravel()) == pytest.approx(one, abs=1e-10)
+
+
+@pytest.fixture
+def X_deficient():
+    """Rank 6 in d = 12 (a steep spectrum): half of X's dimensions carry no variance."""
+    rng = np.random.default_rng(0)
+    Z = rng.normal(size=(N, 6)) * np.geomspace(5.0, 0.2, 6)
+    return Z @ np.linalg.qr(rng.normal(size=(12, 12)))[0][:6]
+
+
+def test_draws_on_a_rank_deficient_x_stay_in_its_column_space(X_deficient):
+    # a low target is met by choosing X's low-variance directions, never by
+    # retreating into directions X does not vary in
+    X = X_deficient
+    _, _, Vt = np.linalg.svd(X - X.mean(0), full_matrices=False)
+    span = Vt[:6].T
+    target = captured_share(X, span[:, -K:])
+    target = target + 0.5 * (K / 6 - target)  # between the bottom-k PCs and a uniform draw in the span
+    m = matched_subspaces(X, K, target, n=50, n_pool=2000, tol=0.02, random_state=0)
+    for B in m.bases:
+        np.testing.assert_allclose(np.linalg.norm(span.T @ B) ** 2, K, atol=1e-8)
+
+
+def test_k_must_lie_below_x_rank(X_deficient):
+    with pytest.raises(SpaceError, match="rank 6"):
+        matched_subspaces(X_deficient, 6, 0.5, random_state=0)

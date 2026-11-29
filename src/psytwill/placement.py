@@ -5,8 +5,13 @@ members it has (:meth:`psytwill.space.BlockMap.scores_from_concat`). Two
 questions decide how many block coordinates such a row can carry:
 
 - **existence**: the solve is determined at k when the present members'
-  whitened ranks sum to at least k (and V[present, :k] has full column rank);
-- **stability**: the solve amplifies the members' error by cond(V[present, :k]).
+  whitened ranks sum to at least k and the smallest singular value of
+  V[present, :k] exceeds :data:`EXISTS_TOL`;
+- **stability**: the solve amplifies the members' error by up to
+  ``cond = max(s_max / s_min, 1 / s_min)`` over the singular values of
+  V[present, :k]. V has orthonormal columns, so s_max <= 1 and the gate is
+  absolute: a one-column or uniformly small slice has s_max / s_min ~1 but
+  amplifies by 1 / s_min.
   MEASURED on the scoping effort's A curve (2026-11-25), masked placement kept
   >= .80 of the complete-row truth up to cond ~2.3 and fell apart beyond it;
   at 0.2.1's A k of 64 cond was ~50.
@@ -34,9 +39,11 @@ Two things need the fit's rows and are written by ``fit_block``:
   A pattern that is no declared class (a `missing` null, or a row breaking a
   declared implication) is listed with its own k'.
 
-``cond(V[present, :k])`` is non-decreasing in k (adding a column never raises
-the smallest singular value or lowers the largest), so each k' is found by
-bisection.
+While V[present, :j] is tall, adding a column never raises its smallest
+singular value or lowers its largest (interlacing), so s_min is
+non-increasing and both terms of cond are non-decreasing in j: existence and
+stability each hold up to some j and fail beyond, and each k' is found
+exactly by bisection.
 """
 
 from __future__ import annotations
@@ -54,9 +61,10 @@ PLACEMENT_RULE = "psytwill-space 0.3.0 rule 5.4"
 #: rule 5.4's c, frozen from the scoping effort's A masked-agreement curve
 #: (2026-11-25: agreement >= .80 at cond 1.85 / 2.27, failed at 2.34 / 2.59)
 STABLE_COND_MAX = 2.3
-#: the smallest singular value, relative to the largest, below which the
-#: least-squares solve does not exist (as in ``BlockMap.scores_from_concat``)
-EXISTS_REL_TOL = 1e-8
+#: the smallest singular value of V[present, :k] at or below which the
+#: least-squares solve does not exist (as in ``BlockMap.scores_from_concat``);
+#: absolute, since V's orthonormal columns bound every singular value by 1
+EXISTS_TOL = 1e-8
 #: more gates than this would enumerate too many classes to read
 MAX_GATES = 12
 
@@ -81,7 +89,12 @@ def member_gates(members: Sequence[str], declared: Mapping[str, Sequence[str]] |
 def _gate_table(gate_table: Mapping | None):
     from psytwill.battery import GATES
 
-    return GATES if gate_table is None else gate_table
+    if gate_table is None:
+        return GATES
+    for g in gate_table:  # the battery refuses a cycle when it is built; a given table is checked here
+        if g in _closure(set(gate_table[g].implies), gate_table):
+            raise SpaceError(f"gate {g!r} implies itself through a cycle of implications")
+    return gate_table
 
 
 def _closure(gates: set[str], table) -> set[str]:
@@ -146,11 +159,16 @@ def _column_mask(bm, present: Sequence[str]) -> np.ndarray:
     return np.asarray(mask, dtype=bool)
 
 
+def _sv_min(Vp: np.ndarray) -> float:
+    return float(np.linalg.svd(Vp, compute_uv=False)[-1]) if Vp.size else 0.0
+
+
 def _cond(Vp: np.ndarray) -> float:
+    """Rule 5.4's cond: ``max(s_max / s_min, 1 / s_min)``, the solve's error amplification."""
     if Vp.size == 0:
         return math.inf
     sv = np.linalg.svd(Vp, compute_uv=False)
-    return float(sv[0] / sv[-1]) if sv[-1] > 0 else math.inf
+    return float(max(sv[0], 1.0) / sv[-1]) if sv[-1] > 0 else math.inf
 
 
 def _largest(pred, hi: int) -> int:
@@ -171,25 +189,34 @@ def k_prime(bm, present: Sequence[str], k: int | None = None, *, cond_max: float
     """Rule 5.4 for one presence pattern on block map ``bm`` cut at ``k`` (default: its k_max).
 
     Returns the present members' whitened rank sum, ``k_prime_exists`` (the
-    largest k at which least squares on them is determined), ``k_prime_stable``
-    (the largest at which also cond <= ``cond_max``), the cond at each, and
-    cond at the block's k (None where the solve does not exist there).
+    largest k at which least squares on them is determined: s_min > :data:`EXISTS_TOL`),
+    ``k_prime_stable`` (the largest at which also cond <= ``cond_max``, cond =
+    ``max(s_max / s_min, 1 / s_min)``), the cond at each, and cond at the
+    block's k (None where the solve does not exist there).
     """
+    if k is not None and int(k) < 0:
+        raise SpaceError(f"k {k} must be >= 0")
     k = bm.k_max if k is None else min(int(k), bm.k_max)
     present = [m for m in bm.members if m in set(present)]
     rank_sum = int(sum(int(bm.whiteners[m].rank) for m in present))
     Vp = np.asarray(bm.block_components[:k], dtype=float).T[_column_mask(bm, present)]
     conds: dict[int, float] = {}
+    sv_mins: dict[int, float] = {}
 
     def cond_at(j: int) -> float:
         if j not in conds:
             conds[j] = _cond(Vp[:, :j])
         return conds[j]
 
+    def exists_at(j: int) -> bool:
+        if j not in sv_mins:
+            sv_mins[j] = _sv_min(Vp[:, :j])
+        return sv_mins[j] > EXISTS_TOL
+
     hi = min(k, rank_sum)
-    k_exists = _largest(lambda j: cond_at(j) < 1.0 / EXISTS_REL_TOL, hi)
+    k_exists = _largest(exists_at, hi)
     k_stable = _largest(lambda j: cond_at(j) <= cond_max, k_exists)
-    at_k = cond_at(k) if k <= k_exists else None
+    at_k = cond_at(k) if 0 < k <= k_exists else None
     return {"rank_sum": rank_sum, "k": int(k), "k_prime_exists": int(k_exists),
             "k_prime_stable": int(k_stable),
             "cond_at_k_prime_exists": cond_at(k_exists) if k_exists else None,
@@ -199,8 +226,12 @@ def k_prime(bm, present: Sequence[str], k: int | None = None, *, cond_max: float
 
 def placement_contract(bm, k: int | None = None, *, gates: Mapping[str, Sequence[str]] | None = None,
                        gate_table: Mapping | None = None, cond_max: float = STABLE_COND_MAX) -> dict:
-    """The data-free part of the contract: every gate class's k' on ``bm`` at ``k``."""
-    from psytwill.battery import BATTERY_VERSION
+    """The data-free part of the contract: every gate class's k' on ``bm`` at ``k``.
+
+    ``battery_version`` is recorded when the gates and their table are the battery's
+    (``gate_table`` None, or the battery's own ``GATES``); otherwise it is None.
+    """
+    from psytwill.battery import BATTERY_VERSION, GATES
 
     table = _gate_table(gate_table)
     mg = member_gates(bm.members, gates)
@@ -209,7 +240,7 @@ def placement_contract(bm, k: int | None = None, *, gates: Mapping[str, Sequence
     return {
         "rule": PLACEMENT_RULE,
         "cond_max": float(cond_max),
-        "battery_version": BATTERY_VERSION if gates is None else None,
+        "battery_version": BATTERY_VERSION if gates is None and table is GATES else None,
         "gates": {g: {"detector": table[g].detector, "implies": list(table[g].implies)} for g in used},
         "member_gates": {m: list(v) for m, v in mg.items()},
         "classes": [{"name": c.name, "gates": list(c.gates), "present": list(c.present),
@@ -237,6 +268,8 @@ def row_census(contract: dict, bm, k: int, present: Mapping[str, np.ndarray],
     pats, inv, counts = np.unique(P, axis=0, return_inverse=True, return_counts=True)
     inv = np.asarray(inv).ravel()
     corp = None if corpora is None else np.asarray(corpora)
+    if corp is not None and corp.shape[0] != P.shape[0]:
+        raise SpaceError(f"corpora names {corp.shape[0]} rows; the presence masks hold {P.shape[0]}")
     names = sorted(set(corp.tolist())) if corp is not None and len(set(corp.tolist())) > 1 else []
     by_class = {c["name"]: {"n_rows": 0, "per_corpus": {n: 0 for n in names}} for c in contract["classes"]}
     undeclared = []

@@ -13,7 +13,11 @@ at .193-.196). So draws are **tilted**: Gaussian directions in X's PCA basis
 scaled by ``eigenvalue ** (gamma / 2)``. gamma < 0 favours low-variance
 directions and gamma > 0 high-variance ones. gamma is first bracketed by a
 sweep (mean captured share per gamma on a grid) and then sampled uniformly
-inside the bracket that straddles the target share. From a pool of draws, the
+inside the bracket that straddles the target share. Draws live in X's column
+space: eigen-directions whose variance is at or below :data:`NULL_REL_TOL` of
+the largest carry nothing and are dropped, so a low share is matched by X's
+low-variance directions, never by directions X does not vary in (which a
+negative gamma would otherwise favour without bound). From a pool of draws, the
 ``n`` nearest in captured share are kept, and the match is refused if the n-th
 nearest is more than ``tol`` away.
 
@@ -29,6 +33,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from psytwill.exceptions import SpaceError
+
+#: an eigenvalue of X's covariance at or below this share of the largest is a
+#: null direction of X, outside the space the draws are made in
+NULL_REL_TOL = 1e-12
 
 
 @dataclass
@@ -63,10 +71,26 @@ def route_share(X: np.ndarray, route: np.ndarray) -> float:
     ``route`` holds the route's coordinates on the same rows (n x k). Its span in
     X is recovered by least squares (route ≈ X B), so a route given as
     coordinates, not as a basis, is measured exactly when it is linear in X.
+    The span is B's column space at its numerical rank: a route repeating a
+    direction counts it once, and a constant route captures nothing. Each
+    centred coordinate is scaled to unit norm first, so the rank does not
+    depend on the coordinates' scales; a coordinate whose spread is within
+    rounding of its level is constant and dropped.
     """
     Xc = X - X.mean(0)
-    B, *_ = np.linalg.lstsq(Xc, route - route.mean(0), rcond=None)
-    Q, _ = np.linalg.qr(B)
+    route = np.asarray(route, dtype=float)
+    if route.ndim == 1:
+        route = route[:, None]
+    rc = route - route.mean(0)
+    spread = np.linalg.norm(rc, axis=0)
+    live = spread > 1e-10 * np.linalg.norm(route, axis=0)
+    if not live.any():
+        return 0.0
+    B, *_ = np.linalg.lstsq(Xc, rc[:, live] / spread[live], rcond=None)
+    U, sv, _ = np.linalg.svd(B, full_matrices=False)
+    if not sv.size or sv[0] == 0:
+        return 0.0
+    Q = U[:, sv > sv[0] * 1e-10]
     return float(((Xc @ Q) ** 2).sum() / (Xc ** 2).sum())
 
 
@@ -79,7 +103,9 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
     that uses the subspaces); it is centred here. ``random_state`` may be a
     ``RandomState``, which is consumed in a fixed order: the gamma sweep
     (``len(gamma_grid) * sweep_reps`` draws), then the pool (one uniform gamma
-    and one Gaussian block per draw).
+    and one Gaussian block per draw). Draws are made in X's column space (its
+    covariance's eigen-directions above :data:`NULL_REL_TOL` of the largest,
+    eigenvalues scaled by the largest), so ``k`` must lie below X's rank.
     """
     if not 0 < k < X.shape[1]:
         raise SpaceError(f"k={k} must lie strictly between 0 and X's {X.shape[1]} columns")
@@ -89,8 +115,12 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
     Xc = X - X.mean(0)
     tot = (Xc ** 2).sum()
     evals, evecs = np.linalg.eigh(np.cov(Xc, rowvar=False))
-    evals = np.clip(evals, evals.max() * 1e-12, None)
-    d = X.shape[1]
+    live = evals > evals.max() * NULL_REL_TOL if evals.max() > 0 else np.zeros(evals.shape, dtype=bool)
+    evals, evecs = evals[live] / evals.max(), evecs[:, live]
+    d = int(evals.size)
+    if k >= d:
+        raise SpaceError(f"k={k} must lie below X's rank {d} (random k-subspaces are drawn in X's "
+                         "column space)")
 
     def draw(g):
         G = rng.standard_normal((d, k)) * (evals ** (g / 2))[:, None]

@@ -284,3 +284,88 @@ class TestBatteryGates:
     def test_a_cycle_is_refused(self):
         with pytest.raises(BatteryError, match="cycle"):
             _gate_order({"x": Gate("x", "d", implies=("y",)), "y": Gate("y", "d", implies=("x",))})
+
+
+def test_k_prime_at_k_zero_is_json_safe_and_negative_k_is_refused():
+    rng = np.random.default_rng(3)
+    Z = rng.normal(size=(200, 3))
+    sp = {"a": _member("a", rng, Z, 6), "b": _member("b", rng, Z, 5)}
+    bm = fit_block_map(sp, ["a", "b"], np.arange(200))
+    kp = k_prime(bm, ["a"], k=0)
+    assert kp["k_prime_exists"] == 0 and kp["cond_at_k"] is None
+    json.dumps(kp, allow_nan=False)
+    with pytest.raises(SpaceError, match="k"):
+        k_prime(bm, ["a"], k=-1)
+
+
+def _small_map():
+    rng = np.random.default_rng(4)
+    Z = rng.normal(size=(200, 3))
+    sp = {"a": _member("a", rng, Z, 6), "b": _member("b", rng, Z, 5)}
+    return fit_block_map(sp, ["a", "b"], np.arange(200))
+
+
+def test_a_custom_gate_table_is_not_stamped_with_the_battery_version():
+    bm = _small_map()
+    pc = placement_contract(bm, gate_table=TABLE)
+    assert pc["battery_version"] is None
+    assert placement_contract(bm)["battery_version"] is not None
+    # the battery's own table, passed explicitly, is still the battery's
+    assert placement_contract(bm, gate_table=GATES)["battery_version"] is not None
+
+
+def test_a_cyclic_custom_gate_table_is_refused():
+    cyc = {"x": Gate("x", "one", implies=("y",)), "y": Gate("y", "two", implies=("x",))}
+    with pytest.raises(SpaceError, match="cycle"):
+        gate_classes(["a", "b"], {"a": (), "b": ("x",)}, cyc)
+
+
+def test_row_census_refuses_corpora_of_the_wrong_length():
+    from psytwill.placement import row_census
+
+    bm = _small_map()
+    pc = placement_contract(bm, gates={"a": (), "b": ()})
+    present = {"a": np.ones(10, bool), "b": np.ones(10, bool)}
+    with pytest.raises(SpaceError, match="corpora"):
+        row_census(pc, bm, 2, present, ["c1", "c2"] * 4)
+
+
+def _thin_slice_map(eps):
+    """Two rank-2 members; a holds only ``eps`` of the first component (V has orthonormal columns)."""
+    from types import SimpleNamespace
+
+    from psytwill.space import BlockMap
+
+    comps = np.array([[eps, 0.0, np.sqrt(1.0 - eps ** 2), 0.0],
+                      [0.0, 1.0, 0.0, 0.0]])
+    return BlockMap(members=["a", "b"], whiteners={m: SimpleNamespace(rank=2) for m in ("a", "b")},
+                    block_mean=np.zeros(4), block_components=comps, block_eigenvalues=np.array([2.0, 1.0]),
+                    block_cov="pairwise")
+
+
+class TestAbsoluteGate:
+    """Existence and stability read V's singular values absolutely: V has
+    orthonormal columns, so sigma_max(V[present, :j]) <= 1 and 1/sigma_min is
+    the least-squares solve's error amplification even where the slice's own
+    sigma_max / sigma_min is ~1 (one column, or uniformly small values)."""
+
+    def test_a_vanishing_single_column_slice_does_not_exist(self):
+        kp = k_prime(_thin_slice_map(1e-12), ["a"], 1)
+        assert kp["k_prime_exists"] == 0 and kp["k_prime_stable"] == 0
+        assert kp["cond_at_k"] is None
+
+    def test_a_small_single_column_slice_exists_but_is_unstable(self):
+        kp = k_prime(_thin_slice_map(1e-3), ["a"], 1)
+        assert kp["k_prime_exists"] == 1 and kp["k_prime_stable"] == 0
+        assert kp["cond_at_k"] == pytest.approx(1e3)
+
+    def test_cond_is_the_larger_of_the_ratio_and_one_over_sigma_min(self):
+        Vp = np.array([[0.5, 0.0], [0.0, 0.25], [0.0, 0.0]])
+        assert _cond(Vp) == pytest.approx(4.0)  # 1/0.25 beats 0.5/0.25
+        assert _cond(np.eye(3)[:, :2]) == pytest.approx(1.0)
+
+    def test_scores_from_concat_leaves_a_vanishing_slice_unplaced(self):
+        row = np.array([[1.0, 0.5, np.nan, np.nan]])  # b absent
+        assert np.isnan(_thin_slice_map(1e-12).scores_from_concat(row, 1)).all()
+        got = _thin_slice_map(1e-3).scores_from_concat(row, 1)
+        np.testing.assert_allclose(got, [[1e3]])  # exists: placed, however unstable

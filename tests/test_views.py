@@ -423,3 +423,45 @@ def test_apply_on_a_time_grid_reads_back_through_the_window(tmp_path):
     assert pd.api.types.is_float_dtype(v["time"]) and v["stimulus_id"].map(type).eq(str).all()
     sm = load_model([tmp_path / "v.parquet"], "t_sim", key=("stimulus_id", "time"), window=0.5)
     assert sm.n == 20 * 6
+
+
+def test_resolve_view_names_an_unknown_absent_member(block):
+    bm, _, S = block
+    spec = ViewSpec(name="p", g_rule="presence", alpha=0.0, source="presence")
+    with pytest.raises(SpaceError, match="not in the block"):
+        resolve_view(spec, bm, k_scores=S.shape[1], members_absent=["zz"])
+
+
+def test_an_as_stored_kprime_is_refused_with_an_absent_member(block):
+    # truncating rows placed by least squares at the scores' k is not a
+    # re-projection at k', whatever the view's g
+    bm, _, S = block
+    spec = ViewSpec(name="f", g_rule="as_stored", source="as_stored", k=4)
+    with pytest.raises(SpaceError, match="space project --k"):
+        resolve_view(spec, bm, k_scores=S.shape[1], members_absent=["b"])
+    rv = resolve_view(spec, bm, k_scores=S.shape[1], members_absent=[])
+    assert apply_view(S, bm, rv).shape[1] == 4
+
+
+@pytest.mark.parametrize("kw", [
+    {"g_rule": "presence", "source": "presence", "alpha": True},
+    {"g_rule": "presence", "source": "presence", "alpha": 0.5, "k": True},
+    {"g_rule": "weights", "source": "declared", "alpha": 0.5, "weights": {"a": True, "b": 1.0}},
+])
+def test_view_spec_refuses_booleans_for_numbers(kw):
+    with pytest.raises(SpaceError):
+        ViewSpec(name="v", **kw)
+
+
+def test_view_spec_refuses_a_non_integral_k():
+    with pytest.raises(SpaceError, match="whole number"):
+        ViewSpec(name="v", g_rule="presence", source="presence", alpha=0.5, k=2.5)
+    assert ViewSpec(name="v", g_rule="presence", source="presence", alpha=0.5, k=2.0).k == 2.0
+
+
+def test_resolve_view_takes_absent_members_as_an_array(block):
+    bm, _, S = block
+    spec = ViewSpec(name="p", g_rule="presence", alpha=0.0, source="presence")
+    for absent in (np.array(["b"]), np.array([], dtype=str), (m for m in ["b"])):
+        rv = resolve_view(spec, bm, k_scores=S.shape[1], members_absent=absent)
+        assert rv.members_absent == ([] if isinstance(absent, np.ndarray) and not absent.size else ["b"])

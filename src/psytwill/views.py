@@ -112,6 +112,9 @@ class ViewSpec:
             raise SpaceError(f"view {self.name!r}: g_rule {self.g_rule!r} is not one of {G_RULES}")
         if self.source not in SOURCES:
             raise SpaceError(f"view {self.name!r}: source {self.source!r} is not one of {SOURCES}")
+        for key in ("alpha", "k"):
+            if isinstance(getattr(self, key), bool):
+                raise SpaceError(f"view {self.name!r}: {key} {getattr(self, key)!r} is a boolean, not a number")
         if self.g_rule == "as_stored":
             if self.alpha not in (None, 1, 1.0) or self.weights is not None:
                 raise SpaceError(f"view {self.name!r}: an as_stored view takes no alpha or weights "
@@ -127,7 +130,7 @@ class ViewSpec:
             if not self.weights:
                 raise SpaceError(f"view {self.name!r}: g_rule 'weights' needs per-member weights")
             for m, w in self.weights.items():
-                if not (isinstance(w, (int, float)) and math.isfinite(w) and w >= 0):
+                if not (isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and w >= 0):
                     raise SpaceError(f"view {self.name!r}: weight {w!r} on {m!r} is not a finite value >= 0")
             if self.source not in ("learned", "declared"):
                 raise SpaceError(f"view {self.name!r}: a weights view is 'learned' or 'declared', "
@@ -136,6 +139,8 @@ class ViewSpec:
             raise SpaceError(f"view {self.name!r}: weights belong to g_rule 'weights' only")
         if self.g_rule == "presence" and self.source != "presence":
             raise SpaceError(f"view {self.name!r}: a presence view has source 'presence'")
+        if self.k is not None and int(self.k) != self.k:
+            raise SpaceError(f"view {self.name!r}: k {self.k!r} is not a whole number")
         if self.k is not None and int(self.k) < 1:
             raise SpaceError(f"view {self.name!r}: k {self.k} must be >= 1")
 
@@ -320,18 +325,19 @@ class ResolvedView:
 def resolve_view(spec: ViewSpec, fit, *, k_scores: int, members_absent: Iterable[str]) -> ResolvedView:
     """Fix (α, g, k′) for one read: ``members_absent`` are the members absent from any of its rows."""
     bm, k_fit = _resolve_fit(fit)
-    absent = sorted(set(members_absent), key=bm.members.index) if members_absent else []
+    absent = sorted(set(members_absent) if members_absent is not None else set())
     unknown = [m for m in absent if m not in bm.members]
     if unknown:
         raise SpaceError(f"absent members {unknown} are not in the block")
+    absent = sorted(absent, key=bm.members.index)
     k = _k(spec.k, k_fit, k_scores)
-    if spec.g_rule == "as_stored":
-        return ResolvedView(spec, 1.0, {m: 1.0 for m in bm.members}, k, k_scores, absent)
     if k < k_scores and absent:
         raise SpaceError(f"view {spec.name!r}: k' {k} < the scores' k {k_scores}, but members {absent} are absent "
                          "from some rows. Those rows were placed by least squares at the scores' k, and "
                          "truncating them is not a re-projection (rule 5.5): project at k' "
                          "(`space project --k`) and read the view there")
+    if spec.g_rule == "as_stored":
+        return ResolvedView(spec, 1.0, {m: 1.0 for m in bm.members}, k, k_scores, absent)
     pres = presence_g(bm.members, absent)
     if spec.g_rule == "presence":
         g = pres
