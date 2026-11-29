@@ -102,6 +102,7 @@ def _run_retrieval(args) -> None:
     subsets = parse_subsets(args.subset)
     q, qn, q_pool = _load_side(args.query_features, args.query_model, args.query_key, args.query_segments,
                                args.query_window, drop, "query")
+    q_concat = CONCAT_INFO.get(args.query_model)  # the target load overwrites it when both sides name one spec
     t, tn, t_pool = _load_side(args.target_features, args.target_model, args.target_key, args.target_segments,
                                args.target_window, drop, "target")
     guard = refuse_overlap({lab.split("|")[0] for lab in q.labels}, args.fit_ids, what="retrieval")
@@ -109,6 +110,8 @@ def _run_retrieval(args) -> None:
                                n_boot=args.n_boot, within_stimulus=args.within_stimulus)
     summary["leak_guard"] = guard
     summary["concatenated"] = _concat_record(args.query_model, args.target_model)
+    if args.query_model == args.target_model and q_concat is not None:
+        summary["concatenated"] = {args.query_model: {"query": q_concat, "target": CONCAT_INFO[args.target_model]}}
     if q_pool:
         summary["query_pooling"] = q_pool
     if t_pool:

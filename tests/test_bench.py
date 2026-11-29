@@ -1104,3 +1104,24 @@ def test_cli_boundary_reports_a_subset_with_too_few_films(tmp_path):
                  str(out), "--tag", "oncut", "--n-boot", "20", "--n-perm", "50"]) == 0
     side = json.loads((out / "boundary__oncut.json").read_text())
     assert side["summary"]["change"]["far_from_cut_film_sd"] == {"n_films": 0}
+
+
+def test_cli_retrieval_records_both_sides_of_one_concatenated_spec(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(47)
+    ids = [f"s{i:02d}" for i in range(40)]
+    Z = rng.normal(size=(40, 4))
+    tables = {}
+    for side, nan_col in (("q", False), ("t", True)):
+        Xb = Z @ rng.normal(size=(4, 3)) + 0.1 * rng.normal(size=(40, 3))
+        if nan_col:
+            Xb[3, 2] = np.nan
+        a = _sm("a", ids, Z @ rng.normal(size=(4, 5)) + 0.1 * rng.normal(size=(40, 5)))
+        tables[side] = tmp_path / f"{side}_features.parquet"
+        pd.concat([_long(a, "v"), _long(_sm("b", ids, Xb), "v")]).drop(columns="chunk_idx").to_parquet(tables[side])
+    out = tmp_path / "out"
+    assert main(["bench", "retrieval", "--query-features", str(tables["q"]), "--query-model", "a+b",
+                 "--target-features", str(tables["t"]), "--target-model", "a+b", "--target-key", "stimulus_id",
+                 "-o", str(out), "--tag", "self", "--n-boot", "20"]) == 0
+    rec = json.loads((out / "retrieval__self.json").read_text())["summary"]["concatenated"]["a+b"]
+    assert rec["query"]["nan_columns_dropped"]["b"] == 0 and rec["target"]["nan_columns_dropped"]["b"] == 1
