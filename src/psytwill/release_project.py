@@ -38,6 +38,9 @@ Conventions (psytwill-space project-design, DECIDED 2026-10-02):
 - **Unplaced rows stay.** A row the block cannot place is written as NaN and
   declared ``undefined`` in ``nulls``, so every source row has a row and an
   absence is visible.
+- **Keys read back exactly.** Table key columns are written at full
+  round-trip precision, so keys read back exactly, and coordinate columns at
+  ``%.6g``.
 - **Releases do not overwrite each other.** Re-running the same release
   rewrites the family; a different release first moves the existing family
   into ``<stem>_<old version>/`` beside it.
@@ -414,6 +417,21 @@ def _colnames(model: str, k: int) -> list[str]:
     return [f"{model}_{j:0{w}d}" for j in range(k)]
 
 
+# CSV output: key columns are written at full round-trip precision (Python
+# repr, the shortest text that reads back as the same float), so a key never
+# rounds into another key or off its grid; coordinate columns keep %.6g.
+CSV_VALUE_FORMAT = "%.6g"
+
+
+def _csv_keys_exact(table: pd.DataFrame, key: Sequence[str]) -> pd.DataFrame:
+    """``table`` with its float key columns as repr text (null stays empty)."""
+    out = table.copy()
+    for col in key:
+        if pd.api.types.is_float_dtype(out[col]):
+            out[col] = [None if pd.isna(v) else repr(float(v)) for v in out[col]]
+    return out
+
+
 def _table_path(stem: Path, table: str) -> Path:
     return stem.parent / (f"{stem.name}_{table}.csv" if table else f"{stem.name}.csv")
 
@@ -464,7 +482,7 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
         for model, X in r.columns.items():
             df = pd.concat([df, pd.DataFrame(X, columns=_colnames(model, X.shape[1]))], axis=1)
         path = _table_path(stem, g.table)
-        df.to_csv(path, index=False, float_format="%.6g")
+        _csv_keys_exact(df, g.key).to_csv(path, index=False, float_format=CSV_VALUE_FORMAT)
         output[g.table or "base"] = {"path": str(path), "rows": int(len(df)), "columns": list(df.columns)}
         for model, X in r.columns.items():
             is_block = model == model_name(g.block, release.model_prefix)

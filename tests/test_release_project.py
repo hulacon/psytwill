@@ -402,3 +402,33 @@ def test_archiving_finds_tables_written_from_another_directory(space, tmp_path, 
     assert main(_argv(space, Path("..") / "rel" / "psytwill_space", version="0.2.0")) == 0
     old = tmp_path / "rel" / "psytwill_space_0.1.0"
     assert (old / "psytwill_space.csv").exists() and (old / "psytwill_space_chunks.csv").exists()
+
+
+def test_csv_key_columns_round_trip_and_coordinates_keep_six_digits(space, tmp_path, monkeypatch):
+    """Float keys past 6 significant digits stay distinct and exact; coordinates stay %.6g."""
+    import psytwill.release_project as rp
+
+    real = rp.project_grain
+    times = [1000.125, 100000.0, 100000.5, 12345.678901]
+
+    def timed(release, grain, spaces, id_map):
+        res = real(release, grain, spaces, id_map)
+        if grain.table:  # keep only the base (V) grain, re-keyed by a fine time grid
+            return res
+        res.grain = rp.Grain(table="", block=grain.block, key=["stimulus_id", "time"], features=grain.features)
+        res.keys = [(sid, times[i % len(times)]) for i, (sid,) in enumerate(res.keys)]
+        return res
+
+    monkeypatch.setattr(rp, "project_grain", timed)
+    out = tmp_path / "fam"
+    assert main(_argv(space, out)) == 0
+    text = pd.read_csv(out.parent / "fam.csv", dtype=str, keep_default_na=False)
+    assert text["time"].map(float).tolist() == [times[i % len(times)] for i in range(len(text))]  # exact
+    assert text["time"].iloc[:4].tolist() == ["1000.125", "100000.0", "100000.5", "12345.678901"]
+    fam = pd.read_csv(out.parent / "fam.csv")
+    assert not fam.duplicated(subset=["stimulus_id", "time"]).any()
+    coord = text[[c for c in text.columns if c.startswith("pspace_v_")]].stack()
+    coord = coord[coord != ""]
+    assert len(coord) and all(v == "%.6g" % float(v) for v in coord)
+    chunks = pd.read_csv(out.parent / "fam_chunks.csv", dtype=str, keep_default_na=False)
+    assert chunks["chunk_idx"].str.fullmatch(r"\d+").all()  # integer keys stay integers
