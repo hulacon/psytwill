@@ -571,3 +571,45 @@ def test_ids_that_look_like_missing_values_keep_their_spelling(tmp_path):
     assert t["stimulus_id"].isna().sum() == 2  # the blank cell is a missing id, not the text "nan"
     assert set(t["voice"].dropna()) == {"NA", "v1"}
 
+
+def _caption_input(tmp_path, name, captions, *, nested=False):
+    df = pd.DataFrame({"stimulus_id": [f"s{i:02d}" for i in range(len(captions))],
+                       "caption_text": captions,
+                       "resmem_memorability": np.linspace(0, 1, len(captions))})
+    entry = {"checkpoint": "a-captioner"}
+    if nested:
+        entry["features"] = {"columns": ["caption_text"], "count": 1, "dtype": "string"}
+    else:
+        entry["dtype"] = "string"
+    sidecar = {"schema_version": "1.0", "extractor": "viz2psy", "extractor_version": "0.7.0",
+               "models": {"caption": entry, "resmem": {"checkpoint": "resmem-pretrained"}}}
+    return _write(tmp_path / name, df, sidecar)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_declared_string_columns_land_in_value_str_however_they_parse(tmp_path, nested):
+    empty = _caption_input(tmp_path, "empty.csv", [None, None], nested=nested)
+    numeric = _caption_input(tmp_path, "num.csv", ["1990", "2001"], nested=nested)
+    gap = _caption_input(tmp_path, "gap.csv", ["1990", None, "007"], nested=nested)
+    for f in (empty, numeric, gap):
+        out = tmp_path / f"{f.stem}_features.parquet"
+        build_features([f], out)
+        t = pd.read_parquet(out)
+        cap = t[t["model"] == "caption"]
+        assert cap["value"].isna().all(), f.name
+        res = t[t["model"] == "resmem"]
+        assert res["value"].notna().all() and res["value_str"].isna().all()
+    t = pd.read_parquet(tmp_path / "gap_features.parquet")
+    assert t.loc[t["model"] == "caption", "value_str"].tolist() == ["1990", pd.NA, "007"]
+
+
+def test_a_boolean_column_with_a_gap_stays_numeric(tmp_path):
+    a = tmp_path / "a.csv"
+    a.write_text("stimulus_id,flag_on,minilm_000,minilm_001\ns01,True,0.1,0.2\n"
+                 "s02,,0.3,0.4\ns03,False,0.5,0.6\n")
+    build_features([a], tmp_path / "f.parquet")
+    t = pd.read_parquet(tmp_path / "f.parquet")
+    flag = t[t["feature"] == "flag_on"].set_index("stimulus_id")
+    assert flag["value_str"].isna().all()
+    assert flag.loc["s01", "value"] == 1.0 and flag.loc["s03", "value"] == 0.0
+    assert np.isnan(flag.loc["s02", "value"])

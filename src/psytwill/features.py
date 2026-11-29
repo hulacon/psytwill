@@ -175,7 +175,18 @@ def _melt_input(
     for col in CARRIED_KEYS:
         keys[col] = df[col] if col in df.columns else None
 
-    numeric = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
+    # Contract B §4.1: a model whose sidecar declares `"dtype": "string"` is
+    # text however one CSV's cells happen to parse (all blank, or "1990").
+    declared = [c for c in feature_cols if _declares_string(meta, models.get(c))]
+    retype = [c for c in declared if not pd.api.types.is_string_dtype(df[c])]
+    if retype:
+        text = read_scores(path, text_columns=retype, columns=retype)
+        for c in retype:
+            df[c] = text[c].to_numpy()
+    for c in feature_cols:
+        if c not in declared and _is_gappy_boolean(df[c]):
+            df[c] = df[c].astype("float64")  # True/False with a blank: still a number, not text
+    numeric = [c for c in feature_cols if c not in declared and pd.api.types.is_numeric_dtype(df[c])]
     strings = [c for c in feature_cols if c not in numeric]
     parts = []
     for cols, value_column in ((numeric, "value"), (strings, "value_str")):
@@ -233,6 +244,24 @@ def _melt_input(
     if unattributed:
         entry["unattributed_columns"] = unattributed
     return long, entry
+
+
+def _declares_string(meta: dict[str, Any] | None, model: str | None) -> bool:
+    """Whether a model's sidecar entry declares its columns string-valued (the
+    key sits on the entry or, as viz2psy writes it, on its ``features``)."""
+    entry = (meta or {}).get("models", {}).get(model) if model else None
+    if not isinstance(entry, dict):
+        return False
+    features = entry.get("features")
+    return entry.get("dtype") == "string" or (isinstance(features, dict) and features.get("dtype") == "string")
+
+
+def _is_gappy_boolean(col: pd.Series) -> bool:
+    """A True/False column with a missing cell, which read_csv leaves as object."""
+    if col.dtype != object:
+        return False
+    present = col.dropna()
+    return len(present) > 0 and all(isinstance(v, (bool, np.bool_)) for v in present)
 
 
 def _label_sources(path: str | Path, meta: dict[str, Any] | None,
