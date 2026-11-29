@@ -926,7 +926,7 @@ def restage(corpus: str, args) -> list[dict]:
             lo, hi = pc.shift, pc.shift + pc.duration
             mine_tr = [{**r, "stimulus_id": sid, "onset": f"{float(r['onset']) - lo:.3f}",
                         "offset": f"{float(r['offset']) - lo:.3f}"}
-                       for r in tr_rows if lo - 1e-6 <= float(r["onset"]) < hi]
+                       for r in tr_rows if lo - 1e-6 <= float(r["onset"]) < hi - 1e-6]
             if mine_tr:
                 _write_csv(tr_new, mine_tr, list(tr_rows[0]))
             rows.append({"unit": pc.new_unit, "stimulus_id": sid, "path": str(wav_new), "sr": sr,
