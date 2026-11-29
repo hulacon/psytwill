@@ -497,3 +497,13 @@ def test_auto_follow_keeps_the_view_span_at_playback_end(tmp_path):
     a, b = out["zoomedOut"]
     assert a is not None and b is not None and b - a > 4
     assert out["step"] is not None and out["step"] > 0
+
+
+def test_registry_empty_cells_stay_none_on_all_text_rows(tmp_path):
+    # a row whose filled cells are all strings: per-row dtype inference
+    # must not turn its empty cells back into NaN
+    reg = tmp_path / "movies.tsv"
+    reg.write_text("stimulus_id\tmovie_name\tstyle\tduration_s\nf1\tFilm One\t\t\n")
+    row = M.load_registry(reg)["f1"]
+    assert row["style"] is None and row["duration_s"] is None
+    json.dumps(row, allow_nan=False)

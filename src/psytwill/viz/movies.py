@@ -574,8 +574,10 @@ def load_registry(registry: Path) -> dict[str, dict]:
         raise InputError(f"{path} has no stimulus_id column — not a "
                          "stimulus-registry table")
     # empty cells are None, not NaN: the payload is strict JSON
+    # (records, not iterrows: a per-row Series re-infers its dtype and can
+    # turn None back into NaN when the row's other cells are all text)
     df = df.astype(object).where(df.notna(), None)
-    return {r["stimulus_id"]: r.to_dict() for _, r in df.iterrows()}
+    return {r["stimulus_id"]: r for r in df.to_dict("records")}
 
 
 def payload_js(payload: dict) -> str:
