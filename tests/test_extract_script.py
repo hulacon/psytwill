@@ -749,3 +749,35 @@ def test_run_redo_rebuilds_a_whisper_transcript_input(tmp_path, monkeypatch):
     dst.write_text("stimulus_id,text,onset,offset\nx,stale words,0.0,1.0\n")
     extract.cmd_run(_run_args(corpus="narratives", source="transcript", redo=True))
     assert "asr words" in dst.read_text()
+
+
+# ---- carry --unkeyed link: resumable and safe across array tasks ---------------------------
+
+def _unkeyed_roots(tmp_path):
+    old, new = tmp_path / "old" / "c", tmp_path / "new" / "c"
+    for name in ("a.csv", "b.csv"):
+        p = old / "features" / "frames" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(name)
+    (new / "features").mkdir(parents=True)
+    return old, new
+
+
+def test_unkeyed_link_finishes_a_partly_linked_directory(tmp_path):
+    old, new = _unkeyed_roots(tmp_path)
+    (new / "features" / "frames").mkdir()
+    os_link = __import__("os").link
+    os_link(old / "features" / "frames" / "a.csv", new / "features" / "frames" / "a.csv")  # interrupted here
+    loose = extract._unkeyed(old, new, set())
+    assert [s.name for s, _ in loose] == ["frames"]
+    assert sum(extract._link_tree(s, d) for s, d in loose) == 1
+    assert (new / "features" / "frames" / "b.csv").read_text() == "b.csv"
+    assert extract._unkeyed(old, new, set()) == []
+
+
+def test_unkeyed_link_tolerates_another_task_linking_first(tmp_path):
+    old, new = _unkeyed_roots(tmp_path)
+    loose = extract._unkeyed(old, new, set())
+    for s, d in loose:  # a concurrent task got there between listing and linking
+        extract._link_tree(s, d)
+    assert sum(extract._link_tree(s, d) for s, d in loose) == 0

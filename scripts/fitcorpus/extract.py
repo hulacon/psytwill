@@ -1738,24 +1738,28 @@ def _unkeyed(old: Path, new: Path, old_units: set[str]) -> list[tuple[Path, Path
                 continue
             if sub == "inputs" and (p.name == "units.csv" or p.name.endswith(("_segments.csv", "_transcript.csv"))):
                 continue
-            if not (new / sub / p.name).exists():
-                out.append((p, new / sub / p.name))
+            dst = new / sub / p.name
+            # a directory an interrupted link left part-done is still owed its missing files
+            if not dst.exists() or (p.is_dir() and any(
+                    f.is_file() and not (dst / f.relative_to(p)).exists() for f in p.rglob("*"))):
+                out.append((p, dst))
     return out
+
+
+def _link_one(src: Path, dst: Path) -> int:
+    """Hard-link one file; 0 when it is there already (a resumed run, or another array task)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        return 0
+    return 1
 
 
 def _link_tree(src: Path, dst: Path) -> int:
     if src.is_file():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        os.link(src, dst)
-        return 1
-    n = 0
-    for p in sorted(src.rglob("*")):
-        if p.is_file():
-            q = dst / p.relative_to(src)
-            q.parent.mkdir(parents=True, exist_ok=True)
-            os.link(p, q)
-            n += 1
-    return n
+        return _link_one(src, dst)
+    return sum(_link_one(p, dst / p.relative_to(src)) for p in sorted(src.rglob("*")) if p.is_file())
 
 
 def cmd_carry(args: argparse.Namespace) -> int:
