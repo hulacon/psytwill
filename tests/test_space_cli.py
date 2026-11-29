@@ -675,3 +675,23 @@ def test_project_takes_no_groups_from_label(two_corpora, tmp_path):
         main(["space", "project", "--space", str(tmp_path / "T.json"), "--features", str(two_corpora[0]),
               "--groups-from-label", "-o", str(tmp_path / "s.parquet")])
     assert e.value.code == 2
+
+
+def test_cli_missing_member_refusal_lists_only_member_tables(two_corpora, tmp_path, capsys):
+    """A member found only in a --target-features table is not listed as available."""
+    members = []
+    for path in two_corpora:
+        df = pd.read_parquet(path)
+        m = tmp_path / f"members_{path.name}"
+        df[df["model"] == "a"].to_parquet(m, index=False)
+        members.append(m)
+    cand = pd.read_parquet(two_corpora[0])
+    cand = pd.concat([cand, cand[cand["model"] == "b"].assign(model="c")])
+    cp = tmp_path / "cand.parquet"
+    cand.to_parquet(cp, index=False)
+    fit_args = [x for x in FIT_ARGS if x not in ("--members", "a,b")]
+    assert main(["space", "fit", "--features", *map(str, members), "--target-features", str(cp),
+                 "--targets", "c", "--key", "stimulus_id,time", "--window", "0.5", "--members", "a,b",
+                 "-o", str(tmp_path / "space"), "--stem", "P", *fit_args]) == 1
+    err = capsys.readouterr().err
+    assert "member(s) ['b'] not in the given tables; available ['a']" in err

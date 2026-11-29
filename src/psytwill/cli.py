@@ -707,7 +707,9 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     tables_of = {m: (where if m in targets else where_members).get(source[m][0], []) for m in members}
     missing = [m for m in members if not tables_of[m]]
     if missing:
-        raise SpaceError(f"member(s) {missing} not in the given tables; available {sorted(where)}")
+        # a non-target is read from --features alone, so list only what those tables offer it
+        avail = sorted(where if all(m in targets for m in missing) else where_members)
+        raise SpaceError(f"member(s) {missing} not in the given tables; available {avail}")
     _assert_tables_framing(sorted({p for m in members for p in tables_of[m]}))
     ids: set[str] = set()
     if args.exclude_ids:
