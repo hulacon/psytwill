@@ -620,3 +620,48 @@ def test_duration_covers_every_timed_payload_part(features_dir, films_dir, sourc
     p = M.film_payload("film-a", M.load_tables(features_dir), films_dir,
                        projections=proj)
     assert p["duration"] == 40.0
+
+
+def _word_lane_payload(values, align="word"):
+    words = [[0.0, 1.0, 0, 0, "a"], [1.0, 2.0, 0, 1, "b"], [2.0, 3.0, 0, 2, "c"]]
+    return _js_payload(duration=3.0, words=words, series=[
+        {"m": "text", "model": "lane", "f": "lane", "align": align, "v": values}])
+
+
+def test_all_negative_bars_stay_inside_their_lane(tmp_path):
+    out = _run_page(tmp_path, """
+        onFilm('film-a'); addSeries(state.payload.series[0]);
+        __calls.length = 0; draw();
+        const lane = laneBoxes[0];
+        const bars = __calls.filter(c => c[0] === 'cv' && c[1] === 'roundRect' && c[6] === 1.5);
+        return {y: lane.y, h: lane.h, bars: bars.map(c => [c[3], c[5]])};
+    """, films={"film-a": _word_lane_payload([-3.0, -2.0, -1.0])})
+    assert len(out["bars"]) == 3
+    for top, hh in out["bars"]:
+        assert out["y"] <= top and top + hh <= out["y"] + out["h"]
+
+
+def test_sparse_line_is_drawn_through_a_zoomed_view_and_clipped(tmp_path):
+    p = _js_payload(duration=10.0, series=[
+        {"m": "visual", "model": "lane", "f": "lane", "align": "times",
+         "t": [0.0, 10.0], "v": [1.0, 2.0]}])
+    out = _run_page(tmp_path, """
+        onFilm('film-a'); addSeries(state.payload.series[0]);
+        state.view = [4, 6]; __calls.length = 0; draw();
+        return __calls.filter(c => c[0] === 'cv').map(c => c[1]);
+    """, films={"film-a": p})
+    assert "lineTo" in out
+    assert "clip" in out
+
+
+def test_constant_lane_labels_its_real_value(tmp_path):
+    p = _js_payload(duration=10.0, series=[
+        {"m": "visual", "model": "lane", "f": "lane", "align": "grid",
+         "t0": 0.0, "dt": 1.0, "v": [5.0] * 10}])
+    out = _run_page(tmp_path, """
+        onFilm('film-a'); addSeries(state.payload.series[0]);
+        __calls.length = 0; draw();
+        return __calls.filter(c => c[0] === 'cv' && c[1] === 'fillText').map(c => c[2]);
+    """, films={"film-a": p})
+    assert "6.00" not in out
+    assert out.count("5.00") >= 2

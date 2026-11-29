@@ -383,12 +383,17 @@ function draw() {
     let lo = Infinity, hi = -Infinity;
     vs.forEach(v => { if (v < lo) lo = v; if (v > hi) hi = v; });
     if (!isFinite(lo)) return;
-    if (hi === lo) { hi = lo + 1; }
-    const pad = 0.08 * (hi - lo);
-    const yOf = v => y + h - 16 - (v - (lo - pad)) / ((hi + pad) - (lo - pad)) * (h - 30);
+    // scale range; a constant series gets a unit band around its value,
+    // while the min/max labels below keep the real lo/hi
+    let s0 = lo, s1 = hi;
+    if (s1 === s0) { s0 -= 0.5; s1 += 0.5; }
+    const pad = 0.08 * (s1 - s0);
+    const yOf = v => y + h - 16 - (v - (s0 - pad)) / ((s1 + pad) - (s0 - pad)) * (h - 30);
 
+    ctx.save();
+    ctx.beginPath(); ctx.rect(PAD_L, y, W - PAD_L - PAD_R, h); ctx.clip();
     if (s.align === "word" || s.align === "chunk") {
-      const base = yOf(Math.max(0, lo));
+      const base = yOf(Math.min(Math.max(0, lo), hi));   // zero, clamped into the lane
       seriesSpans(s).forEach(sp => {
         const x0 = xOf(sp.on), x1 = xOf(sp.off);
         if (x1 < PAD_L || x0 > W - PAD_R) return;
@@ -400,14 +405,18 @@ function draw() {
     } else {
       ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = "round";
       ctx.beginPath();
-      let started = false;
-      for (let i = 0; i < ts.length; i++) {
-        if (ts[i] < v0 - 1 || ts[i] > v1 + 1) { continue; }
+      // the visible points plus one neighbour past each edge, so a segment
+      // crossing the view is drawn however sparse the series (ts sorted)
+      let i0 = 0, i1 = ts.length - 1;
+      while (i0 < i1 && ts[i0 + 1] < v0) i0++;
+      while (i1 > i0 && ts[i1 - 1] > v1) i1--;
+      for (let i = i0; i <= i1; i++) {
         const x = xOf(ts[i]), yy = yOf(vs[i]);
-        if (!started) { ctx.moveTo(x, yy); started = true; } else ctx.lineTo(x, yy);
+        if (i === i0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
       }
       ctx.stroke();
     }
+    ctx.restore();
 
     // lane label + min/max + cursor value (ink tokens, never series color)
     ctx.textBaseline = "top";
