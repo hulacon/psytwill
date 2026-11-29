@@ -276,6 +276,12 @@ def identify(S: np.ndarray, correct: np.ndarray, allowed: np.ndarray | None = No
         allowed = np.ones_like(S, dtype=bool)
     allowed = allowed.copy()
     allowed[np.arange(n), correct] = True
+    bad = allowed & ~np.isfinite(S)
+    if bad.any():
+        # nothing compares above or equal to NaN, so a NaN correct score would rank first and a NaN
+        # distractor would count as beaten
+        raise BenchError(f"{int(bad.any(axis=1).sum())} row(s) carry a non-finite similarity among their "
+                         "candidates; identification cannot rank them")
     s_true = S[np.arange(n), correct][:, None]
     distract = allowed.copy()
     distract[np.arange(n), correct] = False

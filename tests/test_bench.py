@@ -938,3 +938,17 @@ def test_compare_boundary_paired_on_shared_film_draws():
     assert same["change"]["diff"]["mean"] == 0 and same["change"]["ratio"]["lo"] == pytest.approx(1.0)
     _, s = compare_boundary(a, b, n_boot=300)
     assert s["change"]["diff"]["lo"] > 0 and s["change"]["ratio"]["mean"] > 1
+
+
+# ------------------------------------------------ non-finite scores, drop-ids before screening
+
+
+def test_identify_refuses_a_non_finite_score():
+    # a NaN correct score used to rank first (nothing compares above it) and a NaN distractor counted as beaten
+    S = np.array([[np.nan, 0.5, 0.2], [0.9, np.nan, 0.1]])
+    with pytest.raises(BenchError, match="non-finite"):
+        identify(S, np.array([0, 0]))
+    # a non-finite cell outside the candidate mask is not scored, so it does not stop the run
+    S = np.array([[1.0, 0.5, np.nan]])
+    r = identify(S, np.array([0]), np.array([[True, True, False]])).iloc[0]
+    assert r["n_candidates"] == 2 and r["pct_beaten"] == 1.0
