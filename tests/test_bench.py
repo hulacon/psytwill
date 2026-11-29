@@ -991,3 +991,22 @@ def test_compare_refuses_retrieval_runs_that_pooled_or_dropped_the_query_side_di
     C.check_params("retrieval", base, dict(base))
     with pytest.raises(BenchError, match=k):
         C.check_params("retrieval", base, base | {k: "other"})
+
+
+def test_split_half_reliability_survives_anticorrelated_halves_and_ignores_non_raters():
+    from psytwill.bench.rating import split_half_reliability
+
+    # two participants rate one way, two the opposite: some halves correlate at exactly -1
+    R = np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [3.0, 2.0, 1.0], [3.0, 2.0, 1.0]])
+    rel = split_half_reliability(R, n_splits=50)
+    assert np.isnan(rel["reliability"]) or rel["reliability"] < 1
+    # a participant who rated nothing on this dimension is not one of its raters
+    rng = np.random.default_rng(25)
+    truth = rng.normal(size=40)
+    raters = truth + 0.5 * rng.normal(size=(6, 40))
+    with_blank = np.vstack([raters, np.full((6, 40), np.nan)])
+    a = split_half_reliability(raters, n_splits=30, seed=1)
+    b = split_half_reliability(with_blank, n_splits=30, seed=1)
+    assert b["half_size"] == 3 and b["reliability"] == pytest.approx(a["reliability"])
+    with pytest.raises(BenchError, match="at least 4"):
+        split_half_reliability(np.vstack([raters[:3], np.full((3, 40), np.nan)]))
