@@ -268,6 +268,7 @@ class GrainResult:
     columns: dict[str, np.ndarray] = field(default_factory=dict)  # model -> n x k (NaN = unplaced)
     leak: dict = field(default_factory=dict)  # model -> guard evidence
     uncovered: list[str] = field(default_factory=list)  # registry ids with no row (--partial-coverage)
+    window_reads: dict = field(default_factory=dict)  # member -> item-mask record (packed units)
 
 
 def _restrict(space, keep: set[str]):
@@ -277,6 +278,35 @@ def _restrict(space, keep: set[str]):
     return SpaceMatrix(name=space.name, labels=[space.labels[i] for i in idx], X=space.X[idx],
                        features=space.features, modality=space.modality, extractor=space.extractor,
                        n_replicates=space.n_replicates)
+
+
+def _item_masked(fit, grain: Grain, spaces: dict) -> tuple[dict, dict]:
+    """Members read through their item masks, as ``space project`` reads them.
+
+    Only a time-keyed grain over tables that record segments (packed units)
+    is masked: a member whose window reads two items is absent from that row.
+    Returns ``({member: absent row labels}, {member: record})``.
+    """
+    from psytwill.windows import merged_segments, read_absent
+
+    hop = fit.manifest.get("window")
+    if not hop or "time" not in grain.key:
+        return {}, {}
+    segs = merged_segments(grain.features)
+    if not segs:
+        return {}, {}
+    absent, record = {}, {}
+    for m in list(spaces):
+        cols = (fit.manifest.get("per_member", {}).get(m, {}) or {}).get("labels")
+        if not cols or m in grain.skip_members:
+            continue
+        sp, mask, rec = read_absent(spaces[m], cols, segs, hop)
+        spaces[m] = sp
+        if mask.any():
+            absent[m] = {sp.labels[i] for i in np.flatnonzero(mask)}
+        if rec.get("absent_rows"):
+            record[m] = rec
+    return absent, record
 
 
 def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str, str]) -> GrainResult:
@@ -298,7 +328,8 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
         feats = list(fit.map.whiteners[m].features)
         spaces[m] = SpaceMatrix(name=m, labels=universe, X=np.full((len(universe), len(feats)), np.nan),
                                 features=feats)
-    S, placed = fit.project(spaces)
+    absent, reads = _item_masked(fit, grain, spaces)
+    S, placed = fit.project(spaces, absent=absent or None)
     pos = {lab: i for i, lab in enumerate(universe)}
     full = np.full((len(universe), fit.k), np.nan)
     full[[pos[lab] for lab in placed]] = S
@@ -322,7 +353,7 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
         raise SpaceError(f"table {grain.table or '(base)'}: two source rows map to one output key")
     order = sorted(range(len(keys)), key=lambda i: tuple((0, v, "") if isinstance(v, (int, float)) else (1, 0, str(v))
                                                          for v in keys[i]))
-    res = GrainResult(grain=grain, keys=[keys[i] for i in order], src_ids=src_ids)
+    res = GrainResult(grain=grain, keys=[keys[i] for i in order], src_ids=src_ids, window_reads=reads)
     full = full[order]
     pre = release.model_prefix
     res.columns[model_name(grain.block, pre)] = full
@@ -466,6 +497,7 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                     "n_source_ids": len(r.src_ids),
                     "members_absent": list(r.grain.skip_members),
                     "registry_uncovered": r.uncovered,
+                    "window_reads": r.window_reads,
                 } for r in results},
             "absent": rel.get("absent", []),
             "archived_previous": archived,

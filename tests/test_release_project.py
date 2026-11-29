@@ -293,3 +293,40 @@ def test_a_whitened_relation_is_fed_whitened_block_scores(space, tmp_path):
     cols = sorted(c for c in ref.columns if c.startswith("VL_"))
     ours = img[[c for c in img.columns if c.startswith("pspace_vl_")]].to_numpy()
     np.testing.assert_allclose(ours, got[cols].to_numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_packed_units_are_item_masked_as_space_project_masks_them(tmp_path):
+    """A time-keyed grain over packed units reads each member through its item masks."""
+    from tests.test_windows import FIT as WFIT, N_UNITS, _packed_table
+
+    table, inputs = _packed_table(tmp_path)
+    assert main(["features", str(table), "--refresh-segments", str(inputs)]) == 0
+    held = [f"ext-tc-unit-{u:03d}" for u in range(N_UNITS // 2)]
+    ex = tmp_path / "held.txt"
+    ex.write_text("\n".join(held) + "\n")
+    sp = tmp_path / "space"
+    assert main(["space", "fit", "--features", str(table), *WFIT, "--exclude-ids", str(ex),
+                 "-o", str(sp), "--stem", "T_t"]) == 0
+    ref = tmp_path / "ref.parquet"
+    assert main(["space", "project", "--features", str(table), "--key", "stimulus_id,time", "--window", "0.5",
+                 "--space", str(sp / "T_t.json"), "-o", str(ref)]) == 0
+    write_usage(tmp_path)
+    rels = tmp_path / "releases"
+    assert main(["space", "release", "write", "--name", "sp", "--version", "0.1.0", "--blocks",
+                 str(sp / "T_t.json"), "--data-root", str(tmp_path), "-o", str(rels)]) == 0
+    reg = tmp_path / "registry.tsv"
+    pd.DataFrame({"stimulus_id": held}).to_csv(reg, sep="\t", index=False)
+    out = tmp_path / "store" / "psytwill_space"
+    assert main(["space", "release", "project", "--release", str(rels / "sp_0.1.0.json"), "--set", "toy",
+                 "--registry", str(reg), "--grain", "-", "T", "stimulus_id,time", str(table), "-o", str(out)]) == 0
+    fam = pd.read_csv(out.parent / "psytwill_space.csv")
+    r = pd.read_parquet(ref)
+    r = r[r["stimulus_id"].astype(str).isin(held)]
+    r = r.assign(stimulus_id=r["stimulus_id"].astype(str), time=r["time"].astype(float))
+    got = fam[["stimulus_id", "time"]].merge(r, on=["stimulus_id", "time"], how="left")
+    assert len(got) == len(fam) == len(held) * 40
+    ours = fam[[c for c in fam.columns if c.startswith("pspace_t_")]].to_numpy()
+    np.testing.assert_allclose(ours, got[sorted(c for c in r.columns if c.startswith("T_"))].to_numpy(),
+                               rtol=1e-5, atol=1e-5)
+    meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
+    assert meta["input"]["grains"]["base"]["window_reads"]["a"]["item_masked_rows"] == 7 * len(held)
