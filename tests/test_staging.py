@@ -111,6 +111,9 @@ class TestTextNormalisation:
         t = "HELLO <COMMA> WORLD <PERIOD> <SIL> REALLY <QUESTIONMARK> YES <EXCLAMATIONPOINT>"
         assert normalize_gigaspeech_text(t) == "hello, world. really? yes!"
 
+    def test_gigaspeech_punctuation_after_a_dropped_tag_attaches(self):
+        assert normalize_gigaspeech_text("SO <NOISE> <COMMA> WELL  <PERIOD>") == "so, well."
+
     def test_librispeech_lowercases_only(self):
         assert normalize_librispeech_text("THE  QUICK BROWN ") == "the quick brown"
 
