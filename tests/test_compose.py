@@ -241,7 +241,7 @@ def test_sidecar_carries_contract(composed, visual_store):
     assert meta["schema_version"] == COMPOSE_SCHEMA_VERSION
     assert meta["table"] == "composed"
     assert meta["grid"] == {"window": W, "stamp": "start", "fill": "full",
-                            "min_coverage": 0.5}
+                            "min_coverage": 0.5, "contested_bins": 0}
     assert meta["models"]["clip"]["checkpoint"] == "ViT-test/ckpt"
     assert meta["models"]["clip"]["comparable"] is None
     assert meta["runs"][SLUG]["n_presentations"] == 4
@@ -808,3 +808,36 @@ def test_an_on_grid_gridded_item_is_not_moved(tmp_path):
     build_composed([ev], [store], tmp_path / "out", window=W, sparse=True)
     t = pd.read_parquet(tmp_path / "out" / "features" / "movies_audio_frames_features.parquet")
     assert sorted(t["time"]) == [10.25, 10.75, 13.25]
+
+
+def test_a_contested_bin_has_one_owner_and_is_counted(tmp_path):
+    # run 1: two short items in bin 10.0 (a coverage tie -> the later onset),
+    # and a longer item beside a short one in bin 20.0 (larger coverage wins);
+    # run 2: adjacent items each covering half of bin 30.5 (tie -> later)
+    ids = ("a", "b", "c", "d", "e", "f")
+    img = _store(tmp_path / "img.parquet", [
+        {"stimulus_id": s, "model": "static", "feature": "static_000", "value": float(i),
+         "modality": "visual", "extractor": "viz2psy"} for i, s in enumerate(ids)])
+    aud = _store(tmp_path / "aud.parquet", [
+        {"stimulus_id": s, "time": t, "model": "frames", "feature": "frames_000",
+         "value": float(i), "modality": "audio", "extractor": "aud2psy"}
+        for i, s in enumerate(ids) for t in (0.25, 0.75)])
+    ev1 = _events(tmp_path / "sub-01_ses-13_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 0.1, "stimulus_id": "a"},
+        {"onset": 10.3, "duration": 0.1, "stimulus_id": "b"},
+        {"onset": 20.0, "duration": 0.3, "stimulus_id": "c"},
+        {"onset": 20.3, "duration": 0.1, "stimulus_id": "d"}])
+    ev2 = _events(tmp_path / "sub-01_ses-13_task-T_run-02_events.tsv", [
+        {"onset": 30.0, "duration": 0.75, "stimulus_id": "e"},
+        {"onset": 30.75, "duration": 0.75, "stimulus_id": "f"}])
+    build_composed([ev1, ev2], [img, aud], tmp_path / "out", window=W, sparse=True)
+    feat = tmp_path / "out" / "features"
+    for stem, model, offset in (("movies_frames", "static", 0.0),
+                                ("movies_audio_frames", "frames", W / 2)):
+        t = pd.read_parquet(feat / f"{stem}_features.parquet")
+        assert not t.duplicated(["stimulus_id", "time", "model", "feature"]).any()
+        owner = dict(zip(t["time"] - offset, t["source_stimulus_id"]))
+        assert owner[10.0] == "b" and owner[20.0] == "c"
+        assert owner[30.0] == "e" and owner[30.5] == "f" and owner[31.0] == "f"
+        meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
+        assert meta["grid"]["contested_bins"] == 3
