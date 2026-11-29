@@ -1073,3 +1073,15 @@ def test_compare_congruence_leaves_out_an_undefined_congruence():
     b.loc[0, "congruence"] = np.nan
     _, s = C.compare_congruence(a, b, ["rating"], n_boot=20)
     assert all(np.isfinite(v["diff"]) for v in s["rating"]["per_subject"].values())
+
+
+def test_boundary_drops_a_boundary_with_fewer_than_min_pool_controls():
+    from psytwill.bench.boundary import MIN_POOL, match
+
+    rng = np.random.default_rng(45)
+    v = rng.normal(size=30)  # 15 s at 0.5 s bins
+    df = match({"f": v}, {"f": np.array([7.5])}, {"f": np.array([7.5])}, {"f": np.array([7.5, 12.25])},
+               {"f": "a"}, window=0.5, tol=1.0, exclude=2.0)
+    r = df.iloc[0]
+    assert 0 < r["n_pool"] < MIN_POOL  # two controls, 12.0 and 12.5 s, at the widest caliper
+    assert r["dropped"] and np.isnan(r["delta"])

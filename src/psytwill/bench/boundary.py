@@ -154,7 +154,7 @@ def match(series: dict[str, np.ndarray], bounds: dict[str, np.ndarray], all_boun
                 pool, cal = cj[gap <= c], c
                 if len(pool) >= MIN_POOL:
                     break
-            drop = len(pool) == 0 or not np.isfinite(wb)
+            drop = len(pool) < MIN_POOL or not np.isfinite(wb)
             delta = np.nan if drop else wb - float(np.mean(win[pool]))
             rows.append({"stimulus_id": s, "annotator": annotator[s], "time": float(bt), "d_cut": db,
                          "n_pool": int(len(pool)), "caliper": cal, "dropped": bool(drop), "window_value": wb,
