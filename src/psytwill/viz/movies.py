@@ -447,7 +447,9 @@ def film_media(film_dir: Path) -> dict:
             except ValueError:
                 continue
         if times:
-            media["frames"] = sorted(_round5(t) for t in times)
+            # exact stamps: the page rebuilds each file name from them
+            # (frame_<t.toFixed(3)>.jpg), so no significant-digit rounding
+            media["frames"] = sorted(times)
             media["frames_dir"] = f"{slug}/frames"
     if (film_dir / "audio.m4a").exists():
         media["audio"] = f"{slug}/audio.m4a"

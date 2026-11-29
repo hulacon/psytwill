@@ -333,6 +333,7 @@ function seriesSpans(s) {
 }
 
 function niceStep(span) {
+  if (!(span > 0)) return 1;
   const raw = span / 8, pow = Math.pow(10, Math.floor(Math.log10(raw)));
   for (const m of [1, 2, 5, 10]) if (raw <= m * pow) return m * pow;
   return 10 * pow;
@@ -671,7 +672,7 @@ cv.addEventListener("wheel", ev => {
   let na = pivot - (pivot - a) * f, nb = pivot + (b - pivot) * f;
   const d = state.payload.duration;
   na = Math.max(0, na); nb = Math.min(d, nb);
-  if (nb - na < 1) return;
+  if (nb - na < 1 && nb - na < span) return;   // floor zoom-ins, never zoom-outs
   state.view = [na, nb]; draw();
 }, {passive: false});
 
@@ -690,9 +691,10 @@ function tick() {
   if (!state.playing) return;
   state.cursor = audio.currentTime;
   const [a, b] = state.view;
-  if (state.cursor > b || state.cursor < a) {   // auto-follow
-    const span = b - a;
-    state.view = [state.cursor, Math.min(state.payload.duration, state.cursor + span)];
+  if (state.cursor > b || state.cursor < a) {   // auto-follow, span kept
+    const span = b - a, d = state.payload.duration;
+    const na = Math.max(0, Math.min(state.cursor, d - span));
+    state.view = [na, Math.min(d, na + span)];
   }
   update();
   state.raf = requestAnimationFrame(tick);

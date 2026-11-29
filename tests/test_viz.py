@@ -345,3 +345,155 @@ def test_registry_empty_cells_are_none_so_the_payload_is_strict_json(tmp_path):
     row = M.load_registry(reg)["f1"]
     assert row["style"] is None
     json.dumps(row, allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# the page script, run under node against a minimal DOM stand-in
+# ---------------------------------------------------------------------------
+
+_NODE_DRIVER = r"""
+const vm = require("vm"), fs = require("fs");
+const [page, films, snippet] = [2, 3, 4].map(i => fs.readFileSync(process.argv[i], "utf8"));
+const calls = [], els = {}, rafs = new Map();
+let rafId = 0;
+function makeCtx(owner) {
+  const store = {};
+  return new Proxy(store, {
+    get(t, k) {
+      if (k in t) return t[k];
+      return (...a) => { calls.push([owner, String(k), ...a]);
+                         if (k === "measureText") return {width: 10}; };
+    },
+    set(t, k, v) { t[k] = v; return true; },
+  });
+}
+function makeEl(tag, id) {
+  const listeners = {};
+  const el = {
+    tagName: String(tag || "div").toUpperCase(), id: id || "", style: {}, dataset: {},
+    hidden: false, clientWidth: 800, clientHeight: 400, innerHTML: "", textContent: "",
+    value: "", src: "", children: [], paused: true, currentTime: 0, _loads: 0,
+    classList: {add() {}, remove() {}},
+    addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+    _fire(t, ev) { (listeners[t] || []).forEach(fn => fn(Object.assign(
+      {target: el, preventDefault() {}}, ev || {}))); },
+    appendChild(c) { el.children.push(c); return c; },
+    append(...cs) { el.children.push(...cs); },
+    setAttribute(k, v) { el[k] = v; },
+    removeAttribute(k) { el[k] = ""; },
+    getBoundingClientRect() { return {left: 0, top: 0, right: el.clientWidth,
+      bottom: el.clientHeight, width: el.clientWidth, height: el.clientHeight}; },
+    getContext() { return el._ctx || (el._ctx = makeCtx(el.id)); },
+    pause() { el.paused = true; }, play() { el.paused = false; }, load() { el._loads++; },
+  };
+  return el;
+}
+const winListeners = {};
+const sandbox = {
+  console, JSON, Math, Object, Array, Set, Map, Number, String, isFinite, isNaN,
+  parseInt, parseFloat, encodeURIComponent, decodeURIComponent, Infinity, NaN,
+  devicePixelRatio: 1, alert() {}, setTimeout() { return 0; },
+  location: {hash: ""},
+  getComputedStyle() { return {getPropertyValue: () => "#123456"}; },
+  matchMedia() { return {addEventListener() {}}; },
+  addEventListener(t, fn) { (winListeners[t] = winListeners[t] || []).push(fn); },
+  requestAnimationFrame(fn) { rafs.set(++rafId, fn); return rafId; },
+  cancelAnimationFrame(id) { rafs.delete(id); },
+  document: {
+    getElementById(id) { return els[id] || (els[id] = makeEl("div", id)); },
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(s) { return {textContent: s}; },
+    querySelector() { return null; },
+    head: makeEl("head"), body: makeEl("body"), documentElement: makeEl("html"),
+  },
+  __calls: calls, __els: els, __rafs: rafs, __out: null,
+  __fireWin(t, ev) { (winListeners[t] || []).forEach(fn => fn(Object.assign(
+    {preventDefault() {}}, ev || {}))); },
+  PSYTWILL_VIZ: {films: JSON.parse(films)},
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(page + "\n;__out = (function () {\n" + snippet + "\n})();\n", sandbox);
+process.stdout.write(JSON.stringify(sandbox.__out));
+"""
+
+
+def _page_script(index=(), media_root=".."):
+    """The viewer's <script> body, placeholders filled as the build does."""
+    from importlib import resources
+
+    template = (resources.files("psytwill.viz") / "template_movies.html").read_text("utf-8")
+    html = (template.replace("__PSYTWILL_INDEX__", json.dumps(list(index)))
+            .replace('"__MEDIA_ROOT__"', json.dumps(media_root))
+            .replace("__MEDIA_ROOT__", json.dumps(media_root))
+            .replace("__PSYTWILL_VERSION__", "0"))
+    return re.search(r"<script>(.*)</script>", html, re.S).group(1)
+
+
+def _run_page(tmp_path, snippet, films=None, index=(), media_root=".."):
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node runtime for the page-script tests")
+    paths = {}
+    for name, text in (("driver.js", _NODE_DRIVER), ("page.js", _page_script(index, media_root)),
+                       ("films.json", json.dumps(films or {})), ("snippet.js", snippet)):
+        paths[name] = tmp_path / name
+        paths[name].write_text(text, encoding="utf-8")
+    res = subprocess.run([node, str(paths["driver.js"]), str(paths["page.js"]),
+                          str(paths["films.json"]), str(paths["snippet.js"])],
+                         capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def _js_payload(slug="film-a", duration=10.0, **over):
+    p = {"slug": slug, "title": slug, "style": None, "duration": duration,
+         "media": {"frames": [], "frames_dir": None, "audio": None,
+                   "words": [], "chunks": [], "speakers": []},
+         "captions": [], "series": [], "proj": []}
+    for k, v in over.items():
+        if k in p["media"]:
+            p["media"][k] = v
+        else:
+            p[k] = v
+    return p
+
+
+def test_page_script_harness_boots(tmp_path):
+    out = _run_page(tmp_path, "onFilm('film-a'); return [state.film, state.view];",
+                    films={"film-a": _js_payload()})
+    assert out == ["film-a", [0, 10.0]]
+
+
+# ---------------------------------------------------------------------------
+# payload and page regressions
+# ---------------------------------------------------------------------------
+
+def test_frame_stamps_rebuild_their_filenames(tmp_path):
+    film = tmp_path / "film-x"
+    (film / "frames").mkdir(parents=True)
+    names = ["frame_0.000.jpg", "frame_99.875.jpg", "frame_100.333.jpg",
+             "frame_1000.250.jpg"]
+    for n in names:
+        (film / "frames" / n).write_bytes(b"\xff")
+    media = M.film_media(film)
+    # the page requests frame_<t.toFixed(3)>.jpg for each shipped stamp
+    assert {f"frame_{t:.3f}.jpg" for t in media["frames"]} == set(names)
+
+
+def test_auto_follow_keeps_the_view_span_at_playback_end(tmp_path):
+    out = _run_page(tmp_path, """
+        onFilm('film-a');
+        state.view = [2, 6];
+        audio.currentTime = 10; state.playing = true; tick();
+        const atEnd = state.view.slice();
+        cv._fire('wheel', {deltaY: 200, offsetX: 400});
+        return {atEnd, zoomedOut: state.view, step: niceStep(0)};
+    """, films={"film-a": _js_payload(duration=10.0)})
+    assert out["atEnd"] == [6, 10]
+    a, b = out["zoomedOut"]
+    assert a is not None and b is not None and b - a > 4
+    assert out["step"] is not None and out["step"] > 0
