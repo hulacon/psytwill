@@ -800,6 +800,16 @@ def test_unkeyed_link_tolerates_another_task_linking_first(tmp_path):
     assert sum(extract._link_tree(s, d) for s, d in loose) == 0
 
 
+def test_unkeyed_link_warns_when_a_different_file_holds_the_name(tmp_path, capsys):
+    old, new = _unkeyed_roots(tmp_path)
+    dst = new / "features" / "frames" / "a.csv"
+    dst.parent.mkdir()
+    dst.write_text("written by the new root itself")
+    assert extract._link_one(old / "features" / "frames" / "a.csv", dst) == 0
+    assert dst.read_text() == "written by the new root itself"  # never overwritten
+    assert "not the packed root's file" in capsys.readouterr().err
+
+
 # ---- unit selection flags agree across verbs -------------------------------------------------
 
 def test_aggregate_refuses_a_unit_slice(tmp_path, monkeypatch):

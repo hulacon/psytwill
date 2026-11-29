@@ -1762,11 +1762,15 @@ def _unkeyed(old: Path, new: Path, old_units: set[str]) -> list[tuple[Path, Path
 
 
 def _link_one(src: Path, dst: Path) -> int:
-    """Hard-link one file; 0 when it is there already (a resumed run, or another array task)."""
+    """Hard-link one file; 0 when it is there already (a resumed run, or another array task).
+    A different file under the name is left alone, with a warning: it is not the link."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(src, dst)
     except FileExistsError:
+        if not os.path.samefile(src, dst):
+            print(f"WARNING: {dst} exists and is not the packed root's file {src}; left as it is",
+                  file=sys.stderr)
         return 0
     return 1
 
