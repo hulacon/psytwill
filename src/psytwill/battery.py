@@ -469,7 +469,15 @@ def _check_one(sidecar: Mapping[str, Any], source: str, battery: Mapping[str, Ba
         if pinned is None:
             out.append(f"{source}: unknown_model {name} (not in battery {BATTERY_VERSION})")
             continue
-        if extractor and extractor != pinned.extractor:
+        if not extractor and sidecar.get("schema_version"):
+            # A sidecar that declares a §4.1 schema must name its extractor;
+            # a legacy no-sidecar input (schema_version None) stays exempt.
+            out.append(
+                f"{source}: extractor_missing {name} (schema_version "
+                f"{sidecar['schema_version']!r} declared, no extractor), "
+                f"pinned to {pinned.extractor}"
+            )
+        elif extractor and extractor != pinned.extractor:
             out.append(
                 f"{source}: extractor_mismatch {name} emitted by {extractor}, "
                 f"pinned to {pinned.extractor}"
@@ -507,9 +515,15 @@ def check_sidecar(
     Accepts a §4.1 extractor sidecar (``models`` at the top level) or a
     psytwill group sidecar (``inputs`` list of per-cell summaries, each with
     its own ``extractor`` and ``models``). Each violation is one line naming
-    the source, the kind (``unknown_model`` / ``extractor_mismatch`` /
-    ``malformed_entry`` / ``checkpoint_mismatch`` / ``prefix_mismatch``), and
-    the model.
+    the source, the kind (``unknown_model`` / ``extractor_missing`` /
+    ``extractor_mismatch`` / ``malformed_entry`` / ``checkpoint_mismatch`` /
+    ``prefix_mismatch``), and the model.
+
+    ``extractor_missing`` fires only on an entry that declares a
+    ``schema_version`` (a §4.1 sidecar, or a group input summarised from
+    one) yet names no ``extractor``. A legacy input with no sidecar records
+    ``schema_version`` and ``extractor`` as null and keeps its exemption
+    from the extractor check; its checkpoint and prefix checks still run.
     """
     if "inputs" in sidecar and isinstance(sidecar["inputs"], list):
         out: list[str] = []

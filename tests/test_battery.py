@@ -129,6 +129,33 @@ class TestCheckSidecar:
         kinds = sorted(line.split()[1] for line in out)
         assert kinds == ["extractor_mismatch", "prefix_mismatch"]
 
+    def test_declared_schema_without_extractor_is_a_violation(self):
+        # a §4.1 sidecar (schema_version declared) must name its extractor
+        sc = _sidecar("clip", "ViT-B-32/laion2b_s34b_b79k")
+        del sc["extractor"]
+        out = check_sidecar(sc, source="x.meta.json")
+        assert out == [
+            "x.meta.json: extractor_missing clip (schema_version '1.0' declared, "
+            "no extractor), pinned to viz2psy"
+        ]
+        sc["extractor"] = None
+        assert [line.split()[1] for line in check_sidecar(sc)] == ["extractor_missing"]
+
+    def test_legacy_input_without_sidecar_stays_exempt(self):
+        # features.py records schema_version/extractor None for a CSV with no
+        # sidecar: the extractor check is skipped, the checkpoint check is not
+        legacy = {"path": "a/clip.csv", "extractor": None, "schema_version": None,
+                  "models": {"clip": {"checkpoint": "ViT-B-32/laion2b_s34b_b79k"}}}
+        group = {"table": "features", "schema_version": "1.2", "inputs": [legacy]}
+        assert check_sidecar(group) == []
+        no_ckpt = {**legacy, "models": {"clip": {"checkpoint": None}}}
+        out = check_sidecar({"table": "features", "inputs": [no_ckpt]})
+        assert [line.split()[1] for line in out] == ["checkpoint_mismatch"]
+        # the same input summarised from a declared sidecar is not exempt
+        declared = {**legacy, "schema_version": "1.0"}
+        out = check_sidecar({"table": "features", "inputs": [declared]})
+        assert [line.split()[1] for line in out] == ["extractor_missing"]
+
     def test_group_sidecar_shape(self):
         group = {
             "table": "features",
