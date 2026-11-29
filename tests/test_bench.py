@@ -1079,6 +1079,8 @@ def test_compare_congruence_leaves_out_an_undefined_congruence():
     b.loc[0, "congruence"] = np.nan
     _, s = C.compare_congruence(a, b, ["rating"], n_boot=20)
     assert all(np.isfinite(v["diff"]) for v in s["rating"]["per_subject"].values())
+    # the interval's n counts the pairs it was drawn from, not the one left out
+    assert s["rating"]["diff"]["n"] == int(a["rating"].notna().sum()) - 1
 
 
 def test_boundary_drops_a_boundary_with_fewer_than_min_pool_controls():

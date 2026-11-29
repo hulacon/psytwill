@@ -14,6 +14,9 @@ independent draw of congruence.
   text model as the words), with folds over images so a pair's own image is
   never in the map that scores it. Congruence is the similarity between the
   mapped image and the word. Every model can be scored this way.
+
+A pair whose zero-shot cosine is undefined (an all-zero embedding on either
+side) is NaN and left out of that outcome's correlation, never given a value.
 """
 
 from __future__ import annotations

@@ -198,7 +198,7 @@ def compare_congruence(a: pd.DataFrame, b: pd.DataFrame, outcomes: Sequence[str]
         mean_b = np.nanmean(np.vstack(boots), axis=0)
         diff = float(np.nanmean([v["diff"] for v in per_sub.values()]))
         ci = {"mean": diff, "lo": float(np.nanquantile(mean_b, .025)), "hi": float(np.nanquantile(mean_b, .975)),
-              "n": int(len(m[m[oc].notna()])), "n_units": len(per_sub)}
+              "n": sum(v["n"] for v in per_sub.values()), "n_units": len(per_sub)}
         summary[oc] = {"a": float(np.nanmean([v["rho_a"] for v in per_sub.values()])),
                        "b": float(np.nanmean([v["rho_b"] for v in per_sub.values()])),
                        "diff": ci, "verdict": verdict(ci), "per_subject": per_sub}
