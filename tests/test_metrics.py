@@ -77,3 +77,14 @@ def test_registry_forms():
 def test_unknown_metric_raises():
     with pytest.raises(MetricError, match="Unknown metric"):
         get_metric("manhattan")
+
+
+def test_correlation_constant_rows_are_zero_not_unit():
+    # 0.1 is not exact in binary: centring leaves ~1e-17 residuals, which
+    # normalising would blow up into a unit vector (r = +-1).
+    X = np.array([[0.1, 0.1, 0.1], [0.7, 0.7, 0.7], [1.0, 2.0, 3.0]])
+    M = correlation(X, X)
+    assert M[0, 1] == 0.0 and M[0, 2] == 0.0 and M[1, 2] == 0.0
+    assert M[0, 0] == 0.0  # the constant-row convention, as for a zero-norm row
+    assert M[2, 2] == pytest.approx(1.0)
+

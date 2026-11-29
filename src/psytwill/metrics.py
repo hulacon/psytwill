@@ -35,7 +35,12 @@ def cosine(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
 
 
 def _center_rows(X: np.ndarray) -> np.ndarray:
-    return X - np.mean(X, axis=1, keepdims=True)
+    C = X - np.mean(X, axis=1, keepdims=True)
+    # A constant row centres to exactly zero only when its value is exact in
+    # binary; [0.1, 0.1, 0.1] leaves a uniform ~1e-17 residue, which the
+    # normalisation would turn into a unit vector (r = +-1, not 0).
+    C[np.all(X == X[:, :1], axis=1)] = 0.0
+    return C
 
 
 def correlation(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
