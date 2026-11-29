@@ -606,20 +606,32 @@ def _number_chunks(out: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+_FEATURE_META = ["model", "feature", "modality", "extractor", "extractor_version"]
+
+
 def fill_grid(frame: pd.DataFrame, runs: dict[str, dict[str, Any]],
-              window: float, stamp: str) -> pd.DataFrame:
+              window: float, stamp: str,
+              feats: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """Explicit NaN rows for every unoccupied bin of every run.
 
     Every (model, feature) the stream carries gets a row at every bin the
     run spans — mirroring project.py's rule that absence must be a NaN row,
     not a missing label. Meta columns are carried per model so a fill row is
     attributable like any other.
+
+    ``feats`` is the stream's (model, feature, meta) set; it defaults to the
+    set in ``frame``. Pass the set taken before owner selection: a model
+    whose every row lost its bin to an owner lacking it has no rows left in
+    ``frame`` but is still carried by the stream, so it gets NaN rows too.
     """
-    if not len(frame):
+    if feats is None:
+        if not len(frame):
+            return frame
+        feats = frame[_FEATURE_META]
+    feats = feats[_FEATURE_META].drop_duplicates()
+    if not len(feats):
         return frame
     offset = window / 2 if stamp == "center" else 0.0
-    feats = frame[["model", "feature", "modality", "extractor",
-                   "extractor_version"]].drop_duplicates()
     fills = []
     for slug, info in runs.items():
         n_bins = int(np.ceil(info["run_end"] / window - 1e-9))
@@ -966,14 +978,17 @@ def build_composed(
             continue
         frame = pd.concat(parts, ignore_index=True)
         n_contested = 0
+        feats = None
         if stem in stamps:
+            # before owner selection, which can drop a model's every row
+            feats = frame[_FEATURE_META].drop_duplicates()
             frame, n_contested = _one_owner_per_bin(frame, window)
         if stem not in stamps and "_src_chunk" in frame and frame["_src_chunk"].notna().all():
             # number once over every store of the stream, not per store
             frame = _number_chunks(frame)
         frame = _finalize(frame)
         if stem in stamps and not sparse:
-            frame = fill_grid(frame, runs, window, stamps[stem])
+            frame = fill_grid(frame, runs, window, stamps[stem], feats)
             sort_cols = ["stimulus_id", "time", "model", "feature"]
             frame = frame.sort_values(sort_cols, kind="stable").reset_index(drop=True)
         partial = expected[stem].with_name(expected[stem].name + ".partial")

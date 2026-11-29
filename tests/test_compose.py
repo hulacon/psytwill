@@ -869,3 +869,33 @@ def test_a_contested_bin_has_one_owner_across_models(tmp_path):
         assert set(t["source_stimulus_id"]) == {"b"}
         meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
         assert meta["grid"]["contested_bins"] == 1
+
+
+def test_full_grid_keeps_a_model_whose_only_carrier_loses_every_bin(tmp_path):
+    # a carries m1 and m2, b only m1; b owns the one bin a kept, so m2 has no
+    # composed rows left. The filled grid must still write m2 as NaN rows.
+    def rows(models, **extra):
+        return [{"stimulus_id": s, "model": m, "feature": f"{m}_000", "value": float(i),
+                 **extra} for i, (s, m) in enumerate(models)]
+    pairs = [("a", "m1"), ("a", "m2"), ("b", "m1")]
+    img = _store(tmp_path / "img.parquet",
+                 rows(pairs, modality="visual", extractor="viz2psy"))
+    aud = _store(tmp_path / "aud.parquet", [
+        {**r, "time": t} for r in rows([(s, "g" + m[1:]) for s, m in pairs],
+                                       modality="audio", extractor="aud2psy")
+        for t in (0.25, 0.75)])
+    ev = _events(tmp_path / "sub-01_ses-13_task-T_run-01_events.tsv", [
+        {"onset": 10.0, "duration": 0.1, "stimulus_id": "a"},
+        {"onset": 10.3, "duration": 0.1, "stimulus_id": "b"}])
+    build_composed([ev], [img, aud], tmp_path / "out", window=W, sparse=False)
+    feat = tmp_path / "out" / "features"
+    for stem, lost in (("movies_frames", "m2"), ("movies_audio_frames", "g2")):
+        t = pd.read_parquet(feat / f"{stem}_features.parquet")
+        meta = json.loads((feat / f"{stem}_features.meta.json").read_text())
+        assert set(t["model"]) == set(meta["models"])
+        assert not t.duplicated(["stimulus_id", "time", "model", "feature"]).any()
+        gone = t[t["model"] == lost]
+        kept = t[t["model"] != lost]
+        assert len(gone) and gone["value"].isna().all()
+        assert gone["source_stimulus_id"].isna().all()
+        assert set(gone["time"]) == set(kept["time"])
