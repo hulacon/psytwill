@@ -662,3 +662,57 @@ def test_plan_counts_no_attached_cells_by_default(monkeypatch, capsys, tmp_path)
     assert extract.cmd_plan(_attached_args()) == 0
     row = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("c/image"))
     assert row.split()[3:5] == ["1", "1"]  # 1 model, 1 cell
+
+
+# ---- verify and batch done-marking -----------------------------------------------------------
+
+def _verify_root(tmp_path, monkeypatch):
+    durable = tmp_path / "durable"
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    return durable
+
+
+def test_verify_checks_sidecars_of_nested_unit_dirs(tmp_path, monkeypatch, capsys):
+    durable = _verify_root(tmp_path, monkeypatch)
+    meta = durable / "c" / "features" / "video" / "u0" / "clip.meta.json"  # a unit dir one level down
+    meta.parent.mkdir(parents=True)
+    meta.write_text('{"extractor": "viz2psy", "models": {"not_a_battery_model": {}}}')
+    assert extract.cmd_verify(argparse.Namespace()) == 1
+    assert "1 sidecars checked against battery pins, 1 with violations" in capsys.readouterr().out
+
+
+def test_verify_reports_an_unreadable_sidecar(tmp_path, monkeypatch, capsys):
+    durable = _verify_root(tmp_path, monkeypatch)
+    meta = durable / "c" / "features" / "u0" / "clip.meta.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text("{")  # a torn write
+    assert extract.cmd_verify(argparse.Namespace()) == 1
+    out = capsys.readouterr().out
+    assert "unreadable" in out and "1 with violations" in out
+
+
+def test_a_crashed_batch_does_not_vouch_for_sidecars_left_by_an_earlier_run(tmp_path, monkeypatch, capsys):
+    _per_item_corpus(tmp_path, monkeypatch)
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy())
+    assert extract.cmd_run(_run_args(model="loudness")) == 0
+    # --redo: the call dies before writing anything; the old sidecars are still on disk
+    monkeypatch.setattr(extract.subprocess, "run", lambda cmd, **k: types.SimpleNamespace(returncode=1))
+    assert extract.cmd_run(_run_args(model="loudness", redo=True)) == 1
+    assert "0/3 done, rc=1" in capsys.readouterr().out
+
+
+def test_a_clean_exit_that_rewrote_nothing_is_not_done_under_redo(tmp_path, monkeypatch):
+    _per_item_corpus(tmp_path, monkeypatch)
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy())
+    assert extract.cmd_run(_run_args(model="loudness")) == 0
+    monkeypatch.setattr(extract.subprocess, "run", _FakeAud2psy(fail={("loudness", "ext-fma-x-1")}))
+    assert extract.cmd_run(_run_args(model="loudness", redo=True)) == 1
+
+
+def test_batch_manifests_are_named_by_their_first_and_last_unit(tmp_path, monkeypatch):
+    durable = _per_item_corpus(tmp_path, monkeypatch, n=4)
+    fake = _FakeAud2psy()
+    monkeypatch.setattr(extract.subprocess, "run", fake)
+    assert extract.cmd_run(_run_args(model="loudness", batch_items=3)) == 0
+    names = sorted(p.name for p in (durable / "fma" / "inputs" / "_batch").iterdir())
+    assert names == ["audio_loudness_x-0_x-2.csv", "audio_loudness_x-3_x-3.csv"]

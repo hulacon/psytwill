@@ -1012,6 +1012,13 @@ def _producer_table(src: Source, unit: Unit, model: str) -> tuple[str, Path] | N
     return None
 
 
+def _mtime_ns(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
 def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Namespace) -> tuple[int, int, list[str]]:
     """One model over many per-item units, ``--batch-items`` units per aud2psy call.
 
@@ -1042,7 +1049,9 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
     size = max(1, int(getattr(args, "batch_items", None) or BATCH_ITEMS))
     for k in range(0, len(ready), size):
         chunk = ready[k:k + size]
-        manifest = ROOTS.durable / src.corpus / "inputs" / "_batch" / f"{src.source}_{src.prefix}{model}_{chunk[0][0].id}.csv"
+        # named by both ends, so a name always holds the same rows (concurrent array tasks)
+        manifest = (ROOTS.durable / src.corpus / "inputs" / "_batch"
+                    / f"{src.source}_{src.prefix}{model}_{chunk[0][0].id}_{chunk[-1][0].id}.csv")
         cmd = [PY, "-m", "aud2psy.cli", model, "--inputs-from", str(manifest), "-o", str(features),
                "--hop", str(GRID_HOP)]
         head = f"{src.key}/{model}[{chunk[0][0].id} .. {chunk[-1][0].id}]"
@@ -1050,10 +1059,14 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
             print(f"  [batch] {head}: {len(chunk)} units in one call\n      {' '.join(cmd)}")
             continue
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        with open(manifest, "w", newline="") as f:
+        tmp = manifest.with_name(f"{manifest.name}.{os.getpid()}.part")
+        with open(tmp, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(chunk[0][1]))
             w.writeheader()
             w.writerows(r for _, r in chunk)
+        os.replace(tmp, manifest)
+        # a sidecar counts only if this call wrote it: under --redo an earlier run's is still there
+        before = {unit.id: _mtime_ns(sidecar_for(stem_for(src, unit, model))) for unit, _ in chunk}
         print(f"  [batch] {head}: {len(chunk)} units, one model load ...", flush=True)
         t0 = time.time()
         r = subprocess.run(cmd)
@@ -1062,11 +1075,19 @@ def _run_batches(src: Source, model: str, units: list[Unit], args: argparse.Name
         for unit, _ in chunk:
             label = f"{src.key}/{model}[{unit.id}]"
             meta = sidecar_for(stem_for(src, unit, model))
-            if not meta.exists():
+            now = _mtime_ns(meta)
+            if r.returncode != 0 or now is None or now == before[unit.id]:
                 n_fail += 1
                 failures.append(label)
                 continue
-            bad = check_sidecar(json.loads(meta.read_text()), source=str(meta))
+            try:
+                sidecar = json.loads(meta.read_text())
+            except (OSError, ValueError) as exc:
+                print(f"      UNREADABLE {meta}: {exc}")
+                n_fail += 1
+                failures.append(f"{label} (unreadable sidecar)")
+                continue
+            bad = check_sidecar(sidecar, source=str(meta))
             if bad:
                 for line in bad:
                     print(f"      VIOLATION {line}")
@@ -1174,10 +1195,17 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    metas = sorted(ROOTS.durable.glob("*/features/*/*.meta.json"))
+    # unit dirs sit at <corpus>/features/<unit>/ or one level down (frames/, video/, captions/)
+    metas = sorted(ROOTS.durable.glob("*/features/**/*.meta.json"))
     n_bad = 0
     for meta in metas:
-        bad = check_sidecar(json.loads(meta.read_text()), source=str(meta.relative_to(ROOTS.durable)))
+        rel = str(meta.relative_to(ROOTS.durable))
+        try:
+            sidecar = json.loads(meta.read_text())
+        except (OSError, ValueError) as exc:
+            bad = [f"{rel}: unreadable sidecar ({exc})"]
+        else:
+            bad = check_sidecar(sidecar, source=rel)
         for line in bad:
             print(line)
         n_bad += bool(bad)
