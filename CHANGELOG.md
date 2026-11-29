@@ -3,6 +3,435 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.82.0 — 2026-11-29
+
+Minor: a review pass over the whole package, with method corrections that
+move values (Changed) and bug fixes in every module (Fixed). Bench schema
+0.2 → 0.3, compose schema 1.1 → 1.2, subspaces schema 1.0 → 1.1. Unchanged:
+space schema 1.25, features 1.3, family 1.1, relate 1.4, decompose 1.0,
+release 1.6, `matrices.meta.json` 1.0 and battery 0.5. Many bullets change
+outputs on rerun of inputs that were valid before; each one says so.
+
+### Changed
+- **Space fits and placement:**
+  - **Corpus-weighted fits use one reliability-weighted Bessel term.** Under
+    `--corpus-weights equal|tempered`, member whiteners, the complete block
+    covariance and each pairwise-complete block entry divide by V1 − V2/V1
+    over the rows they use (V1 = Σw, V2 = Σw², weights renormalised to those
+    rows), not N − 1 (whiteners, complete block) or Σw − 1 (pairwise, which
+    could reach zero or flip an entry's sign on a pair co-present on few
+    low-weight rows). A direction of one member that no other shares now
+    reads block eigenvalue 1 under weights too, the baseline of
+    `shared_subspace`'s 1 + c floor. A member, block or column pair whose
+    effective count V1²/V2 is below 2 is refused. Unweighted fits are
+    unchanged; unit weights give N − 1 exactly. Outputs differ on rerun for
+    weighted fits: member whitener eigenvalues grow by a per-member factor
+    and whitened scales shrink by its square root, so `space project` scores
+    rescale (uniformly for a complete fit). For a complete weighted fit,
+    block components, block eigenvalues and block PR are unchanged (PR is
+    scale-free). With an
+    absent member the members' factors differ, so block components,
+    eigenvalues and PR move slightly, and with them k walks and placement.
+  - **Placement reads V's singular values absolutely.** A masked placement
+    exists when s_min(V[present, :k]) > `EXISTS_TOL` (1e-8; was relative to
+    s_max), and is stable when max(s_max/s_min, 1/s_min) ≤ c (c still 2.3).
+    This applies to `k_prime`, `placement_contract`, the row census,
+    `class_keeps` and `BlockMap.scores_from_concat`, which now leaves a row
+    unplaced where its present members hold only a vanishing share of the
+    leading components. `placement.EXISTS_REL_TOL` is renamed `EXISTS_TOL`.
+    Outputs differ on rerun where a presence class's slice is one column or
+    has uniformly small singular values: `placement.classes` k′ and conds,
+    census k′, `keeps`, and which masked rows `space project`, fold scoring
+    and the membership pass place.
+  - **Variance-matched random subspaces are drawn in X's column space.**
+    Eigen-directions at or below 1e-12 of the largest are dropped, and k
+    must lie below X's rank. Full-rank X matches the former draws to
+    rounding. Outputs differ on rerun for rank-deficient batteries: readout
+    `control_r2`, `control_knn`, their percentiles, `gamma_bracket` and
+    `control_share_range`; k ≥ rank is now refused.
+- **Features, matrices and families:**
+  - **CSV key columns are written exactly.** `psytwill features` (`time`,
+    `onset`, `offset`) and `space release project` (family key columns)
+    write keys as Python repr, the shortest text that reads back as the same
+    float; value and coordinate columns keep `%.6g`. Parquet is unchanged.
+    Keys past six significant digits no longer round into each other or off
+    their grid. Outputs differ on rerun: integer-valued float keys read
+    `10.0` (was `10`), and long keys are exact.
+  - **Mixed-unit profiles are z-scored before correlation and spearman.**
+    `psytwill matrices` z-scores every profile space per column before every
+    metric, except profiles whose columns share one unit (`emotion`,
+    `sentiment`; `spaces.HOMOGENEOUS_PROFILES`). Before, the largest-unit
+    column set every row's correlation. Cosine and euclidean are unchanged.
+    `matrices.meta.json` records `column_zscore` per matrix. Outputs differ
+    on rerun: correlation and spearman matrices (and their transition and
+    diagonal rows) of every non-homogeneous profile space.
+- **Analysis:**
+  - **decompose and relate gate shared components on the permutation p.** A
+    component is shared when its permutation p ≤ `prefix_alpha`, so `shared`
+    and `p_value` always agree, and `fit_relation`'s k rule uses the same
+    gate. `n_perm > 0` with 1/(n_perm + 1) above `prefix_alpha` is refused
+    (at the default .01, fewer than 99 permutations). `decompose --help`
+    describes the gate and the floor. Outputs differ on rerun: `shared`,
+    `shared_dims` and relate's k can drop by one at the threshold, relate's
+    `k_rule` text changes, and small permutation counts are refused.
+  - **`space relate check` requires the null too.** With `--n-perm` > 0 a
+    component reproduces only when r ≥ r_min and r > its null quantile, for
+    count and prefix alike; the count line says "and > null q<level>".
+    Outputs differ on rerun on small or autocorrelated held-out sets.
+  - **`direction_reliability` cross-fits its Procrustes rotation**
+    (`align="procrustes"`). The rotation is fitted on one part of the rows
+    and rho scored on the other, then swapped and averaged, removing the
+    positive bias that fitting and scoring on the same rows gave on noise.
+    The parts are alternating finite rows, or whole units by hash parity
+    when the new `labels=` and `seed=` are given (as
+    `shared_unique.unit_halves`). It is refused when a part has fewer than
+    k + 1 rows, where the rotation is arbitrary, and when a split leaves a
+    part empty or labels do not match the rows. A small downward bias
+    remains where the rotation is determined, growing with k/(n/2).
+    `align="sign"` is unchanged. Outputs differ on rerun: procrustes rho.
+  - **The `space subspaces` gate draws its random baseline on the compared
+    rows.** The baseline is drawn on the rows each object's halves are
+    compared on (where the reference is finite), not on every reference row.
+    The gate records `eff_dim_h0` / `eff_dim_h1` and `random_n_rows`, and
+    `reason` notes a baseline on fewer rows. Subspaces schema 1.1; 1.0 files
+    still load. Outputs differ on rerun for objects read on part of the
+    common rows.
+- **Compose (schema 1.2; existing composed outputs recompose):**
+  - **A gridded item starts on its first covered bin**, the bin its untimed
+    rows start at, not the bin holding the onset, so an off-grid item keeps
+    its first frame. Outputs differ on rerun: gridded rows of off-grid
+    onsets move by one bin; on-grid onsets are unchanged.
+  - **A contested grid bin has one owner.** When two presentations both keep
+    a bin, it goes to the one covering it more (ties to the later onset), for
+    every model at once: a model the owner lacks leaves the bin empty. Every
+    composed key is unique, and the sidecar records `grid.contested_bins`.
+    A full grid keeps NaN rows for a model that lost every bin. Outputs
+    differ on rerun: dense runs lose duplicate rows, and a presentation that
+    loses every bin has no rows.
+  - **`compose --media` renders each frame by compose's bin rule**, one
+    frame per bin (`ceil(run_end / window)`), with `--min-coverage` passed
+    through. Outputs differ on rerun: frames of off-grid onsets show
+    different images, and no trailing frame is written at `run_end`.
+- **Bench (schema 0.3):**
+  - **`BENCH_SCHEMA_VERSION` 0.2 → 0.3; compare and select refuse a schema
+    mismatch.** The sidecar format is unchanged, but values move: boundary
+    snapping with edge boundaries dropped, seeded grouped folds, fractional
+    odd-one-out tie credit, norm-keeping prototypes, scaled within-
+    participant rank ceilings, and the bench fixes below. `bench compare`
+    and `bench select` refuse runs whose `bench_schema_version` differs or
+    is missing, naming the run(s) to rerun; select also refuses member runs
+    older than the current schema, since it re-scores their folds. Both
+    stamp the schema their inputs agree on. Outputs differ on rerun: any
+    comparison or selection against a run from an earlier release fails
+    until that run is rerun.
+  - **`bench boundary` snaps each boundary to its nearest grid bin** and
+    scores it with the same centred `2*half+1`-bin window as its controls;
+    one whose window leaves the film is dropped and counted in `n_dropped`.
+    Outputs differ on rerun: `window_value`, `delta`, `delta_std`,
+    `dropped` and every summary block.
+  - **`bench compare` marks top1 not comparable** (`top1_comparable`,
+    overall and per subset) when the joined items' `n_candidates` differ;
+    the difference is still reported, with verdict `n/a`. The items file
+    gains `n_candidates_a` / `n_candidates_b`.
+  - **Grouped CV folds shuffle with `--seed`**, and `bench nextwindow` folds
+    its films with the seeded KFold. Outputs differ on rerun: nextwindow
+    scores and `*_minus_persistence`, within-stimulus mapped retrieval, and
+    reconstruct's `cv_r2`.
+  - **`bench oddoneout` shares a tie's credit**: a k-way tie for the most
+    similar pair gives 1/k when the human's choice is among the tied items;
+    `correct` is a float column. Outputs differ on rerun: accuracy of runs
+    with ties.
+  - **Prototypes keep their rows' magnitude**: replicates are averaged as
+    unit directions and rescaled by their mean norm, so a single-row item is
+    its row. Outputs differ on rerun: rating, mapped retrieval and mapped
+    congruence for every model, and every task for 1-D models.
+  - **`bench rdm` noise ceilings average rank-transformed RDMs** (Nili et
+    al. 2014), each participant's ranks scaled to (0, 1) over the pairs they
+    judged and retaken on every item draw. Outputs differ on rerun:
+    `ceiling_lower`, `ceiling_upper`, `share_of_ceiling_*` and their
+    intervals; rho is unchanged.
+- **Battery:**
+  - **`battery --check` reports `extractor_missing`** for a sidecar (or a
+    group input summarised from one) that declares a `schema_version` but
+    names no extractor; inputs without a sidecar stay exempt. Outputs differ
+    on rerun: `--check` can newly fail on such sidecars.
+  - **`EXTRACTOR_VERSIONS` records the extractor versions live at the
+    2026-11-13 clamp.** `BATTERY_VERSION` and `BATTERY_CLAMPED_ON` are
+    unchanged. Outputs differ on rerun: the `psytwill battery` header and
+    `extractor_version` in `--json` rows only.
+- **viz movies:**
+  - **Family trajectories take their stamp by compose's per-model rule.**
+    Each battery model's stamp is read over the shown films, streamed in
+    parquet batches, and battery models that disagree on the family's grid
+    raise `InputError`; the family's window and stamp are inferred per (film,
+    model). Released 0.81.0 took the stamp from the battery table's first
+    row group and one window from the union of all films and models.
+    Outputs differ on rerun: trajectory times (by up to half a window), or
+    a refusal, for battery tables that mix grids or family tables whose
+    films or models sit on different grids. Single-grid tables are
+    unchanged.
+- **Docs:** docstrings now state that `BlockFit.project(return_present=True)`
+  reads a legacy (schema ≤ 1.3) structural-fill sentinel cell as absent,
+  that `project --bins odd|even` ranks bins across models, that
+  `compare_spaces` runs a repeated measure once, how `direction_reliability`
+  splits its rows, and that declared-string feature values keep the default
+  missing-value tokens.
+- **`psytwill.windows`** reads features sidecars through the features
+  module's own reader; behaviour and messages are unchanged.
+
+### Fixed
+- **Space fits, placement and views:**
+  - A ridge fit whose final map holds fewer directions than its fold maps
+    reads the per-member record at the k each fold was scored at. Outputs
+    differ on rerun: such fits had empty per-fold scores and
+    `passed_all_folds` false.
+  - The unweighted whitener takes its PR from `thin_svd`'s singular values,
+    so a solver non-convergence retries instead of raising. Outputs differ
+    on rerun only at rounding (an exactly integer PR can shift its rank by
+    one).
+  - `fit_block` refuses `fixed_k < 1`; a negative k no longer slices
+    components from the right. `label_windows` accepts an all-event member
+    under an event window.
+  - `k_prime` at k 0 records `cond_at_k` as null, not infinity, so the
+    contract is strict JSON; a negative k is refused. Outputs differ on
+    rerun: contract records at k 0.
+  - `route_share` counts only the dimensions a route spans, at its numerical
+    rank and independent of coordinate scale: a repeated direction counts
+    once, a constant route or X captures 0, and a 1-D route is read as one
+    column. Outputs differ on rerun for rank-deficient, constant or widely
+    scaled routes.
+  - `load_fit` restores the block PCA's negative-eigenvalue count instead of
+    resetting it to 0. Outputs differ on rerun: records from reloaded
+    pairwise fits.
+  - `resolve_view` names absent members not in the block and takes them as
+    any array or iterable. An `as_stored` view at k′ below the scores' k is
+    refused when a member is absent from some row, as other views are,
+    instead of truncating rows placed at the scores' k.
+  - `ViewSpec` refuses booleans for alpha, k and weights, and a non-integral
+    k, instead of reading them as 1/0 or truncating.
+  - The placement contract records the battery version only when the gate
+    table is the battery's own, default or passed; a custom table records
+    none and is cycle-checked. `row_census` names disagreeing corpus
+    lengths. Outputs differ on rerun: `battery_version` in contracts built
+    on a custom table.
+  - The `circular_with` flag marks only columns that entered the fit.
+    Outputs differ on rerun: `circular_with` flags in fit records.
+- **Features, labels, store and matrices:**
+  - `psytwill features` confirms duplicate keys on the coerced key, so a key
+    parsed as a number in one input and as text in another is refused.
+    Outputs differ on rerun: tables that built with such duplicates refuse.
+  - Id columns (`stimulus_id`, `voice`) are read verbatim: `"01"` stays
+    `"01"`, and `NA`, `null`, `None` or `nan` stay text; only a blank cell is
+    missing. Outputs differ on rerun: such ids in rebuilt tables.
+  - A model declaring `"dtype": "string"` always goes to `value_str`, and a
+    True/False column with blanks is stored in `value`. Outputs differ on
+    rerun: such columns move between `value` and `value_str`.
+  - Correlation and spearman give 0 for a constant row whose value is not
+    exact in binary, not ±1; an all-infinite row stays NaN. Euclidean
+    distance avoids catastrophic cancellation far from the origin, and a
+    self-distance matrix has an exact zero diagonal on finite rows. Outputs
+    differ on rerun: matrices with such rows or large offsets.
+  - Named profiles no longer take a model's `{model}_n_pooled` column as a
+    dimension. Outputs differ on rerun: affected profile spaces lose it.
+  - `load_spaces` takes any iterable of models (a generator returned
+    nothing) and refuses a zero, negative or non-finite window.
+    `distinct_values` lists only values some row holds.
+  - Stacked labels order sidecars by instant, and a missing or unparseable
+    `created_at` sorts oldest. Outputs differ on rerun: which descriptive
+    labels are kept can change.
+  - A non-finite `window_sec` or `--select` bound is refused, and
+    `write_labels` writes nothing on a refusal.
+  - `refresh-labels` writes each input's label digest and sidecar timestamp
+    even when the kept label block is unchanged.
+  - The quilt build checks checkpoints only on the `--spaces` pairs it
+    builds, and refuses `--diagonal` without a second input before
+    computing.
+  - `matrices.meta.json` gives an embedding's column pattern one placeholder
+    per index digit, and cross pairing of profile spaces keeps the B side's
+    name. Outputs differ on rerun: recorded patterns, space names and matrix
+    keys.
+  - The row cache keeps apart models whose names map to one file name,
+    skips feature names with a newline, and cleans up temp files.
+  - The features table sidecar is written atomically. Features tables, and
+    segment reads and `features --refresh-segments`, refuse a sidecar of an
+    unknown schema major.
+  - A sidecar that is not an object, or whose `models` is not one, and a
+    `prefixes` entry that is not a list of strings (a bare string was split
+    into letters), are refused as `InputError`.
+- **Analysis (compare, geometry, decompose, subspaces, relate, readout):**
+  - `participation_ratio` uses `thin_svd` (no non-convergence crash) and is
+    scale-free (no NaN at extreme magnitudes). Outputs differ on rerun only
+    at rounding.
+  - `participation_ratio`, `split_half_reliability` and
+    `group_bootstrap_r2` refuse infinite values.
+  - `split_half_reliability` drops NaN replicate rows, and
+    `group_bootstrap_r2` drops NaN rows, centres before SST and refuses
+    resamples with zero target variance. Outputs differ on rerun: values on
+    data with NaN rows or large offsets.
+  - `knn_indices` refuses `k < 1` and NaN rows, and the permutation nulls
+    refuse `n_perm < 1`.
+  - `compare_spaces` and `decompose_spaces` refuse spaces whose row labels
+    differ. `compare_spaces` runs a measure named twice once and refuses a
+    negative `n_permutations`. Outputs differ on rerun: duplicated measure
+    rows are gone.
+  - The CCA whitener refuses `rank_cap < 1` and a space with no columns.
+  - The subspace reproducibility gate fails a spanless object (or
+    reference) with a reason instead of raising. `span_overlap` reads
+    constant columns as no span, with the floor set by the centring rounding
+    error. Random orthonormal draws keep every column on an exact zero
+    pivot. Outputs differ on rerun: nominally constant objects have
+    dimension 0.
+  - `RelationFit.conditional`, the score pairing, `check_relation` and
+    `fit_relation` refuse degenerate couplings, empty tables, mismatched
+    rows and a k above the full map's canonical directions. Outputs differ
+    on rerun: such relations are refused instead of saved inconsistent.
+  - `member_energy` and `direction_table` refuse `k < 1`.
+  - `readout` refuses a repeated strict member (its columns were doubled)
+    and a negative `n_perm`; `n_perm = 0` skips the k-NN null, recording
+    `knn_p` and `knn_null_mean` as null. Outputs differ on rerun: those
+    fields at `n_perm = 0`.
+- **Timelines, carry, staging, compose, media, windows and project:**
+  - Timeline lags, prior counts and context are computed within each
+    subject, and rows sort by subject first. Outputs differ on rerun for
+    multi-subject inputs.
+  - Timelines, media maps, key maps and the leak guard read only `""` and
+    `n/a` as missing ids; timelines parse feature values and times with
+    defaults, and a `trial_type` of `none` names no type. A `ctx_` feature
+    is no longer emitted twice; a non-numeric id gives a named error.
+    Outputs differ on rerun: rows that dropped as unresolved now resolve,
+    and duplicated columns are gone.
+  - Carry gives a boundary row to one recording (the later), writes onsets
+    inside the tolerance as 0.0, keeps path separators with the longest
+    prefix winning, and ignores empty sentence ids. Restaged transcripts
+    use the same boundary rule. Outputs differ on rerun: boundary rows,
+    sidecar paths and `n_sentences`.
+  - Compose judges gridded coverage per model, refuses missing, non-finite
+    or negative durations, keeps zero-duration presentations (counted per
+    run as `n_zero_duration`), reports a presentation in an unheld voice as
+    unmatched, and records mtimes and registry tables in its up-to-date
+    check. Outputs differ on rerun: rows added, a sidecar key, and one
+    recompose.
+  - `compose --family` with a trailing newline, and a store mixing bin
+    starts and centres, are refused clearly.
+  - Muxed audio is clipped to the run. Outputs differ on rerun for negative
+    or overrunning onsets.
+  - Windows shift an empty space, ignore masks on absent columns, set
+    item-masked shifted cells to NaN, and read segment unit ids and group
+    names as text. Outputs differ on rerun: masked shifted cells.
+  - `project` refuses an index giving a chunk two spans, and every model
+    emits its rows and `{model}_n_pooled` in every interval. Outputs differ
+    on rerun: NaN rows and counts added.
+- **Release and release projection:**
+  - Packed-unit members are read through their item masks, as in `space
+    project`; the family sidecar gains `input.grains.<table>.window_reads`
+    (family schema unchanged). Outputs differ on rerun: boundary rows built
+    from contaminated values become unplaced or masked.
+  - Key-map and leak-guard ids are compared as text, and the guard leaves
+    out the ids the relation fit excluded, recording the exclusion file and
+    its sha256. Outputs differ on rerun: leak-guard verdicts and sidecar.
+  - Attached members skip non-producer sidecars; two extractors recording
+    one model name are refused unless the entry names its package; a pair
+    naming one block twice and a repeated absent pair are refused.
+  - A family from a release of a different name is archived, not
+    overwritten, and its tables are found beside the sidecar.
+- **Bench:**
+  - Identification tasks refuse a non-finite similarity instead of ranking
+    it first. Outputs differ on rerun: such inputs now fail.
+  - Concatenated arms apply `--drop-ids` before screening and z-scoring.
+    Outputs differ on rerun for such arms.
+  - `bench boundary` matches controls in a film with no shot cut, drops a
+    boundary whose widest caliper keeps fewer than `MIN_POOL` controls, and
+    reports over fewer than two films without crashing. Outputs differ on
+    rerun: film means and `n_dropped`.
+  - `bench compare` refuses retrieval runs that pooled or dropped the query
+    side differently, checks congruence outcomes match, and counts only
+    scored pairs in congruence intervals. Outputs differ on rerun: interval
+    `n` where a congruence was undefined.
+  - Rating split-half reliability is NaN at r = −1 or a rounding step
+    above, and counts only raters. Outputs differ on rerun: reliability and
+    `half_size` for panels with non-raters or near −1 splits.
+  - Congruence leaves out undefined scores, draws each outcome
+    independently and reports `cosine` for zero-shot runs. Outputs differ on
+    rerun: intervals of later outcomes and the zero-shot `metric`.
+  - Retrieval keeps the query side's concatenation record when both sides
+    name one spec.
+  - Reconstruct applies its fit-row floor to the complete rows and writes a
+    key with a string-valued part.
+  - `bench select` refuses a retrieval statistic other than `pct_beaten` or
+    `top1`.
+  - `bench nextwindow` counts only films it scored and refuses when none has
+    a candidate. Outputs differ on rerun: `n_films`.
+  - CSV task tables, and every items file compare and select read back,
+    keep ids as text. Outputs differ on rerun for numeric-looking ids: ids
+    keep their zeros and bootstrap draws follow the string order.
+- **viz movies:**
+  - Frame stamps are exact, so frames past about 100 s load. Outputs differ
+    on rerun: each film's frames list.
+  - Auto-follow keeps the view's width at the film's end; zoom-out works
+    from any width.
+  - Empty registry cells stay null on all-text rows.
+  - Values injected into the page script are escaped. Outputs differ on
+    rerun: `index.html`.
+  - Word and chunk trajectories rebase on every model's rows (chunks on the
+    film's first chunk), a trajectory reads only the named model's rows, and
+    a model with no rows warns. Outputs differ on rerun where a model drops
+    tokens, lacks a first chunk or shares feature names.
+  - Non-finite values and times are left out of the payload with a counted
+    warning, and trajectory projections skip non-finite points. Outputs
+    differ on rerun only where the build used to fail.
+  - The film duration covers every timed part of the payload. Outputs
+    differ on rerun: duration where the last event was a chunk, turn,
+    caption or point.
+  - Lanes stay in their box, sparse lines draw between points, and a
+    constant series shows its value. Film switching keeps the latest pick,
+    clears stale media, encodes URLs, redraws on resize and survives drags
+    before the first load.
+- **CLI, battery, registry and transcripts:**
+  - `space fit` reads members from `--features` tables only, and window
+    summaries count only kept columns. Outputs differ on rerun: fits whose
+    target tables held a member's model, and window summaries with a
+    dropped labelled column.
+  - `space release project` and chunked `space project` read each grain as
+    a slice of the set: an empty slice adds nothing, an all-NaN gated member
+    stays NaN, a string-valued member is refused by name, and missing
+    members list only member tables. `--registry` ids are read as text.
+    Outputs differ on rerun: registries with numeric-looking or `NA` ids.
+  - `space project` records `--space` as an absolute path (outputs differ
+    on rerun in metadata only), refuses `--chunk-size < 1`, and drops the
+    no-op `--groups-from-label` (now exit 2). `space view apply --views`
+    refuses `--k`, `--source`, `--flag` and `--note` like the other inline
+    flags.
+  - Transcript QC strips both texts before the decoder join. Outputs differ
+    on rerun: confidences and style flags for text with leading whitespace.
+  - `battery --check` flags malformed sidecar entries (`malformed_entry`),
+    compares prefixes as a set, and refuses a checkpoint with a trailing
+    newline.
+  - Pass manifests refuse a TOML date-time as a date; registry usage files
+    refuse malformed shapes, checked before empty values default.
+- **Fit-corpus scripts:**
+  - `extract.py verify` checks nested sidecars; `run` counts a cell only
+    when it rewrites its sidecar, batched or single; batch manifests are
+    named by a hash of their rows and written atomically.
+  - `extract.py` builds transcript inputs from ASR only for Whisper corpora
+    (outputs differ on rerun: curated-text corpora missing a transcript are
+    skipped), and writes caption shards and the AVA id table atomically.
+  - `carry --unkeyed link` resumes part-linked dirs, races safely and warns
+    on a name clash; `--unit-index` and `--unit-slice` read one way in
+    every verb.
+  - `fetch.py` resumes short reads, refuses truncated bodies, keeps
+    manifests whole and carries earlier Clotho entries with their recorded
+    digests. Outputs differ on rerun: a manifest can now fail verification.
+  - `stage.py` writes its tables atomically, handles empty inputs, restages
+    held-out roots and shared segment names, copies caption tables before
+    its layout record, lists clips with no frames, and refuses unit ids with
+    a trailing newline. GigaSpeech punctuation attaches across any
+    whitespace. Outputs differ on rerun: restaged segments and GigaSpeech
+    text.
+  - `ext_id` takes numpy integers and refuses booleans and newlines;
+    `adapt_nsd_captions.py` names unknown registry ids and writes
+    atomically; `setup_env.sh` has a POSIX deactivate hook and
+    spelling-proof prefix checks.
+
 ## 0.81.0 — 2026-11-28
 
 Minor: the membership pass (psytwill-space 0.3.0 rules 6.1–6.10). Space schema
