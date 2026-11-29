@@ -75,6 +75,11 @@ def load_sidecar(csv_path: str | Path) -> dict[str, Any] | None:
             meta = json.load(f)
     except Exception as exc:
         raise InputError(f"Could not read sidecar {path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise InputError(f"Sidecar {path} is not a JSON object (got {type(meta).__name__}).")
+    if "models" in meta and not isinstance(meta["models"], dict):
+        raise InputError(f"Sidecar {path}: `models` must be an object keyed by model name, "
+                         f"got {type(meta['models']).__name__}.")
     version = meta.get("schema_version")
     if version is not None:
         major = str(version).split(".", 1)[0]
