@@ -794,7 +794,7 @@ def command_for(src: Source, unit: Unit, model: str) -> list[str]:
     raise ValueError(src.package)
 
 
-def _unit_slice(units: list[Unit], spec: str | None) -> list[Unit]:
+def _unit_slice(units: list, spec: str | None) -> list:
     """``units[A:B]`` for ``--unit-slice A:B`` (either end may be empty)."""
     if not spec:
         return units
@@ -808,6 +808,15 @@ def _unit_slice(units: list[Unit], spec: str | None) -> list[Unit]:
 #: the release's stimuli only: they are in no block, so the fit corpora never need
 #: them. `run` / `plan` leave them out unless `--with-attached` or `--model` names one.
 ATTACHED = frozenset(m for m, b in BATTERY.items() if b.attached)
+
+
+def _unit_at(units: list[Unit], index: int | None) -> list[Unit]:
+    """``[units[index]]`` for ``--unit-index`` (array tasks); [] past the end."""
+    if index is None:
+        return units
+    if index < 0:
+        sys.exit(f"ERROR: --unit-index takes a position >= 0, got {index}")
+    return units[index:index + 1]
 
 
 def _wanted(model: str, args: argparse.Namespace) -> bool:
@@ -825,11 +834,7 @@ def _filtered(args: argparse.Namespace) -> list[tuple[Source, Unit, str]]:
             continue
         if args.source and src.source != args.source:
             continue
-        units = _unit_slice(src.units(), getattr(args, "unit_slice", None))
-        if args.unit_index is not None:
-            if args.unit_index >= len(units):
-                continue
-            units = [units[args.unit_index]]
+        units = _unit_at(_unit_slice(src.units(), getattr(args, "unit_slice", None)), args.unit_index)
         for unit in units:
             if args.unit and unit.id != args.unit:
                 continue
@@ -851,9 +856,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             continue
         if args.source and src.source != args.source:
             continue
-        units = _unit_slice(src.units(), getattr(args, "unit_slice", None))
-        if args.unit_index is not None:
-            units = units[args.unit_index:args.unit_index + 1]
+        units = _unit_at(_unit_slice(src.units(), getattr(args, "unit_slice", None)), args.unit_index)
         if args.unit:
             units = [u for u in units if u.id == args.unit]
         models = [m for m in src.models if _wanted(m, args)]
@@ -1306,7 +1309,7 @@ def agg_output(key: tuple[str, str, str]) -> Path:
 def cmd_aggregate(args: argparse.Namespace) -> int:
     if args.model or args.skip_model:
         sys.exit("ERROR: `aggregate --model/--skip-model` would write a partial group (a group holds every model of its table); narrow with --corpus/--source instead")
-    if args.unit or args.unit_index is not None:
+    if args.unit or args.unit_index is not None or getattr(args, "unit_slice", None):
         sys.exit("ERROR: `aggregate` is per corpus/source, not per unit")
     groups, skipped, units_of = aggregate_groups(args)
     if not groups:
@@ -1779,9 +1782,7 @@ def cmd_carry(args: argparse.Namespace) -> int:
         sys.exit(f"ERROR: {old} is the re-staged root itself")
     mrows = _csv_rows(new / "inputs" / layout.get("recording_map", "recording_map.csv"))[1]
     wavs = {u.id: u.inputs[0] for u in _staged_units(corpus)}
-    if args.unit_slice:
-        a, b = (int(x) if x else None for x in args.unit_slice.split(":"))
-        mrows = mrows[a:b]
+    mrows = _unit_slice(mrows, args.unit_slice)
     tally: Counter = Counter()
     for m in mrows:
         if m["new_unit"] not in wavs:

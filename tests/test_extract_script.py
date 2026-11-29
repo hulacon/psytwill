@@ -6,6 +6,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 _SPEC = importlib.util.spec_from_file_location(
     "fitcorpus_extract", Path(__file__).parents[1] / "scripts" / "fitcorpus" / "extract.py")
 extract = importlib.util.module_from_spec(_SPEC)
@@ -781,3 +783,38 @@ def test_unkeyed_link_tolerates_another_task_linking_first(tmp_path):
     for s, d in loose:  # a concurrent task got there between listing and linking
         extract._link_tree(s, d)
     assert sum(extract._link_tree(s, d) for s, d in loose) == 0
+
+
+# ---- unit selection flags agree across verbs -------------------------------------------------
+
+def test_aggregate_refuses_a_unit_slice(tmp_path, monkeypatch):
+    _one_source(monkeypatch, ["clip"])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path), raising=False)
+    args = _attached_args(unit_slice="0:1", allow_partial=True, dry_run=True, redo=False, fail_fast=False)
+    with pytest.raises(SystemExit, match="per corpus/source"):
+        extract.cmd_aggregate(args)
+
+
+def test_a_negative_unit_index_is_refused_by_plan_and_run_alike(tmp_path, monkeypatch):
+    _one_source(monkeypatch, ["clip"])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path, pass_=lambda: None), raising=False)
+    monkeypatch.setattr(extract, "is_done", lambda *a: False)
+    with pytest.raises(SystemExit, match="--unit-index"):
+        extract._filtered(_attached_args(unit_index=-1))
+    with pytest.raises(SystemExit, match="--unit-index"):
+        extract.cmd_plan(_attached_args(unit_index=-1))
+    assert extract._filtered(_attached_args(unit_index=5)) == []  # past the end: nothing, in both
+    assert extract.cmd_plan(_attached_args(unit_index=5)) == 0
+
+
+def test_carry_parses_its_unit_slice_like_the_other_verbs(tmp_path, monkeypatch):
+    durable, old = tmp_path / "new", tmp_path / "old" / "c"
+    (old / "features").mkdir(parents=True)
+    inputs = durable / "c" / "inputs"
+    inputs.mkdir(parents=True)
+    (inputs / "layout.json").write_text(f'{{"restaged_from": "{old}"}}')
+    (inputs / "recording_map.csv").write_text("new_unit,old_unit\n")
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable), raising=False)
+    args = argparse.Namespace(corpus="c", unit_slice="3", force=False, dry_run=True, unkeyed="report")
+    with pytest.raises(SystemExit, match="START:END"):
+        extract.cmd_carry(args)
