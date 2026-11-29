@@ -83,3 +83,15 @@ def test_refuses_what_it_cannot_match(X):
         matched_subspaces(X, K, 0.3, n=50, n_pool=50, tol=1e-9, random_state=0)
     with pytest.raises(SpaceError, match="strictly between"):
         matched_subspaces(X, D, 0.5, random_state=0)
+
+
+def test_route_share_counts_the_route_span_not_its_column_count(X):
+    Xc = X - X.mean(0)
+    q = _top_pcs(X, 1)
+    one = route_share(X, Xc @ q)
+    # a route repeating one direction spans one dimension, however many columns
+    assert route_share(X, np.hstack([Xc @ q, 2 * (Xc @ q)])) == pytest.approx(one, abs=1e-10)
+    # a constant route spans nothing
+    assert route_share(X, np.zeros((N, K))) == 0.0
+    # one coordinate given as a vector is a one-column route
+    assert route_share(X, (Xc @ q).ravel()) == pytest.approx(one, abs=1e-10)
