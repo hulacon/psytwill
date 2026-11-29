@@ -1170,3 +1170,16 @@ def test_cli_compare_rating_keeps_zero_padded_ids(tmp_path):
                  "--tag", "g-n", "--n-boot", "20"]) == 0
     joined = pd.read_csv(out / "compare_rating__g-n.items.csv", dtype={"stimulus_id": str})
     assert set(joined["stimulus_id"]) == set(ids)
+
+
+def test_reconstruct_counts_fit_rows_after_incomplete_rows_are_dropped():
+    from psytwill.bench.reconstruct import MIN_FIT_ROWS, fit_reconstruction
+
+    rng = np.random.default_rng(50)
+    n = MIN_FIT_ROWS + 20
+    ids = [f"img{i:04d}" for i in range(n)]
+    S = rng.normal(size=(n, 4))
+    Y = S @ rng.normal(size=(4, 6))
+    Y[:40, 0] = np.nan  # declared nulls leave fewer complete rows than the floor
+    with pytest.raises(BenchError, match="fit rows"):
+        fit_reconstruction(_sm("V", ids, S), _sm("m", ids, Y), cv_rows=200)

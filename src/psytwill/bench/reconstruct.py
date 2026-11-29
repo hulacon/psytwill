@@ -91,6 +91,9 @@ def fit_reconstruction(scores: SpaceMatrix, member: SpaceMatrix, *, alphas: Sequ
     X = scores.X[shared]
     Y = member.X[[pos[scores.labels[i]] for i in shared]]
     ok = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
+    if ok.sum() < MIN_FIT_ROWS:
+        raise BenchError(f"only {int(ok.sum())} of {len(shared)} shared fit rows are complete (no NaN in the "
+                         f"block scores or {member.name!r}); the map needs {MIN_FIT_ROWS}")
     X, Y = X[ok], Y[ok]
     groups = np.array([scores.labels[i].split("|")[0] for i in np.array(shared)[ok]])
     rng = np.random.default_rng(seed)
