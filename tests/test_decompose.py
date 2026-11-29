@@ -297,3 +297,16 @@ def test_perm_floor_above_alpha_is_refused(rng):
     assert cv_cca(Xa, Xb, n_perm=99).shared_dims == 2  # 1/100 = .01 can reach alpha
     assert cv_cca(Xa, Xb, n_perm=19, prefix_alpha=0.05).shared_dims == 2
     assert cv_cca(Xa, Xb, n_perm=0).shared_dims == -1  # no null, nothing to floor
+
+
+def test_cli_help_describes_the_p_gate_and_the_permutation_floor():
+    import argparse
+
+    from psytwill.cli import build_parser
+
+    sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    opts = {o: a.help for a in sub.choices["decompose"]._actions for o in a.option_strings}
+    assert "p <= alpha" in opts["--prefix-alpha"]
+    assert "permutation floor" in opts["--prefix-alpha"]
+    assert "ceil(1/alpha) - 1" in opts["--permutations"]
+    assert "refused" in opts["--permutations"]

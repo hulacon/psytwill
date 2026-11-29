@@ -2200,14 +2200,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--permutations",
         type=int,
         default=250,
-        help="Null draws for the per-component threshold (0 skips; the "
-        "shared count is then undefined)",
+        help="Null draws for each component's permutation p (0 skips; the "
+        "shared count is then undefined). Values below ceil(1/alpha) - 1, "
+        "with alpha = --prefix-alpha, are refused",
     )
     d.add_argument(
         "--prefix-alpha",
         type=float,
         default=0.01,
-        help="Per-component null quantile a component must clear",
+        help="Permutation p a component must reach to count as shared "
+        "(p <= alpha); it also sets the permutation floor on --permutations",
     )
     d.set_defaults(func=_run_decompose)
 
