@@ -13,9 +13,11 @@ inventory changes).
 - **Presence gates in the battery** (`battery.GATES`, `BatteryModel.gates`,
   `SPLIT_MEMBER_GATES`, `model_gates`). A gate is one detector and threshold
   behind a producer's `undefined` nulls (`not_silent`, `chroma`, `sone`,
-  `voiced`, `speech`, `words`, `turn`, `motion_energy`, `two_faces`,
-  `two_words`). `implies` names gates that are on wherever a gate is, and a
-  cycle is refused. Rule 5.4 declares gate classes from the members' gates,
+  `voiced`, `speech`, `egemaps_voiced`, `words`, `turn`, `motion_energy`,
+  `two_faces`, `two_words`). `implies` names gates that are on wherever a gate
+  is, and a cycle is refused. The implications were checked against the A
+  block's emitted presence patterns: `speech` implies `sone`, not `voiced`, and
+  egemaps' openSMILE voicing test is its own gate. Rule 5.4 declares gate classes from the members' gates,
   never from a dataset.
 - **`psytwill.placement`**:
   - `gate_classes(members)` gives the gate sets closed under `implies`. A

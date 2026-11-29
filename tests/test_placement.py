@@ -111,6 +111,14 @@ class TestGateClasses:
         assert set(by["voiced"].present) == ungated9 | {"psychoacoustic", "pitch"}
         assert by["complete"].absent == ()
 
+    def test_battery_a_declares_the_emitted_voicing_splits(self):
+        # 2026-11-28 audit: pYIN can be unvoiced where speech passes, and egemaps' openSMILE voicing is
+        # its own detector, so pitch-only and egemaps-only absences are declared classes
+        A = ["ebind_audio", "clap", "egemaps", "timbre", "conversation", "psychoacoustic", "onsets",
+             "speech_rate", "speech_emotion", "tonal", "rhythm", "pitch", "music_emotion", "loudness", "speech"]
+        absents = {c.absent for c in gate_classes(A)}
+        assert ("pitch",) in absents and ("egemaps",) in absents and ("egemaps", "pitch") in absents
+
 
 class TestKPrime:
     @pytest.fixture

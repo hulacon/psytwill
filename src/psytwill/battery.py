@@ -54,7 +54,8 @@ from psytwill.exceptions import BatteryError
 #: 0.3 (2026-11-09): caption_vlm admitted (viz2psy 0.18.0), a text-kind
 #: producer like caption; no block basis changes (text never enters V).
 #: 0.5 (2026-11-28): presence gates (`GATES`, `BatteryModel.gates`) for the
-#: placement contract; no model, pin or inventory changes.
+#: placement contract, audited against emitted presence (`speech` implies `sone`, not
+#: `voiced`; egemaps has its own `egemaps_voiced`); no model, pin or inventory changes.
 BATTERY_VERSION = "0.5"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
 BATTERY_CLAMPED_ON = "2026-11-13"
 
@@ -123,9 +124,13 @@ GATES: dict[str, Gate] = {
         Gate("voiced", "some pYIN frame in the grid window is voiced (aud2psy pitch)", implies=("sone",)),
         Gate("speech", "the window's speech measure under the run's speech gate (diarized-turn coverage) "
                        "is >= GATE_MIN_SPEECH (0.25) (aud2psy egemaps, speech_emotion)",
-             implies=("voiced",),
-             notes="egemaps is also undefined where openSMILE finds every frame unvoiced; that "
-                   "detector is folded into this gate through `implies` voiced"),
+             implies=("sone",),
+             notes="not `voiced`: pYIN can find no voiced frame in a window that passes the speech "
+                   "gate (emitted data, 2026-11-28)"),
+        Gate("egemaps_voiced", "speech, and openSMILE finds a voiced frame in the window (aud2psy egemaps "
+                               "is undefined where every frame is unvoiced)",
+             implies=("speech",),
+             notes="openSMILE's voicing test is its own detector, not pYIN's `voiced`"),
         Gate("words", "a transcribed word is active in the grid window (aud2psy speech_rate)",
              implies=("sone",)),
         Gate("turn", "a diarized speaker is active in the grid window (aud2psy conversation)",
@@ -254,7 +259,7 @@ BATTERY: dict[str, BatteryModel] = {
            window_sec=2.0,
            notes="store cells extracted at 0.13.1 predate the window_sec "
                  "sidecar key; 2.0 s is the contract value"),
-        _m("egemaps", "aud2psy", "audio", "profile", 25, None, window_sec="grid", gates=("speech",),
+        _m("egemaps", "aud2psy", "audio", "profile", 25, None, window_sec="grid", gates=("egemaps_voiced",),
            notes="speech-gated"),
         _m("loudness", "aud2psy", "audio", "profile", 2, None, window_sec="grid"),
         _m("music_emotion", "aud2psy", "audio", "profile", 2, _CLAP,
