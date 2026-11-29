@@ -253,3 +253,30 @@ def test_fit_records_declarations(tmp_path):
     assert main(["space", "fit", "--like", str(out / "T.json"), "--no-criterion", "-o", str(out),
                  "--stem", "T2"]) == 0
     assert json.loads((out / "T2.json").read_text())["declarations"] == []  # --like does not carry them
+
+
+def test_shift_columns_on_an_empty_space():
+    sp = SpaceMatrix(name="a", labels=[], X=np.zeros((0, 1)), features=["a_00"])
+    out, absent = shift_columns(sp, causal_shifts({"a_00": (4.0, "centred")}, HOP), HOP)
+    assert out.X.shape == (0, 1) and absent.shape == (0,)
+
+
+def test_a_mask_on_a_column_the_space_lacks_makes_no_row_absent():
+    sp = _space()
+    masks = item_masks(sp.__class__(name="a", labels=sp.labels, X=sp.X, features=["gone"]),
+                       {"gone": (4.0, "centred")}, {"u00": SEG}, HOP)
+    assert masks["gone"].any()
+    for shifts in ({}, causal_shifts({"a_00": (4.0, "centred")}, HOP)):
+        _, absent = shift_columns(sp, shifts, HOP, masks)
+        assert not absent[4:].any()
+    cols = {"gone": {**LAB, "window_sec": 4.0, "window_align": "centred"}}
+    _, absent, rec = read_absent(sp, cols, {"u00": SEG}, HOP)
+    assert not absent.any() and rec["item_masked_rows"] == 0
+
+
+def test_masked_source_cells_are_nan_after_the_shift():
+    sp = _space()
+    cols = {"a_00": {**LAB, "window_sec": 4.0, "window_align": "centred"}}
+    out, absent, _ = read_absent(sp, cols, {"u00": SEG}, HOP, causal=True)
+    assert np.isnan(out.X[absent, 0]).all()
+    assert not np.isnan(out.X[~absent, 0]).any()

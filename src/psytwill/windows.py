@@ -249,8 +249,9 @@ def shift_columns(space: SpaceMatrix, shifts: Mapping[str, dict], hop: float,
     value to show: a shifted column with no source row (the first w/2 of a
     clip) or whose source row was item-masked. The cells there are NaN, and
     the caller makes the member absent on those rows; nothing is filled.
+    A mask on a column the space does not hold makes no row absent.
     """
-    masks = masks or {}
+    masks = {c: m for c, m in (masks or {}).items() if c in set(space.features)}
     if not shifts:
         none = np.zeros(space.n, dtype=bool)
         for m in masks.values():
@@ -267,14 +268,15 @@ def shift_columns(space: SpaceMatrix, shifts: Mapping[str, dict], hop: float,
             continue
         j = col_of[col]
         k = int(round(sh["shift_sec"] / hop))
-        src = np.array([index.get((s, kk - k), -1) for s, kk in zip(sid, step)])
+        src = np.array([index.get((s, kk - k), -1) for s, kk in zip(sid, step)], dtype=np.int64)
         have = src >= 0
         new = np.full(space.n, np.nan)
         new[have] = space.X[src[have], j]
-        X[:, j] = new
         bad = ~have
         if col in masks:
             bad[have] |= masks[col][src[have]]
+        new[bad] = np.nan
+        X[:, j] = new
         absent |= bad
     for col, m in masks.items():
         if col not in shifts:
@@ -290,7 +292,8 @@ def read_absent(space: SpaceMatrix, columns: Mapping[str, Mapping] | None,
     Returns ``(space, absent rows, record)``. ``record`` notes the shifts and
     how many rows each step made the member absent from.
     """
-    windows = numeric_windows(columns)
+    have = set(space.features)
+    windows = {c: w for c, w in numeric_windows(columns).items() if c in have}
     masks = item_masks(space, windows, segments, hop)
     shifts = causal_shifts(windows, hop) if causal else {}
     out, absent = shift_columns(space, shifts, hop, masks)
