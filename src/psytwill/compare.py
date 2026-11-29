@@ -282,7 +282,8 @@ def group_bootstrap_r2(y, pred, groups, *, n_boot: int = 2000, level: float = 0.
     refitting noise). Groups (e.g. films) are drawn with replacement, ``n``
     of ``n`` groups per resample, and R^2 = 1 - sum SSE / sum SST is
     recomputed with each resample's own column means, as ``r2_score``'s
-    variance-weighted form. Returns ``(lo, hi, draws)``.
+    variance-weighted form. Rows with a NaN in ``y`` or ``pred`` are dropped.
+    Returns ``(lo, hi, draws)``.
     """
     Y = _as_2d(y, "y").astype(float)
     P = _as_2d(pred, "pred").astype(float)
@@ -295,6 +296,14 @@ def group_bootstrap_r2(y, pred, groups, *, n_boot: int = 2000, level: float = 0.
         raise SpaceError(f"n_boot must be >= 1; got {n_boot}")
     if not 0 < level < 1:
         raise SpaceError(f"level must lie in (0, 1); got {level}")
+    # NaN rows are dropped, not propagated (module docstring).
+    finite = ~(np.isnan(Y).any(axis=1) | np.isnan(P).any(axis=1))
+    Y, P, g = Y[finite], P[finite], g[finite]
+    # Centre first: SST below is one-pass (SYY - SY^2 / N), which cancels
+    # catastrophically on a large column offset. A common shift of y and pred
+    # leaves every residual and every resample's SST unchanged.
+    mu = Y.mean(axis=0, keepdims=True)
+    Y, P = Y - mu, P - mu
     _, inv = np.unique(g, return_inverse=True)
     n_g = int(inv.max()) + 1
     if n_g < 2:
@@ -359,7 +368,8 @@ def split_half_reliability(
     used as a target, not of half of it.
 
     Groups with a single replicate cannot be split and are excluded rather than
-    silently counted as perfectly reliable; the count is returned.
+    silently counted as perfectly reliable; the count is returned. Replicate
+    rows with a NaN are dropped first, so a group counts its finite replicates.
     """
     A = _as_2d(X, "X")
     g = np.asarray(groups)
@@ -368,6 +378,10 @@ def split_half_reliability(
             f"'groups' has {g.shape[0]} entries for {A.shape[0]} rows of X. "
             "Pass the unpooled replicate rows with one group label each."
         )
+    # NaN rows are dropped, not propagated (module docstring): one NaN replicate
+    # would otherwise make its group's half-mean NaN and the reliability with it.
+    finite = ~np.isnan(A).any(axis=1)
+    A, g = A[finite], g[finite]
     order = {lab: i for i, lab in enumerate(pd.unique(g))}
     members = {lab: np.flatnonzero(g == lab) for lab in order}
     singletons = [lab for lab, idx in members.items() if len(idx) < 2]
@@ -484,10 +498,19 @@ def second_order_rsa(X, Y, *, metric: str = "correlation") -> float:
 
 def knn_indices(X, *, k: int = DEFAULT_K, metric: str = "cosine") -> np.ndarray:
     """Indices of each row's ``k`` nearest neighbours, nearest first."""
+    if k < 1:
+        raise SpaceError(f"k must be >= 1 neighbour; got {k}")
     A = _as_2d(X, "X")
     n = A.shape[0]
     if n < 3:
         raise SpaceError("Neighbour overlap needs at least 3 rows.")
+    if np.isnan(A).any():
+        # a NaN row's distances are all NaN, which sort after the inf diagonal:
+        # the row would be listed as its own nearest neighbour
+        raise SpaceError(
+            "X has NaN rows; drop them first (row indices returned here must "
+            "name the rows the caller holds)."
+        )
     cfg = get_metric(metric)
     sign = -1.0 if cfg.form == "similarity" else 1.0  # rank nearest first
     D = sign * cfg.func(A, A)
@@ -569,6 +592,7 @@ def neighbor_overlap_null(
     Verified against the generic path in the test suite, which is what keeps
     this an optimization rather than a second, subtly different measure.
     """
+    _check_n_perm(n_perm)
     A, B, _, _ = _align(X, Y)
     n = A.shape[0]
     na = knn_indices(A, k=k, metric=metric) if knn_x is None else np.asarray(knn_x)
@@ -624,6 +648,14 @@ def block_permutation(n: int, rng: np.random.RandomState, block_size: int | None
     return np.concatenate([blocks[i] for i in rng.permutation(len(blocks))])
 
 
+def _check_n_perm(n_perm: int) -> None:
+    if n_perm < 1:
+        raise SpaceError(
+            f"n_perm must be >= 1 for a permutation null; got {n_perm}. Skip the "
+            "null rather than run it with no permutations."
+        )
+
+
 @dataclass
 class NullResult:
     observed: float
@@ -649,6 +681,7 @@ def permutation_null(
     One-sided (greater), with the observed value counted in the numerator —
     so p is never 0 and is bounded below by ``1 / (n_perm + 1)``.
     """
+    _check_n_perm(n_perm)
     A, B, _, _ = _align(X, Y)
     rng = np.random.RandomState(random_state)
     observed = float(func(A, B))

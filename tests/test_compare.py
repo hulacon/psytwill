@@ -488,3 +488,67 @@ def test_participation_ratio_survives_a_gesdd_failure(monkeypatch):
 def test_participation_ratio_is_scale_free_at_extreme_magnitudes(scale):
     X = np.random.default_rng(0).normal(size=(40, 5)) * [1, 2, 3, 4, 5]
     assert participation_ratio(X * scale) == pytest.approx(participation_ratio(X))
+
+
+def test_split_half_reliability_drops_nan_rows():
+    from psytwill.compare import split_half_reliability
+
+    rng = np.random.default_rng(0)
+    truth = rng.normal(size=(30, 3))
+    groups = np.repeat(np.arange(30), 4)
+    X = truth[groups] + 0.3 * rng.normal(size=(120, 3))
+    clean = split_half_reliability(X, groups, n_splits=10)
+    Xn = np.vstack([X, np.full((1, 3), np.nan)])
+    gn = np.append(groups, 0)
+    got = split_half_reliability(Xn, gn, n_splits=10)
+    assert np.isfinite(got.reliability)
+    assert got.reliability == pytest.approx(clean.reliability)
+
+
+def test_group_bootstrap_r2_is_shift_invariant():
+    from psytwill.compare import group_bootstrap_r2
+
+    rng = np.random.default_rng(0)
+    y = rng.normal(size=(200, 2))
+    pred = y + 0.5 * rng.normal(size=y.shape)
+    g = np.repeat(np.arange(20), 10)
+    lo, hi, d = group_bootstrap_r2(y, pred, g, n_boot=200)
+    lo2, hi2, d2 = group_bootstrap_r2(y + 1e8, pred + 1e8, g, n_boot=200)
+    np.testing.assert_allclose(d2, d, atol=1e-6)
+
+
+def test_group_bootstrap_r2_drops_nan_rows():
+    from psytwill.compare import group_bootstrap_r2
+
+    rng = np.random.default_rng(0)
+    y = rng.normal(size=(200, 2))
+    pred = y + 0.5 * rng.normal(size=y.shape)
+    g = np.repeat(np.arange(20), 10)
+    ref = group_bootstrap_r2(y, pred, g, n_boot=200)
+    yn, pn = np.vstack([y, [[np.nan, 0.0]]]), np.vstack([pred, [[0.0, 0.0]]])
+    got = group_bootstrap_r2(yn, pn, np.append(g, 0), n_boot=200)
+    assert np.isfinite(got[0]) and np.isfinite(got[1])
+
+
+@pytest.mark.parametrize("k", [0, -1])
+def test_knn_indices_refuses_k_below_one(k):
+    X = np.random.default_rng(0).normal(size=(10, 3))
+    with pytest.raises(SpaceError, match="k"):
+        knn_indices(X, k=k)
+
+
+@pytest.mark.parametrize("n_perm", [0, -3])
+def test_permutation_nulls_refuse_n_perm_below_one(n_perm):
+    rng = np.random.default_rng(0)
+    X, Y = rng.normal(size=(20, 3)), rng.normal(size=(20, 3))
+    with pytest.raises(SpaceError, match="n_perm"):
+        neighbor_overlap_null(X, Y, k=3, n_perm=n_perm)
+    with pytest.raises(SpaceError, match="n_perm"):
+        permutation_null(linear_cka, X, Y, n_perm=n_perm)
+
+
+def test_knn_indices_refuses_nan_rows():
+    X = np.random.default_rng(0).normal(size=(10, 3))
+    X[4] = np.nan
+    with pytest.raises(SpaceError, match="NaN"):
+        knn_indices(X, k=3)
