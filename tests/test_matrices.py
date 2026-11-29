@@ -169,3 +169,17 @@ def test_cross_profile_with_different_columns_is_refused():
     (pa, pb), = match_spaces(detect_spaces(a.columns), detect_spaces(b.columns))
     with pytest.raises(SpaceError, match="different columns"):
         compute_matrix(a, pa, df_b=b, space_b=pb)
+
+
+def test_cross_profile_pairing_keeps_the_b_side_name():
+    from psytwill.spaces import SpaceConfig
+
+    df_a = pd.DataFrame({"p_x": [1.0, 2.0, 3.0], "p_y": [3.0, 1.0, 2.0]})
+    df_b = df_a[["p_y", "p_x"]].copy()
+    sa = SpaceConfig("first", "profile", ["p_x", "p_y"], "correlation", "registry")
+    sb = SpaceConfig("second", "profile", ["p_y", "p_x"], "correlation", "registry")
+    r = compute_matrix(df_a, sa, df_b=df_b, space_b=sb)
+    assert r.space_b.name == "second" and sb.columns == ["p_y", "p_x"]  # caller's config untouched
+    assert r.space_b.columns == ["p_x", "p_y"]  # paired by name
+    assert r.key == "first__x__second__correlation"
+    np.testing.assert_allclose(np.diag(r.frame.to_numpy()), 1.0)

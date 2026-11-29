@@ -7,7 +7,7 @@ rows in that order.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -112,7 +112,7 @@ def compute_matrix(
                 f"inputs (only in A: {only_a[:5]}; only in B: {only_b[:5]}); "
                 "they cannot be paired dimension by dimension."
             )
-        space_b = space_a
+        space_b = replace(space_b, columns=list(space_a.columns))
 
     Xa = _extract(df_a, space_a)
     Xb = _extract(df_b, space_b) if cross else None
