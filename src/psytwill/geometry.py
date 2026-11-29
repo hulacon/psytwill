@@ -167,9 +167,11 @@ def compare_spaces(
             f"Need at least 2 spaces to compare; got {len(names)}. "
             "Load more group files, or widen the model filter."
         )
-    wanted = list(MEASURE_REGISTRY) if measures is None else list(measures)
+    wanted = list(MEASURE_REGISTRY) if measures is None else list(dict.fromkeys(measures))
     for m in wanted:
         get_measure(m)  # raises naming the available measures
+    if n_permutations < 0:
+        raise SpaceError(f"n_permutations must be >= 0 (0 skips the null); got {n_permutations}")
 
     row_counts = {spaces[n].n for n in names}
     if len(row_counts) != 1:
@@ -179,6 +181,15 @@ def compare_spaces(
             "same rows."
         )
     n_rows = row_counts.pop()
+    ref_labels = list(spaces[names[0]].labels)
+    misaligned = [n for n in names[1:] if list(spaces[n].labels) != ref_labels]
+    if misaligned:
+        raise SpaceError(
+            f"Space(s) {', '.join(misaligned)} have the same row count as "
+            f"'{names[0]}' but different row labels or order, so row i would "
+            "not be the same stimulus in both. Call psytwill.store.align_spaces() "
+            "first."
+        )
     if groups is not None and len(groups) != n_rows:
         raise SpaceError(
             f"'groups' has {len(groups)} entries for {n_rows} rows."

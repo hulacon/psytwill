@@ -242,3 +242,22 @@ def test_write_round_trips_with_a_versioned_sidecar(inventory, tmp_path):
     summ = pd.read_parquet(paths["summary"])
     assert tuple(comp.columns) == COMPONENT_COLUMNS
     assert tuple(summ.columns) == SUMMARY_COLUMNS
+
+
+def test_driver_refuses_spaces_whose_rows_are_in_a_different_order(inventory):
+    t = inventory["twin"]
+    flipped = SpaceMatrix(name="twin", labels=t.labels[::-1], X=t.X[::-1].copy(), features=t.features)
+    with pytest.raises(SpaceError, match="labels"):
+        decompose_spaces({"ebind": inventory["ebind"], "twin": flipped}, "ebind", n_perm=0)
+
+
+@pytest.mark.parametrize("rank_cap", [0, -1])
+def test_rank_cap_below_one_is_refused(rng, rank_cap):
+    X, Y = rng.randn(60, 4), rng.randn(60, 3)
+    with pytest.raises(SpaceError, match="rank_cap"):
+        cv_cca(X, Y, rank_cap=rank_cap, n_perm=0)
+
+
+def test_a_space_with_no_columns_is_refused(rng):
+    with pytest.raises(SpaceError, match="column"):
+        cv_cca(np.empty((60, 0)), rng.randn(60, 3), n_perm=0)

@@ -104,6 +104,10 @@ class _Whitener:
 
 
 def _fit_whitener(X: np.ndarray, rank_cap: int, rel_tol: float = 1e-8) -> _Whitener:
+    if rank_cap < 1:
+        raise SpaceError(f"rank_cap must be >= 1; got {rank_cap}")
+    if X.shape[1] == 0:
+        raise SpaceError("Space has no columns, so it has no directions to whiten.")
     mean = X.mean(axis=0, keepdims=True)
     # economy SVD of the centered matrix; PC score sd_j = s_j / sqrt(n - 1)
     _, s, Vt = thin_svd(X - mean)
@@ -338,6 +342,14 @@ def decompose_spaces(
     targets = [n for n in sorted(spaces) if n != source]
     if not targets:
         raise SpaceError("Need at least one space besides the source.")
+    ref_labels = list(spaces[source].labels)
+    misaligned = [n for n in targets if list(spaces[n].labels) != ref_labels]
+    if misaligned:
+        raise SpaceError(
+            f"Space(s) {', '.join(misaligned)} do not carry the source '{source}' "
+            "row labels in the same order, so row i would not be the same "
+            "stimulus on both sides. Call psytwill.store.align_spaces() first."
+        )
 
     comp_rows: list[dict] = []
     summ_rows: list[dict] = []
