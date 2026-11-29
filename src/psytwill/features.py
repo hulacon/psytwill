@@ -180,6 +180,9 @@ def _melt_input(
     declared = [c for c in feature_cols if _declares_string(meta, models.get(c))]
     retype = [c for c in declared if not pd.api.types.is_string_dtype(df[c])]
     if retype:
+        # Default NA tokens still apply here, as for every feature value (only
+        # the VERBATIM_COLUMNS keys are read without them): a declared-string
+        # cell reading "NA" or "null" is missing, whichever read typed it.
         text = read_scores(path, text_columns=retype, columns=retype)
         for c in retype:
             df[c] = text[c].to_numpy()
