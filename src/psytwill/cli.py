@@ -676,8 +676,10 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
 
     ``memo`` (a dict the caller keeps across calls with the same tables and
     exclusion files, as chunked `space project` does per chunk) holds what does
-    not depend on the slice: each table's models and the --exclude-ids /
-    --exclude-rows sets, so those are read once rather than once per chunk.
+    not depend on the slice: each table's models and sidecar fields (nulls,
+    labels, checkpoints), the framing check of the member tables, and the
+    --exclude-ids / --exclude-rows sets, so those are read once rather than
+    once per chunk.
     """
     import numpy as np
 
@@ -690,10 +692,19 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     where: dict[str, list[str]] = {}
     # `space fit --target-features`: tables read for outside targets only
     tables = list(args.features) + list(getattr(args, "target_features", None) or [])
-    table_nulls = {str(path): group_nulls(path) for path in tables}
+    if memo is None:
+        memo = {}
+
+    def sidecar(field, reader, path):
+        # sidecar fields are read only (never mutated below), so one parse serves every call
+        if (field, str(path)) not in memo:
+            memo[field, str(path)] = reader(path)
+        return memo[field, str(path)]
+
+    table_nulls = {str(path): sidecar("nulls", group_nulls, path) for path in tables}
     # labels and checkpoints matter only to a fit (projection uses the fit's columns)
-    table_labels = {str(path): group_labels(path) for path in tables} if want_labels else {}
-    table_ckpts = {str(path): group_checkpoints(path) for path in tables} if want_labels else {}
+    table_labels = {str(path): sidecar("labels", group_labels, path) for path in tables} if want_labels else {}
+    table_ckpts = {str(path): sidecar("ckpts", group_checkpoints, path) for path in tables} if want_labels else {}
     # the stage-0 row cache (rule 10.2): whole-table reads only; a slice read (chunked
     # `space project`) is not what an entry holds
     cache = None
@@ -702,8 +713,6 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
 
         cache = RowCache(Path(args.row_cache))
     member_tables = {str(path) for path in args.features}
-    if memo is None:
-        memo = {}
     table_models = memo.setdefault("models", {})
     for path in tables:
         if cache:
@@ -728,7 +737,10 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         # a non-target is read from --features alone, so list only what those tables offer it
         avail = sorted(where if all(m in targets for m in missing) else where_members)
         raise SpaceError(f"member(s) {missing} not in the given tables; available {avail}")
-    _assert_tables_framing(sorted({p for m in members for p in tables_of[m]}))
+    framed = tuple(sorted({p for m in members for p in tables_of[m]}))
+    if ("framing", framed) not in memo:  # a refusal raises on the first call, so only a pass is kept
+        _assert_tables_framing(list(framed))
+        memo["framing", framed] = True
     ids: set[str] = set()
     if args.exclude_ids:
         if ("exclude_ids", args.exclude_ids) not in memo:

@@ -755,6 +755,95 @@ def test_chunked_project_reads_models_and_exclusions_once_with_identical_output(
     assert ((got.stimulus_id == "ext-librispeech-004") & (got.time == "0.5")).any()
 
 
+def _sidecar(path, models, nulls=None, labels=None):
+    """A minimal features sidecar beside ``path``: models, their nulls and (optionally) labels."""
+    from psytwill.features import FEATURES_SCHEMA_VERSION
+
+    meta = {"schema_version": FEATURES_SCHEMA_VERSION, "models": list(models),
+            "model_nulls": nulls or {m: None for m in models}}
+    if labels is not None:
+        meta["model_labels"] = labels
+        meta["model_labels_from"] = {m: {"path": str(path), "created_at": "2020-01-01T00:00:00"} for m in labels}
+    path.with_suffix(".meta.json").write_text(json.dumps(meta))
+
+
+def test_chunked_project_parses_each_sidecar_as_often_as_a_whole_read(two_corpora, tmp_path, monkeypatch):
+    import collections
+    from pathlib import Path
+
+    import psytwill.features as features
+
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "--groups-from-label", "-o", str(out), "--stem", "T_s", *FIT_ARGS]) == 0
+    _gate(two_corpora[0], "b", ["ext-librispeech-000"], ["ext-librispeech-002"])
+    for p in two_corpora:
+        _sidecar(p, ["a", "b"])
+    common = ["space", "project", "--space", str(out / "T_s.json"), "--features", *map(str, two_corpora),
+              "--key", "stimulus_id,time", "--window", "0.5"]
+    parses = collections.Counter()
+    real_meta = features._table_meta
+
+    def counting_meta(meta_path):
+        parses[Path(meta_path).name] += 1
+        return real_meta(meta_path)
+
+    monkeypatch.setattr(features, "_table_meta", counting_meta)
+    assert main([*common, "-o", str(tmp_path / "whole.parquet")]) == 0
+    whole = dict(parses)
+    assert set(whole) == {p.with_suffix(".meta.json").name for p in two_corpora}
+    for chunk in (1, 7, 1000):
+        parses.clear()
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"memo{chunk}.parquet")]) == 0
+        assert dict(parses) == whole  # the chunk count does not multiply sidecar reads
+    pd.testing.assert_frame_equal(pd.read_parquet(tmp_path / "memo7.parquet"),
+                                  pd.read_parquet(tmp_path / "whole.parquet"),
+                                  check_exact=False, rtol=0, atol=1e-10)
+    _space_load_without_memo(monkeypatch)
+    for chunk in (1, 7, 1000):
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"fresh{chunk}.parquet")]) == 0
+        assert (tmp_path / f"memo{chunk}.parquet").read_bytes() == (tmp_path / f"fresh{chunk}.parquet").read_bytes()
+        assert (tmp_path / f"memo{chunk}.meta.json").read_text() == (tmp_path / f"fresh{chunk}.meta.json").read_text()
+
+
+def test_space_load_memo_reads_labels_and_checkpoints_once(two_corpora, monkeypatch):
+    import argparse
+    import collections
+
+    import psytwill.features as features
+    from psytwill.cli import _space_load
+
+    labels = {m: {"default": {"interpretability": "latent", "derivation": "embedding"}} for m in ("a", "b")}
+    for p in two_corpora:
+        _sidecar(p, ["a", "b"], labels=labels)
+    args = argparse.Namespace(features=[str(p) for p in two_corpora], key="stimulus_id,time", window=0.5,
+                              exclude_ids=None, exclude_rows=None)
+    calls = collections.Counter()
+    for name in ("group_nulls", "group_labels", "group_checkpoints", "group_framing"):
+        real = getattr(features, name)
+
+        def counting(path, _real=real, _name=name):
+            calls[_name] += 1
+            return _real(path)
+
+        monkeypatch.setattr(features, name, counting)
+    fresh = _space_load(args, members=["a", "b"], verbose=False, want_labels=True)
+    assert calls == {n: len(two_corpora) for n in ("group_nulls", "group_labels", "group_checkpoints",
+                                                     "group_framing")}
+    memo: dict = {}
+    calls.clear()
+    got = [_space_load(args, members=["a", "b"], verbose=False, want_labels=True, memo=memo) for _ in range(3)]
+    assert calls == {n: len(two_corpora) for n in ("group_nulls", "group_labels", "group_checkpoints",
+                                                     "group_framing")}
+    for spaces, members, n_ex, rep in got:
+        assert members == fresh[1] and n_ex == fresh[2]
+        assert rep.nulls == fresh[3].nulls and rep.labels == fresh[3].labels == labels
+        assert rep.checkpoints == fresh[3].checkpoints and rep.label_sources == fresh[3].label_sources
+        for m in members:
+            assert spaces[m].labels == fresh[0][m].labels
+            np.testing.assert_array_equal(spaces[m].X, fresh[0][m].X)
+
+
 def _ref_duplicate_labels(labels):
     # the pre-Counter form of the duplicate-label message
     return sorted({lab for lab in labels if labels.count(lab) > 1})[:5]
