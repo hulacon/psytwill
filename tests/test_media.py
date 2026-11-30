@@ -206,3 +206,49 @@ def test_media_maps_keep_ids_that_look_like_missing_values(tmp_path):
     reg.mkdir()
     (reg / "twp1000.tsv").write_text("stimulus_id\taudio_file_nova\nnull\taudio/null.mp3\n")
     assert set(media_map_from_registry(reg, tmp_path / "stimuli")) == {("null", "nova")}
+
+
+def test_frames_are_the_bytes_a_per_frame_encode_writes(tmp_path):
+    """Frames written from one encode per display equal a fresh encode of each
+    frame's canvas, byte for byte: fixation, a noise image shown over several
+    bins and again later, and a second image."""
+    pytest.importorskip("PIL")
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    rng = np.random.default_rng(0)
+    files = []
+    for name in ("a.png", "b.jpg"):
+        p = tmp_path / name
+        Image.fromarray(rng.integers(0, 255, (24, 20, 3), dtype=np.uint8)).save(p)
+        files.append(p)
+    rows = [(0.5, 1.5, "a"), (3.0, 1.0, "b"), (5.0, 2.0, "a")]
+    pres = pd.DataFrame([{"_sid": s, "_voice": None, "_onset": on, "_dur": d} for on, d, s in rows])
+    media = {("a", None): files[0], ("b", None): files[1]}
+    W, H, frac, bg = 64, 40, 0.6, 191
+    out = render_run_media(tmp_path / "run", pres, media, run_end=8.0, window=0.5,
+                           screen=(W, H), image_frac=frac, bg_gray=bg, scale=1.0)
+    assert out["frames"] == 16
+
+    # the earlier implementation's canvas for each frame, encoded per frame
+    img_px, fix_px = int(frac * H), max(2, int(0.01 * H))
+    fixation = Image.new("RGB", (W, H), (bg,) * 3)
+    ImageDraw.Draw(fixation).ellipse([(W - fix_px) // 2, (H - fix_px) // 2,
+                                      (W + fix_px) // 2, (H + fix_px) // 2], fill=(0, 0, 0))
+
+    def canvas(f):
+        c = Image.new("RGB", (W, H), (bg,) * 3)
+        c.paste(Image.open(f).convert("RGB").resize((img_px, img_px), Image.LANCZOS),
+                ((W - img_px) // 2, (H - img_px) // 2))
+        return c
+
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    for b in range(16):
+        t = b * 0.5
+        shown = next((files[0] if s == "a" else files[1] for on, d, s in rows if on <= t < on + d), None)
+        (fixation if shown is None else canvas(shown)).save(ref / f"frame_{t:.3f}.jpg", quality=85)
+    got = sorted((tmp_path / "run" / "frames").glob("*.jpg"))
+    assert [p.name for p in got] == sorted(p.name for p in ref.glob("*.jpg"))
+    for p in got:
+        assert p.read_bytes() == (ref / p.name).read_bytes(), p.name

@@ -24,6 +24,7 @@ same map format serves any dataset.
 
 from __future__ import annotations
 
+import io
 import shutil
 import subprocess
 import tempfile
@@ -195,22 +196,30 @@ def _render_frames(run_dir: Path, images: list[dict], run_end: float, *,
         b, claim = int(round(t0 / window)), (c, onset[i], i)
         if b not in owner or claim > owner[b][0]:
             owner[b] = (claim, images[i]["file"])
-    cache: dict[Path, Any] = {}
+    def jpeg(canvas: Any) -> bytes:
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    # Each display is rendered and encoded once and its JPEG bytes reused for
+    # every bin that shows it: the encoder is deterministic, so the files are
+    # those a per-frame encode writes, and the cache holds compressed bytes
+    # rather than one full-screen RGB canvas per image.
+    cache: dict[Optional[Path], bytes] = {}
     n = 0
     for b in range(int(np.ceil(run_end / window - 1e-9))):
         t = b * window
         shown = owner[b][1] if b in owner else None
-        if shown is None:
-            canvas = fixation
-        else:
-            if shown not in cache:
+        if shown not in cache:
+            if shown is None:
+                canvas = fixation
+            else:
                 stim = Image.open(shown).convert("RGB").resize(
                     (img_px, img_px), Image.LANCZOS)
-                c = Image.new("RGB", (W, H), (bg_gray,) * 3)
-                c.paste(stim, ((W - img_px) // 2, (H - img_px) // 2))
-                cache[shown] = c
-            canvas = cache[shown]
-        canvas.save(frames_dir / f"frame_{t:.3f}.jpg", quality=85)
+                canvas = Image.new("RGB", (W, H), (bg_gray,) * 3)
+                canvas.paste(stim, ((W - img_px) // 2, (H - img_px) // 2))
+            cache[shown] = jpeg(canvas)
+        (frames_dir / f"frame_{t:.3f}.jpg").write_bytes(cache[shown])
         n += 1
     return n
 
