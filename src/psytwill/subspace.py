@@ -28,6 +28,7 @@ every reader.
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass
 
 import numpy as np
@@ -137,18 +138,26 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
             f"(sweep spans {mean_share.min():.4f}-{mean_share.max():.4f}); widen gamma_grid")
     g_lo, g_hi = below.max() - 0.1, above.min() + 0.1
     lo, hi = min(g_lo, g_hi), max(g_lo, g_hi)
-    cand = []
-    for _ in range(n_pool):
+    # only the n nearest draws are kept (a max-heap on (distance, draw index),
+    # so ties go to the earlier draw, as a stable sort of the whole pool would)
+    best: list = []
+    cap = n if n >= 1 else n_pool
+    for i in range(n_pool):
         g = rng.uniform(lo, hi)
         G = rng.standard_normal((d, k)) * (evals ** (g / 2))[:, None]
         Q, _ = np.linalg.qr(evecs @ G)
-        cand.append((abs(float(((Xc @ Q) ** 2).sum() / tot) - target_share), Q))
-    cand.sort(key=lambda c: c[0])
+        share = float(((Xc @ Q) ** 2).sum() / tot)
+        dist = abs(share - target_share)
+        if len(best) < cap:
+            heapq.heappush(best, (-dist, -i, share, Q))
+        elif dist < -best[0][0]:
+            heapq.heapreplace(best, (-dist, -i, share, Q))
+    cand = sorted(((-nd, -ni, share, Q) for nd, ni, share, Q in best), key=lambda c: (c[0], c[1]))
     if cand[n - 1][0] > tol:
         raise SpaceError(
             f"variance matching failed: the {n}-th nearest random subspace is {cand[n - 1][0]:.4f} from the "
             f"target share {target_share:.4f} (tol {tol}); enlarge n_pool or lower n")
-    bases = [Q for _, Q in cand[:n]]
-    shares = np.array([float(((Xc @ Q) ** 2).sum() / tot) for Q in bases])
+    bases = [Q for *_, Q in cand[:n]]
+    shares = np.array([share for _, _, share, _ in cand[:n]])
     return MatchedSubspaces(bases=bases, shares=shares, target_share=float(target_share),
                             gamma_bracket=(float(lo), float(hi)))

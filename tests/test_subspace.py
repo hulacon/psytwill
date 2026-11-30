@@ -126,3 +126,111 @@ def test_draws_on_a_rank_deficient_x_stay_in_its_column_space(X_deficient):
 def test_k_must_lie_below_x_rank(X_deficient):
     with pytest.raises(SpaceError, match="rank 6"):
         matched_subspaces(X_deficient, 6, 0.5, random_state=0)
+
+
+def _ref_matched_subspaces(X, k, target_share, *, n=1000, n_pool=20000, tol=0.01, gamma_grid=None,
+                           sweep_reps=10, random_state=0):
+    """matched_subspaces as it was when the whole pool of draws was kept and sorted."""
+    from psytwill.subspace import NULL_REL_TOL, MatchedSubspaces, _rng
+
+    if not 0 < k < X.shape[1]:
+        raise SpaceError(f"k={k} must lie strictly between 0 and X's {X.shape[1]} columns")
+    if n > n_pool:
+        raise SpaceError(f"n={n} nearest cannot exceed the pool of {n_pool} draws")
+    rng = _rng(random_state)
+    Xc = X - X.mean(0)
+    tot = (Xc ** 2).sum()
+    evals, evecs = np.linalg.eigh(np.cov(Xc, rowvar=False))
+    live = evals > evals.max() * NULL_REL_TOL if evals.max() > 0 else np.zeros(evals.shape, dtype=bool)
+    evals, evecs = evals[live] / evals.max(), evecs[:, live]
+    d = int(evals.size)
+    if k >= d:
+        raise SpaceError(f"k={k} must lie below X's rank {d} (random k-subspaces are drawn in X's "
+                         "column space)")
+
+    def draw(g):
+        G = rng.standard_normal((d, k)) * (evals ** (g / 2))[:, None]
+        Q, _ = np.linalg.qr(evecs @ G)
+        return Q
+
+    grid = np.linspace(-4, 4, 81) if gamma_grid is None else np.asarray(gamma_grid, dtype=float)
+    mean_share = np.array([np.mean([((Xc @ draw(g)) ** 2).sum() / tot for _ in range(sweep_reps)])
+                           for g in grid])
+    below, above = grid[mean_share <= target_share], grid[mean_share >= target_share]
+    if not len(below) or not len(above):
+        raise SpaceError(
+            f"no gamma in [{grid.min():g}, {grid.max():g}] brackets the target share {target_share:.4f} "
+            f"(sweep spans {mean_share.min():.4f}-{mean_share.max():.4f}); widen gamma_grid")
+    g_lo, g_hi = below.max() - 0.1, above.min() + 0.1
+    lo, hi = min(g_lo, g_hi), max(g_lo, g_hi)
+    cand = []
+    for _ in range(n_pool):
+        g = rng.uniform(lo, hi)
+        G = rng.standard_normal((d, k)) * (evals ** (g / 2))[:, None]
+        Q, _ = np.linalg.qr(evecs @ G)
+        cand.append((abs(float(((Xc @ Q) ** 2).sum() / tot) - target_share), Q))
+    cand.sort(key=lambda c: c[0])
+    if cand[n - 1][0] > tol:
+        raise SpaceError(
+            f"variance matching failed: the {n}-th nearest random subspace is {cand[n - 1][0]:.4f} from the "
+            f"target share {target_share:.4f} (tol {tol}); enlarge n_pool or lower n")
+    bases = [Q for _, Q in cand[:n]]
+    shares = np.array([float(((Xc @ Q) ** 2).sum() / tot) for Q in bases])
+    return MatchedSubspaces(bases=bases, shares=shares, target_share=float(target_share),
+                            gamma_bracket=(float(lo), float(hi)))
+
+
+def _outcome(fn, X, k, share, **kw):
+    rs = np.random.RandomState(kw.pop("seed", 0))
+    try:
+        ms = fn(X, k, share, random_state=rs, **kw)
+    except (SpaceError, IndexError) as e:
+        return ("raised", type(e), str(e), rs.randint(1 << 30))
+    return ("ok", ms, rs.randint(1 << 30))  # the draw after: the stream was consumed identically
+
+
+def _isotropic():
+    """Rows of every +-1 sign pattern: an exactly isotropic covariance, so draws' shares tie to the ulp."""
+    import itertools
+
+    return np.array(list(itertools.product((-1.0, 1.0), repeat=4)))
+
+
+@pytest.mark.parametrize("case", [
+    dict(k=K, share=0.35, n=40, n_pool=400),
+    dict(k=K, share=0.35, n=1, n_pool=50),
+    dict(k=K, share=0.35, n=50, n_pool=50),  # the whole pool
+    dict(k=1, share=0.02, n=30, n_pool=300, sweep_reps=3),
+    dict(k=K, share=0.35, n=0, n_pool=60),  # no basis asked for: the old full-pool indexing
+    dict(k=K, share=0.35, n=40, n_pool=400, tol=1e-6),  # refused: the n-th nearest is too far
+    dict(k=K, share=0.99, n=10, n_pool=50),  # refused: no gamma brackets the share
+    dict(k=K, share=0.35, n=60, n_pool=50),  # refused: n > pool
+    dict(k=D, share=0.35, n=10, n_pool=50),  # refused: k not below the columns
+    dict(k=2, share=0.5, n=25, n_pool=300, gamma_grid=np.linspace(-1, 1, 5), iso=True),  # ties
+])
+def test_matched_subspaces_keeping_the_nearest_equals_sorting_the_whole_pool(X, case):
+    case = dict(case)
+    k, share = case.pop("k"), case.pop("share")
+    Xi = _isotropic() if case.pop("iso", False) else X
+    got = _outcome(matched_subspaces, Xi, k, share, **case)
+    want = _outcome(_ref_matched_subspaces, Xi, k, share, **case)
+    assert got[0] == want[0]
+    if got[0] == "raised":
+        assert got[1:] == want[1:]
+        return
+    g, w = got[1], want[1]
+    assert len(g.bases) == len(w.bases) == max(case["n"], 0)
+    for a, b in zip(g.bases, w.bases):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(g.shares, w.shares)
+    assert g.gamma_bracket == w.gamma_bracket and g.target_share == w.target_share
+    assert got[2] == want[2]
+
+
+def test_isotropic_fixture_draws_do_tie():
+    # the tie case above is only a tie case if equal distances occur among the pool's draws
+    Xi = _isotropic()
+    rng = np.random.default_rng(0)
+    Xc = Xi - Xi.mean(0)
+    vals = [float(((Xc @ np.linalg.qr(rng.normal(size=(4, 2)))[0]) ** 2).sum() / (Xc ** 2).sum()) for _ in range(300)]
+    assert len(set(vals)) < 100
