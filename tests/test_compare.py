@@ -594,3 +594,100 @@ def test_infinite_values_are_refused_not_dropped_or_zeroed(which):
             split_half_reliability(X, g)
         else:
             group_bootstrap_r2(X, np.zeros_like(X), g, n_boot=20)
+
+
+# --- CKA: the O(n^2) centring and the n x n linear form ----------------------
+# Reference implementations are the earlier forms, kept here so the faster
+# ones are held to them rather than only to known values.
+
+
+def _center_gram_reference(K):
+    n = K.shape[0]
+    H = np.eye(n) - np.ones((n, n)) / n
+    return H @ K @ H
+
+
+def _rbf_cka_reference(X, Y, gamma=None):
+    from psytwill import compare
+
+    A, B, _, _ = compare._align(X, Y)
+    Kc = _center_gram_reference(compare._rbf_gram(A, gamma))
+    Lc = _center_gram_reference(compare._rbf_gram(B, gamma))
+    denom = np.linalg.norm(Kc, ord="fro") * np.linalg.norm(Lc, ord="fro")
+    return 0.0 if denom == 0 else float((Kc * Lc).sum() / denom)
+
+
+def _linear_cka_reference(X, Y):
+    from psytwill import compare
+
+    A, B, _, _ = compare._align(X, Y)
+    A, B = compare._column_center(A), compare._column_center(B)
+    cross = np.linalg.norm(B.T @ A, ord="fro") ** 2
+    denom = np.linalg.norm(A.T @ A, ord="fro") * np.linalg.norm(B.T @ B, ord="fro")
+    return 0.0 if denom == 0 else float(cross / denom)
+
+
+def _cka_fixtures():
+    rng = np.random.default_rng(11)
+    cases = []
+    for n, da, db, offset in [(3, 1, 1, 0.0), (3, 5, 2, 0.0), (40, 3, 7, 100.0), (60, 200, 150, 0.0),
+                              (25, 400, 3, 1e3), (300, 20, 20, 1e-3), (120, 128, 512, 10.0)]:
+        X = rng.standard_normal((n, da)) * rng.uniform(0.1, 10, da) + offset
+        Y = rng.standard_normal((n, db)) + offset
+        m = min(da, db)
+        Y[:, :m] += 0.5 * X[:, :m]
+        cases.append((X, Y))
+    X, Y = cases[3]
+    X, Y = X.copy(), Y.copy()
+    X[4, 0] = np.nan  # a NaN row, dropped jointly
+    Y[9, 3] = np.nan
+    cases.append((X, Y))
+    return cases
+
+
+@pytest.mark.parametrize("case", range(len(_cka_fixtures())))
+def test_rbf_cka_matches_the_projection_centring(case):
+    X, Y = _cka_fixtures()[case]
+    for gamma in (None, 0.05):
+        assert rbf_cka(X, Y, gamma=gamma) == pytest.approx(_rbf_cka_reference(X, Y, gamma), rel=1e-12, abs=0)
+
+
+def test_cka_of_a_constant_space_is_zero():
+    """A constant space has an all-ones RBF Gram, which centres to exactly zero.
+
+    The two-product centring left a ~1e-16 residue there, and CKA normalised
+    that residue into an arbitrary value; the denominator is now exactly 0 and
+    the read is 0.0, the convention linear CKA already followed.
+    """
+    rng = np.random.default_rng(2)
+    X, Y = np.ones((10, 30)), rng.standard_normal((10, 40))
+    assert rbf_cka(X, Y) == 0.0 and rbf_cka(Y, X) == 0.0
+    assert linear_cka(X, Y) == 0.0 == _linear_cka_reference(X, Y)
+
+
+def test_center_gram_matches_the_projection_form():
+    from psytwill.compare import _center_gram
+
+    rng = np.random.default_rng(3)
+    for n in (1, 2, 5, 80):
+        K = rng.standard_normal((n, n))
+        K = K @ K.T + 50.0
+        np.testing.assert_allclose(_center_gram(K), _center_gram_reference(K), rtol=1e-12, atol=1e-12 * np.abs(K).max())
+
+
+@pytest.mark.parametrize("case", range(len(_cka_fixtures())))
+def test_linear_cka_matches_the_feature_space_form(case):
+    X, Y = _cka_fixtures()[case]
+    assert linear_cka(X, Y) == pytest.approx(_linear_cka_reference(X, Y), rel=1e-12, abs=0)
+    assert linear_cka(Y, X) == pytest.approx(_linear_cka_reference(Y, X), rel=1e-12, abs=0)
+
+
+def test_linear_cka_orthogonal_spaces_read_zero_in_both_forms():
+    """Exactly unrelated spaces: both forms are rounding noise around 0, nothing more."""
+    rng = np.random.default_rng(5)
+    Q, _ = np.linalg.qr(rng.standard_normal((50, 50)) - 0.0)
+    Q = Q - Q.mean(axis=0)  # centred columns, still near-orthogonal subspaces
+    X = Q[:, :10] @ rng.standard_normal((10, 300))
+    Y = Q[:, 20:30] @ rng.standard_normal((10, 300))
+    assert abs(linear_cka(X, Y) - _linear_cka_reference(X, Y)) < 1e-12
+

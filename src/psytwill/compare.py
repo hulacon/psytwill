@@ -458,8 +458,16 @@ def linear_cka(X, Y) -> float:
     """
     A, B, _, _ = _align(X, Y)
     A, B = _column_center(A), _column_center(B)
-    cross = np.linalg.norm(B.T @ A, ord="fro") ** 2
-    denom = np.linalg.norm(A.T @ A, ord="fro") * np.linalg.norm(B.T @ B, ord="fro")
+    n, da, db = A.shape[0], A.shape[1], B.shape[1]
+    if n * (da + db) < da * db + da * da + db * db:
+        # fewer rows than columns: the same three Frobenius terms from the n x n
+        # Grams, since ||B'A||^2 = tr(AA' BB') and ||A'A|| = ||AA'||
+        Ka, Kb = A @ A.T, B @ B.T
+        cross = (Ka * Kb).sum()
+        denom = np.linalg.norm(Ka, ord="fro") * np.linalg.norm(Kb, ord="fro")
+    else:
+        cross = np.linalg.norm(B.T @ A, ord="fro") ** 2
+        denom = np.linalg.norm(A.T @ A, ord="fro") * np.linalg.norm(B.T @ B, ord="fro")
     return 0.0 if denom == 0 else float(cross / denom)
 
 
@@ -477,9 +485,8 @@ def _rbf_gram(A: np.ndarray, gamma: float | None) -> np.ndarray:
 
 
 def _center_gram(K: np.ndarray) -> np.ndarray:
-    n = K.shape[0]
-    H = np.eye(n) - np.ones((n, n)) / n
-    return H @ K @ H
+    """``H K H`` with ``H = I - 11'/n``, by row and column means: O(n^2), not two O(n^3) products."""
+    return K - K.mean(axis=1, keepdims=True) - K.mean(axis=0, keepdims=True) + K.mean()
 
 
 def rbf_cka(X, Y, *, gamma: float | None = None) -> float:
