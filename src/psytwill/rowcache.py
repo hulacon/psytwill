@@ -142,6 +142,71 @@ class RowCache:
             self._write(entry, k, spaces.get(model), fresh)
         return spaces
 
+    def load_many(self, path: str | Path, models, *, key: tuple[str, ...], window: float | None,
+                  report, loader: Callable[..., dict], batch: int | None = None) -> dict[str, dict]:
+        """:meth:`load` for several models of one table, reading the misses together.
+
+        Returns ``{model: what load(path, model, ...) returns}`` and leaves
+        ``report``, the tally and the stored entries as calling :meth:`load`
+        once per model, in ``models`` order, would. Only the reading differs:
+        a cold :meth:`load` reads the whole table once per model, while here
+        ``loader(path, key=, models=[...], window=, report=)`` gets up to
+        ``batch`` missing models per call (None: all of them in one). One call
+        holds those models' long rows in memory together, so ``batch`` bounds
+        the peak on a large table.
+        """
+        from psytwill.store import LoadReport
+
+        models = list(models)
+        if len(set(models)) != len(models):
+            raise ValueError(f"load_many needs distinct models; got {models}")
+        if batch is not None and batch < 1:
+            raise ValueError(f"batch={batch} must be a positive number of models")
+        sha = self.table_sha(path)
+        keys = {m: self.key(sha, m, tuple(key), window) for m in models}
+        found: dict[str, tuple] = {}  # model -> (spaces, report fragment, hit, rebuilt)
+        todo: list[str] = []
+        for m in models:
+            entry = self._entry(keys[m])
+            if entry.exists():
+                got = self._read(entry, keys[m])
+                if got is not None:
+                    found[m] = (*got, True, False)
+                    continue
+            todo.append(m)
+        rebuilt = {m for m in todo if self._entry(keys[m]).exists()}
+        step = batch or max(len(todo), 1)
+        for i in range(0, len(todo), step):
+            chunk = todo[i:i + step]
+            rep = LoadReport()
+            got = loader(path, key=key, models=chunk, window=window, report=rep)
+            for m in chunk:
+                if set(got) <= set(chunk):
+                    one = LoadReport()
+                    for f in _REPORT_LISTS:
+                        getattr(one, f).extend(x for x in getattr(rep, f) if x == m)
+                    for f in _REPORT_DICTS:
+                        getattr(one, f).update({x: v for x, v in getattr(rep, f).items() if x == m})
+                    spaces = {m: got[m]} if m in got else {}
+                else:  # results not keyed by model: read this one alone, as load() does
+                    one = LoadReport()
+                    spaces = loader(path, key=key, models=[m], window=window, report=one)
+                if set(spaces) <= {m}:
+                    self._write(self._entry(keys[m]), keys[m], spaces.get(m), one)
+                frag = {f: getattr(one, f) for f in _REPORT_LISTS + _REPORT_DICTS}
+                found[m] = (spaces, frag, False, m in rebuilt)
+        out: dict[str, dict] = {}
+        for m in models:
+            spaces, frag, hit, was_rebuilt = found[m]
+            if hit:
+                self.hits += 1
+            else:
+                self.rebuilt += was_rebuilt
+                self.misses += 1
+            _replay(frag, report)
+            out[m] = spaces
+        return out
+
     # -- storage ----------------------------------------------------------------
     def _write(self, entry: Path, k: dict, sm, rep) -> None:
         if sm is not None and any("\n" in s for s in (*sm.labels, *sm.features)):

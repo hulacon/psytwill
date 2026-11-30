@@ -233,3 +233,179 @@ def test_a_plain_model_name_keeps_its_entry_file_name(tmp_path):
     old_tag = hashlib.sha256(json.dumps({x: k[x] for x in ("version", "key", "window", "pool", "env")},
                                         sort_keys=True).encode()).hexdigest()[:16]
     assert cache._entry(k).name == f"clip__{old_tag}.npz"  # existing caches still hit
+
+
+# -- load_many: several models of one table, the misses read together ---------------------------------------
+
+
+def _many_table(path, seed=0):
+    """A long table holding every shape the loader treats differently, models interleaved in file order.
+
+    a: replicate rows (pooled); b: gated (rows missing on some stimuli, NaN cells); c: declared string;
+    d: all NaN; e: a prefixed provenance column; f: only a provenance column; g: stimuli no other model
+    has, feature names that sort apart from their numbers ("g_10" before "g_9").
+    """
+    rng = np.random.default_rng(seed)
+    rows = []
+    stims = [f"stim-{i:02d}" for i in range(9)]
+    for s_i, s in enumerate(stims):
+        for t in (0.25, 0.75, 1.25):
+            for j in range(4):
+                for _ in range(1 + (s_i % 2)):
+                    rows.append((s, t, "a", f"a_{j:02d}", float(rng.normal()), None))
+            if s_i % 3:
+                for j in range(3):
+                    rows.append((s, t, "b", f"b_{j:02d}", np.nan if (s_i + j) % 4 == 0 else float(rng.normal()), None))
+            rows.append((s, t, "c", "c_text", np.nan, f"words {s_i}"))
+            rows.append((s, t, "d", "d_00", np.nan, None))
+            for f in ("e_00", "e_01", "e_n_pooled"):
+                rows.append((s, t, "e", f, float(rng.normal()), None))
+            rows.append((s, t, "f", "f_n_pooled", 1.0, None))
+    for s in ("other-1", "other-0"):
+        for t in (0.25, 0.75):
+            for j in (9, 10, 2):
+                rows.append((s, t, "g", f"g_{j}", float(rng.normal()), None))
+    rows = [rows[i] for i in rng.permutation(len(rows))]  # file order is not model order
+    df = pd.DataFrame(rows, columns=["stimulus_id", "time", "model", "feature", "value", "value_str"])
+    df["value_str"] = df["value_str"].astype("string")
+    df["modality"], df["extractor"], df["extractor_version"] = "audio", "testx", "0.0"
+    df.to_parquet(path, index=False, row_group_size=97)
+    return path
+
+
+MANY = ["g", "b", "a", "c", "d", "e", "f", "absent"]
+
+
+def _same_space(x, y):
+    assert (x.name, x.labels, x.features, x.modality, x.extractor, x.n_replicates) == \
+        (y.name, y.labels, y.features, y.modality, y.extractor, y.n_replicates)
+    assert x.X.dtype == y.X.dtype and x.X.shape == y.X.shape and x.X.strides == y.X.strides
+    assert np.array_equal(x.X, y.X, equal_nan=True)
+
+
+def _same_result(got, want):
+    assert list(got) == list(want)
+    for m in want:
+        assert list(got[m]) == list(want[m])
+        for name in want[m]:
+            _same_space(got[m][name], want[m][name])
+
+
+def _report(rep):
+    return {f: getattr(rep, f) for f in ("loaded", "skipped_string", "skipped_empty", "pooled",
+                                        "dropped_provenance")}
+
+
+def _entries(root):
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            if p.suffix == ".npz":
+                with np.load(p) as z:
+                    out[p.relative_to(root).as_posix()] = {f: z[f].copy() for f in z.files}
+            else:
+                out[p.relative_to(root).as_posix()] = p.read_bytes()
+    return out
+
+
+def _same_entries(a, b):
+    assert list(a) == list(b)
+    for name in a:
+        if isinstance(a[name], bytes):
+            assert a[name] == b[name]
+            continue
+        assert list(a[name]) == list(b[name])
+        for f in a[name]:
+            x, y = a[name][f], b[name][f]
+            assert x.dtype == y.dtype and x.strides == y.strides, (name, f)
+            assert np.array_equal(x, y, equal_nan=x.dtype.kind == "f"), (name, f)
+
+
+@pytest.mark.parametrize("key,window", [(("stimulus_id", "time"), 0.5), (("stimulus_id", "time"), None),
+                                        (("stimulus_id",), None)])
+@pytest.mark.parametrize("batch", [None, 1, 3])
+def test_load_many_is_one_load_per_model_bit_for_bit(tmp_path, key, window, batch):
+    from psytwill.store import LoadReport, load_spaces
+
+    t = _many_table(tmp_path / "t.parquet")
+    calls = []
+
+    def loader(path, **kw):
+        calls.append(list(kw["models"]))
+        return load_spaces(path, **kw)
+
+    seq, many = rc.RowCache(tmp_path / "seq"), rc.RowCache(tmp_path / "many")
+    cold = None
+    for _ in range(2):  # cold, then warm
+        rep_seq, rep_many = LoadReport(), LoadReport()
+        want = {m: seq.load(t, m, key=key, window=window, report=rep_seq, loader=load_spaces) for m in MANY}
+        calls.clear()
+        got = many.load_many(t, MANY, key=key, window=window, report=rep_many, loader=loader, batch=batch)
+        cold = got if cold is None else cold
+        _same_result(got, want)
+        assert _report(rep_many) == _report(rep_seq)
+        assert (many.hits, many.misses, many.rebuilt, many.tables) == (seq.hits, seq.misses, seq.rebuilt, seq.tables)
+        _same_entries(_entries(tmp_path / "many"), _entries(tmp_path / "seq"))
+    assert calls == []  # warm: no read at all
+    assert (many.hits, many.misses) == (len(MANY), len(MANY))
+    # and a cold read is the uncached one-model loader's matrices, layout included
+    for m in MANY:
+        _same_result({m: cold[m]}, {m: load_spaces(t, key=key, models=[m], window=window)})
+
+
+def test_load_many_reads_only_the_misses_and_rebuilds_a_bad_entry(tmp_path):
+    from psytwill.store import LoadReport, load_spaces
+
+    t = _many_table(tmp_path / "t.parquet", seed=1)
+    key = ("stimulus_id", "time")
+    seq, many = rc.RowCache(tmp_path / "seq"), rc.RowCache(tmp_path / "many")
+    for c in (seq, many):  # warm two of them, then truncate one
+        for m in ("a", "e"):
+            c.load(t, m, key=key, window=0.5, report=LoadReport(), loader=load_spaces)
+        bad = c._entry(c.key(c.table_sha(t), "e", key, 0.5))
+        bad.write_bytes(bad.read_bytes()[:40])
+    calls = []
+
+    def loader(path, **kw):
+        calls.append(list(kw["models"]))
+        return load_spaces(path, **kw)
+
+    rep_seq, rep_many = LoadReport(), LoadReport()
+    with pytest.warns(RuntimeWarning, match="unreadable"):
+        want = {m: seq.load(t, m, key=key, window=0.5, report=rep_seq, loader=load_spaces) for m in MANY}
+    with pytest.warns(RuntimeWarning, match="unreadable"):
+        got = many.load_many(t, MANY, key=key, window=0.5, report=rep_many, loader=loader)
+    assert calls == [[m for m in MANY if m != "a"]]
+    _same_result(got, want)
+    assert _report(rep_many) == _report(rep_seq)
+    assert (many.hits, many.misses, many.rebuilt) == (seq.hits, seq.misses, seq.rebuilt) == (1, 2 + 7, 1)
+    _same_entries(_entries(tmp_path / "many"), _entries(tmp_path / "seq"))
+
+
+def test_load_many_with_a_loader_not_keyed_by_model_falls_back_to_one_read_each(tmp_path):
+    from psytwill.store import LoadReport
+
+    t = _table(tmp_path)
+
+    def loader(path, *, models, **kw):  # a prefixing loader: load() returns it as is and stores nothing
+        return {f"p:{m}": _space(f"p:{m}", ["s1"], [m + "_x"]) for m in models}
+
+    seq, many = rc.RowCache(tmp_path / "seq"), rc.RowCache(tmp_path / "many")
+    want = {m: seq.load(t, m, key=("stimulus_id",), window=None, report=LoadReport(), loader=loader)
+            for m in ("a", "b")}
+    got = many.load_many(t, ["a", "b"], key=("stimulus_id",), window=None, report=LoadReport(), loader=loader)
+    _same_result(got, want)
+    assert (many.hits, many.misses) == (seq.hits, seq.misses) == (0, 2)
+    assert _entries(tmp_path / "many") == _entries(tmp_path / "seq") == {}
+
+
+def test_load_many_refuses_repeated_models_and_a_bad_batch(tmp_path):
+    from psytwill.store import LoadReport
+
+    cache, t = rc.RowCache(tmp_path / "cache"), _table(tmp_path)
+    kw = dict(key=("stimulus_id",), window=None, report=LoadReport(), loader=lambda *a, **k: {})
+    with pytest.raises(ValueError, match="distinct models"):
+        cache.load_many(t, ["a", "a"], **kw)
+    with pytest.raises(ValueError, match="batch=0"):
+        cache.load_many(t, ["a"], batch=0, **kw)
+    assert cache.load_many(t, [], **kw) == {} and (cache.hits, cache.misses) == (0, 0)
