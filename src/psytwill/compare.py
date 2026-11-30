@@ -407,8 +407,15 @@ def split_half_reliability(
     finite = ~np.isnan(A).any(axis=1)
     A, g = A[finite], g[finite]
     _refuse_inf(A, "X")
-    order = {lab: i for i, lab in enumerate(pd.unique(g))}
-    members = {lab: np.flatnonzero(g == lab) for lab in order}
+    labels = pd.unique(g)
+    order = {lab: i for i, lab in enumerate(labels)}
+    codes, uniques = pd.factorize(g)  # first-appearance order, as pd.unique
+    if len(uniques) == len(order) == len(labels) and not pd.isna(labels).any():
+        # one stable sort, not one scan of every row per group: rows ascend within a group
+        bounds = np.cumsum(np.bincount(codes, minlength=len(labels)))[:-1]
+        members = dict(zip(labels, np.split(np.argsort(codes, kind="stable"), bounds)))
+    else:  # a missing label (never equal to itself under ==) keeps the per-label scan
+        members = {lab: np.flatnonzero(g == lab) for lab in order}
     singletons = [lab for lab, idx in members.items() if len(idx) < 2]
     usable = [lab for lab in order if len(members[lab]) >= 2]
     if len(usable) < 3:
@@ -421,15 +428,22 @@ def split_half_reliability(
     rng = np.random.RandomState(random_state)
     per_split: list[float] = []
     for _ in range(n_splits):
-        left = np.empty((len(usable), A.shape[1]))
+        # dimension-major, so each dimension's half-pools are one contiguous row
+        left = np.empty((A.shape[1], len(usable)))
         right = np.empty_like(left)
         for row, lab in enumerate(usable):
             idx = members[lab].copy()
             rng.shuffle(idx)
             half = len(idx) // 2
-            left[row] = A[idx[:half]].mean(axis=0)
-            right[row] = A[idx[half:]].mean(axis=0)
-        rs = [_pearson(left[:, d], right[:, d]) for d in range(A.shape[1])]
+            left[:, row] = A[idx[:half]].mean(axis=0)
+            right[:, row] = A[idx[half:]].mean(axis=0)
+        # _pearson per dimension, with the centring done for all dimensions at once
+        left -= left.mean(axis=1, keepdims=True)
+        right -= right.mean(axis=1, keepdims=True)
+        rs = []
+        for a, b in zip(left, right):
+            denom = np.sqrt(a @ a) * np.sqrt(b @ b)
+            rs.append(0.0 if denom == 0 else float(a @ b / denom))
         per_split.append(float(np.mean(rs)))
 
     half_r = float(np.mean(per_split))

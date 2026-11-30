@@ -749,3 +749,97 @@ def test_knn_indices_takes_the_lowest_index_among_tied_neighbours():
     X = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [5.0, 5.0]])
     assert knn_indices(X, k=2, metric="euclidean")[0].tolist() == [1, 2]
     assert knn_indices(X, k=4, metric="euclidean")[0].tolist() == [1, 2, 3, 4]
+
+
+# --- split-half reliability: one grouping pass, centring per split ------------
+
+
+def _split_half_reference(X, groups, *, n_splits=50, random_state=0):
+    """The earlier per-label scan and per-dimension _pearson, for equivalence."""
+    import pandas as pd
+
+    from psytwill import compare
+
+    A = compare._as_2d(X, "X")
+    g = np.asarray(groups)
+    finite = ~np.isnan(A).any(axis=1)
+    A, g = A[finite], g[finite]
+    order = {lab: i for i, lab in enumerate(pd.unique(g))}
+    members = {lab: np.flatnonzero(g == lab) for lab in order}
+    singletons = [lab for lab, idx in members.items() if len(idx) < 2]
+    usable = [lab for lab in order if len(members[lab]) >= 2]
+    rng = np.random.RandomState(random_state)
+    per_split = []
+    for _ in range(n_splits):
+        left = np.empty((len(usable), A.shape[1]))
+        right = np.empty_like(left)
+        for row, lab in enumerate(usable):
+            idx = members[lab].copy()
+            rng.shuffle(idx)
+            half = len(idx) // 2
+            left[row] = A[idx[:half]].mean(axis=0)
+            right[row] = A[idx[half:]].mean(axis=0)
+        rs = [compare._pearson(left[:, d], right[:, d]) for d in range(A.shape[1])]
+        per_split.append(float(np.mean(rs)))
+    return per_split, len(usable), len(singletons)
+
+
+def _reliability_fixtures():
+    import pandas as pd
+
+    rng = np.random.default_rng(13)
+    out = []
+    # shuffled integer labels, uneven replicate counts, singletons
+    g = np.concatenate([np.repeat(np.arange(30), rng.integers(1, 7, 30)), [99, 98]])
+    rng.shuffle(g)
+    X = rng.standard_normal((len(g), 6)) + 0.3 * (g[:, None] % 5)
+    out.append((X, g))
+    # string labels in an object array, first-appearance order differing from sorted
+    gs = np.array([f"stim-{v:02d}" for v in g], dtype=object)
+    out.append((X, gs))
+    # a NaN replicate row, a constant dimension (Pearson 0), one dimension
+    X2 = X.copy()
+    X2[3, 2] = np.nan
+    X2[:, 4] = 7.0
+    out.append((X2, g))
+    out.append((X[:, :1], g))
+    # a float label column with a NaN label: never equal to itself, so its rows are a singleton
+    gf = g.astype(float)
+    gf[gf == g[0]] = np.nan
+    out.append((X, gf))
+    # None as a label (equal to itself under ==) and a mixed-type object column
+    go = g.astype(object)
+    go[go == g[1]] = None
+    out.append((X, go))
+    gm = np.array([v if v % 2 else str(v) for v in g], dtype=object)
+    out.append((X, gm))
+    # from pandas: a categorical and an Int64 column, as callers pass them
+    out.append((X, pd.Categorical(gs)))
+    out.append((X, pd.array(g, dtype="Int64")))
+    # many replicates per group (pairwise-summed half means), wide space
+    gw = np.repeat(np.arange(8), 40)
+    out.append((rng.standard_normal((320, 40)) + rng.standard_normal((8, 40)).repeat(40, axis=0), gw))
+    return out
+
+
+@pytest.mark.parametrize("case", range(len(_reliability_fixtures())))
+def test_split_half_reliability_matches_the_label_scan(case):
+    from psytwill.compare import split_half_reliability
+
+    X, g = _reliability_fixtures()[case]
+    for seed in (0, 5):
+        res = split_half_reliability(X, g, n_splits=7, random_state=seed)
+        per_split, n_groups, n_singleton = _split_half_reference(X, g, n_splits=7, random_state=seed)
+        assert res.per_split == per_split  # bit-identical: same RNG draws, same reductions
+        assert (res.n_groups, res.n_singleton, res.n_splits) == (n_groups, n_singleton, 7)
+
+
+def test_split_half_reliability_refuses_a_pandas_na_label_as_before(rng):
+    """Pinned for equivalence with the label scan, not as a designed refusal."""
+    import pandas as pd
+
+    from psytwill.compare import split_half_reliability
+
+    g = np.array(["a", "a", "b", "b", "c", "c", pd.NA, pd.NA], dtype=object)
+    with pytest.raises(TypeError, match="ambiguous"):
+        split_half_reliability(rng.randn(8, 3), g, n_splits=2)
