@@ -653,16 +653,23 @@ def test_rbf_cka_matches_the_projection_centring(case):
 
 
 def test_cka_of_a_constant_space_is_zero():
-    """A constant space has an all-ones RBF Gram, which centres to exactly zero.
+    """A space whose RBF Gram is numerically constant reads exactly 0.0 under RBF CKA.
 
-    The two-product centring left a ~1e-16 residue there, and CKA normalised
-    that residue into an arbitrary value; the denominator is now exactly 0 and
-    the read is 0.0, the convention linear CKA already followed.
+    That covers identical rows, and also distances that vanish against the
+    bandwidth: the median-bandwidth Gram then rounds to all ones. An all-equal
+    Gram centres to exactly zero by means; the two-product centring left a
+    ~1e-16 residue there, and CKA normalised that residue into an arbitrary
+    value. The denominator is now exactly 0 and the read is 0.0, the convention
+    linear CKA already followed. This is an accepted output change.
     """
     rng = np.random.default_rng(2)
     X, Y = np.ones((10, 30)), rng.standard_normal((10, 40))
     assert rbf_cka(X, Y) == 0.0 and rbf_cka(Y, X) == 0.0
     assert linear_cka(X, Y) == 0.0 == _linear_cka_reference(X, Y)
+    # near-constant: every row equal to Y[0] except row 0, shifted by 1e-9
+    Z = np.tile(Y[0], (10, 1))
+    Z[0] += 1e-9
+    assert rbf_cka(Z, Y) == 0.0 and rbf_cka(Y, Z) == 0.0
 
 
 def test_center_gram_matches_the_projection_form():
@@ -690,6 +697,32 @@ def test_linear_cka_orthogonal_spaces_read_zero_in_both_forms():
     X = Q[:, :10] @ rng.standard_normal((10, 300))
     Y = Q[:, 20:30] @ rng.standard_normal((10, 300))
     assert abs(linear_cka(X, Y) - _linear_cka_reference(X, Y)) < 1e-12
+
+
+def _second_order_rsa_reference(X, Y, metric):
+    """Spearman of the two off-diagonal RDMs, through the per-pair helpers."""
+    from psytwill import compare
+    from psytwill.metrics import get_metric
+
+    A, B, _, _ = compare._align(X, Y)
+    func = get_metric(metric).func
+    a, b = compare._rank(compare._offdiag(func(A, A))), compare._rank(compare._offdiag(func(B, B)))
+    a, b = a - a.mean(), b - b.mean()
+    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    return 0.0 if denom == 0 else float(a @ b / denom)
+
+
+@pytest.mark.parametrize("metric", ["correlation", "cosine", "euclidean", "spearman"])
+def test_second_order_rsa_matches_the_spearman_form(metric):
+    """Split into per-space sides, RSA is the same float as before, ties and constants included."""
+    rng = np.random.default_rng(13)
+    cases = list(_cka_fixtures())
+    cases.append((rng.integers(0, 3, (30, 2)).astype(float), rng.standard_normal((30, 4))))  # tied ranks
+    cases.append((np.ones((12, 3)), rng.standard_normal((12, 5))))  # constant RDM side
+    for X, Y in cases:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            got, want = second_order_rsa(X, Y, metric=metric), _second_order_rsa_reference(X, Y, metric)
+        assert got == want or (np.isnan(got) and np.isnan(want))
 
 
 # --- kNN selection: partition, then the stable sort's tie order ---------------

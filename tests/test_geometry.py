@@ -429,7 +429,9 @@ def _per_pair_reference(spaces, measures, *, k=5, rsa_metric="correlation", knn_
 
     Each cell calls the public per-pair function on the two stored matrices and
     counts its dropped rows from the matrices themselves, so nothing is shared
-    between pairs.
+    between pairs. "Bit-identical" below is relative to these current per-pair
+    functions; they are in turn held to the earlier implementations in
+    test_compare (rtol 1e-12 for CKA, exact for RSA and kNN).
     """
     from psytwill.compare import cka, neighbor_overlap, second_order_rsa
 
