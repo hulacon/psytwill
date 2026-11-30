@@ -269,6 +269,11 @@ def _numbered_dirs(d: Path) -> list[Path]:
     return sorted((p for p in d.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: int(p.name))
 
 
+def pilot_groups(groups: list, max_groups: int) -> list:
+    """A pilot's groups (``--max-groups N``): the first N groups of a plan that hold a segment."""
+    return [g for g in groups if g[1]][:max_groups]
+
+
 def adapt_librispeech(args) -> tuple[int, list[tuple[str, list]], object]:
     split = getattr(args, "split", LIBRISPEECH_FIT_SPLIT)
     root = args.scratch_root / "librispeech" / split / "LibriSpeech" / split
@@ -333,6 +338,9 @@ def adapt_gigaspeech(args) -> tuple[int, list[tuple[str, list]], object]:
         wanted.update(s.extra["segment_id"] for s in segs)
     print(f"gigaspeech: {len(episodes)} podcast episodes in S, {len(groups)} taken, "
           f"{total / 3600:.1f} h of {args.budget_hours} h budget, {len(wanted)} segments")
+    max_groups = getattr(args, "max_groups", None)
+    if max_groups:  # a pilot decodes only the groups stage_recordings keeps: read only their audio
+        wanted = {s.extra["segment_id"] for _, segs in pilot_groups(groups, max_groups) for s in segs}
     audio: dict[str, bytes] = {}
     if not args.dry_run:
         for shard in shards:
@@ -784,7 +792,7 @@ def stage_recordings(corpus: str, args) -> list[dict]:
     max_groups = getattr(args, "max_groups", None)
     for prefix, groups in plans:
         if max_groups:  # a pilot: the first N groups of each plan (per voice / genre / ...)
-            groups = [g for g in groups if g[1]][:max_groups]
+            groups = pilot_groups(groups, max_groups)
         if layout == "per-item":
             units.extend(item_units(groups, hop=HOP, gap=GAPS.get(corpus, GAP), unit_prefix=prefix))
         else:

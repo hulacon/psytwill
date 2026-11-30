@@ -3,6 +3,7 @@
 import argparse
 import csv
 import importlib.util
+import io
 import json
 import sys
 from pathlib import Path
@@ -724,3 +725,114 @@ def test_clips_that_yield_no_frames_are_listed_at_the_end_of_the_run(tmp_path, m
     stage.stage_avcaps_frames(_args(tmp_path, force=False, frame_units=None))
     out = capsys.readouterr().out
     assert "1 clip(s) yielded no frames" in out and "222" in out and "--force" in out
+
+
+# ---- gigaspeech pilot: only the kept groups' audio is read ---------------------------------
+
+def _adapt_gigaspeech_reference(args):
+    """The adapter as it was before a pilot read only its own groups' audio (every budgeted segment)."""
+    import pyarrow.parquet as pq
+
+    shards = sorted((args.scratch_root / "gigaspeech" / "parquet-data" / "s").glob("train-*.parquet"))
+    if not shards:
+        sys.exit("ERROR: no GigaSpeech S parquet shards under the scratch root — fetch.py gigaspeech first")
+    meta_cols = ["segment_id", "speaker", "text", "begin_time", "end_time",
+                 "audio_id", "title", "source", "category"]
+    PODCAST = 1
+    episodes: dict[str, list] = {}
+    for shard in shards:
+        d = pq.read_table(shard, columns=meta_cols).to_pydict()
+        for i in range(len(d["segment_id"])):
+            if d["source"][i] != PODCAST:
+                continue
+            episodes.setdefault(d["audio_id"][i], []).append(
+                (d["begin_time"][i], d["segment_id"][i], d["end_time"][i], d["text"][i],
+                 d["speaker"][i], d["title"][i], d["category"][i]))
+    budget = args.budget_hours * 3600.0
+    total = 0.0
+    groups = []
+    wanted: set[str] = set()
+    for aid in sorted(episodes):
+        rows = sorted(episodes[aid])
+        dur = sum(e - b for b, _, e, *_ in rows)
+        if total + dur > budget:
+            continue
+        total += dur
+        segs = [stage.Segment(segment=stage.slug(sid), group=aid, duration=float(e - b),
+                              text=stage.normalize_gigaspeech_text(t),
+                              extra={"segment_id": sid, "episode": aid, "speaker": spk,
+                                     "title": title, "category": cat,
+                                     "source_begin": b, "source_end": e})
+                for b, sid, e, t, spk, title, cat in rows]
+        groups.append((aid, segs))
+        wanted.update(s.extra["segment_id"] for s in segs)
+    audio: dict[str, bytes] = {}
+    if not args.dry_run:
+        for shard in shards:
+            t = pq.read_table(shard, columns=["segment_id", "audio"],
+                              filters=[("segment_id", "in", list(wanted))])
+            for sid, a in zip(t.column("segment_id").to_pylist(), t.column("audio").to_pylist()):
+                audio[sid] = a["bytes"]
+        missing = wanted - set(audio)
+        if missing:
+            sys.exit(f"ERROR: {len(missing)} selected segments have no audio rows (e.g. {sorted(missing)[:3]})")
+    return stage.RATES["gigaspeech"], [("pod-", groups)], \
+        lambda seg, sr: stage.sf_decode(audio[seg.extra["segment_id"]], sr)
+
+
+def _gigaspeech_shards(root: Path, n_episodes=6, n_segments=3):
+    """Synthetic GigaSpeech S shards: podcast and non-podcast episodes, rows shuffled across shards."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    sf = pytest.importorskip("soundfile")
+    out = root / "gigaspeech" / "parquet-data" / "s"
+    out.mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    rows = []
+    for e in range(n_episodes):
+        for s in range(n_segments):
+            buf = io.BytesIO()
+            sf.write(buf, (rng.standard_normal(1600 + 160 * s) * 0.1).astype("float32"), 16000,
+                     format="WAV", subtype="PCM_16")
+            rows.append(dict(segment_id=f"POD{e:010d}_S{s:07d}", speaker="N/A", text=f"WORD {e} {s} <COMMA>",
+                             begin_time=0.5 * s, end_time=0.5 * s + 0.1 + 0.01 * s, audio_id=f"POD{e:010d}",
+                             title="t", source=2 if e == 1 else 1, category=0,
+                             audio={"bytes": buf.getvalue(), "path": None}))
+    order = rng.permutation(len(rows))
+    rows = [rows[i] for i in order]
+    for k in range(3):
+        pq.write_table(pa.Table.from_pylist(rows[k::3]), out / f"train-{k:05d}-of-00003.parquet")
+
+
+def _audio_of(decode) -> dict:
+    (cell,) = [c for c in decode.__closure__ if isinstance(c.cell_contents, dict)]
+    return cell.cell_contents
+
+
+@pytest.mark.parametrize("max_groups", [None, 1, 2, 50])
+@pytest.mark.parametrize("budget", [1000.0, 0.7 / 3600])
+def test_gigaspeech_pilot_reads_only_its_groups_and_matches_the_full_read(tmp_path, max_groups, budget):
+    _gigaspeech_shards(tmp_path)
+    args = argparse.Namespace(scratch_root=tmp_path, budget_hours=budget, dry_run=False, max_groups=max_groups)
+    sr, plans, decode = stage.adapt_gigaspeech(args)
+    sr0, plans0, decode0 = _adapt_gigaspeech_reference(args)
+    assert sr == sr0 and plans == plans0  # same groups, segments, order and columns
+    kept = [s for _, segs in (stage.pilot_groups(plans[0][1], max_groups) if max_groups else plans[0][1])
+            for s in segs]
+    assert set(_audio_of(decode)) == {s.extra["segment_id"] for s in kept}
+    for s in kept:
+        a, b = decode(s, sr), decode0(s, sr)
+        assert a.dtype == b.dtype and np.array_equal(a, b)
+
+
+def test_gigaspeech_dry_run_reads_no_audio(tmp_path):
+    _gigaspeech_shards(tmp_path)
+    args = argparse.Namespace(scratch_root=tmp_path, budget_hours=1000.0, dry_run=True, max_groups=2)
+    _, plans, decode = stage.adapt_gigaspeech(args)
+    assert _audio_of(decode) == {} and plans == _adapt_gigaspeech_reference(args)[1]
+
+
+def test_pilot_groups_skips_empty_groups_as_staging_did():
+    groups = [("a", []), ("b", ["x"]), ("c", ["y"]), ("d", ["z"])]
+    assert stage.pilot_groups(groups, 2) == [g for g in groups if g[1]][:2] == [("b", ["x"]), ("c", ["y"])]
+    assert stage.pilot_groups([], 3) == []
