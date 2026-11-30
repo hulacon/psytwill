@@ -29,6 +29,7 @@ every reader.
 from __future__ import annotations
 
 import heapq
+import numbers
 from dataclasses import dataclass
 
 import numpy as np
@@ -110,6 +111,8 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
     """
     if not 0 < k < X.shape[1]:
         raise SpaceError(f"k={k} must lie strictly between 0 and X's {X.shape[1]} columns")
+    if not isinstance(n, numbers.Integral) or isinstance(n, bool) or n < 1:
+        raise SpaceError(f"n={n!r} must be an integer >= 1 (the number of nearest subspaces kept)")
     if n > n_pool:
         raise SpaceError(f"n={n} nearest cannot exceed the pool of {n_pool} draws")
     rng = _rng(random_state)
@@ -141,14 +144,13 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
     # only the n nearest draws are kept (a max-heap on (distance, draw index),
     # so ties go to the earlier draw, as a stable sort of the whole pool would)
     best: list = []
-    cap = n if n >= 1 else n_pool
     for i in range(n_pool):
         g = rng.uniform(lo, hi)
         G = rng.standard_normal((d, k)) * (evals ** (g / 2))[:, None]
         Q, _ = np.linalg.qr(evecs @ G)
         share = float(((Xc @ Q) ** 2).sum() / tot)
         dist = abs(share - target_share)
-        if len(best) < cap:
+        if len(best) < n:
             heapq.heappush(best, (-dist, -i, share, Q))
         elif dist < -best[0][0]:
             heapq.heapreplace(best, (-dist, -i, share, Q))

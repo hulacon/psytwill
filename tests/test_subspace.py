@@ -123,6 +123,17 @@ def test_draws_on_a_rank_deficient_x_stay_in_its_column_space(X_deficient):
         np.testing.assert_allclose(np.linalg.norm(span.T @ B) ** 2, K, atol=1e-8)
 
 
+@pytest.mark.parametrize("n", [0, -3, 2.5, 10.0, True, "10", None])
+def test_n_must_be_an_integer_of_at_least_one(X, n):
+    with pytest.raises(SpaceError, match=r"n=.* must be an integer >= 1"):
+        matched_subspaces(X, K, 0.3, n=n, n_pool=500, tol=0.05, random_state=0)
+
+
+def test_n_accepts_numpy_integers(X):
+    a = matched_subspaces(X, K, 0.3, n=np.int64(10), n_pool=500, tol=0.05, random_state=7)
+    assert len(a.bases) == 10
+
+
 def test_k_must_lie_below_x_rank(X_deficient):
     with pytest.raises(SpaceError, match="rank 6"):
         matched_subspaces(X_deficient, 6, 0.5, random_state=0)
@@ -201,7 +212,6 @@ def _isotropic():
     dict(k=K, share=0.35, n=1, n_pool=50),
     dict(k=K, share=0.35, n=50, n_pool=50),  # the whole pool
     dict(k=1, share=0.02, n=30, n_pool=300, sweep_reps=3),
-    dict(k=K, share=0.35, n=0, n_pool=60),  # no basis asked for: the old full-pool indexing
     dict(k=K, share=0.35, n=40, n_pool=400, tol=1e-6),  # refused: the n-th nearest is too far
     dict(k=K, share=0.99, n=10, n_pool=50),  # refused: no gamma brackets the share
     dict(k=K, share=0.35, n=60, n_pool=50),  # refused: n > pool
