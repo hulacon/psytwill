@@ -695,3 +695,97 @@ def test_cli_missing_member_refusal_lists_only_member_tables(two_corpora, tmp_pa
                  "-o", str(tmp_path / "space"), "--stem", "P", *fit_args]) == 1
     err = capsys.readouterr().err
     assert "member(s) ['b'] not in the given tables; available ['a']" in err
+
+
+def _space_load_without_memo(monkeypatch):
+    """Make every `_space_load` call read its tables and exclusion files afresh (no shared memo)."""
+    import psytwill.cli as cli
+
+    real = cli._space_load
+
+    def fresh(*a, memo=None, **kw):
+        return real(*a, **kw)
+
+    monkeypatch.setattr(cli, "_space_load", fresh)
+    return real
+
+
+def test_chunked_project_reads_models_and_exclusions_once_with_identical_output(two_corpora, tmp_path,
+                                                                                 monkeypatch):
+    import psytwill.cli as cli
+    import psytwill.store as store
+
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "--groups-from-label", "-o", str(out), "--stem", "T_m", *FIT_ARGS]) == 0
+    _gate(two_corpora[0], "b", ["ext-librispeech-000"], ["ext-librispeech-002"])
+    # binned keys (window 0.5 floors time), numeric values written as ints and floats
+    pd.DataFrame({"stimulus_id": ["ext-librispeech-004", "ext-librispeech-004", "ext-musopen-010", "nope"],
+                  "time": [0, 1.5, 2.0, 0.0]}).to_csv(tmp_path / "rows.csv", index=False)
+    (tmp_path / "ids.txt").write_text("ext-musopen-001\n\n  ext-librispeech-007 \n")
+    common = ["space", "project", "--space", str(out / "T_m.json"), "--features", *map(str, two_corpora),
+              "--key", "stimulus_id,time", "--window", "0.5", "--exclude-rows", str(tmp_path / "rows.csv"),
+              "--exclude-ids", str(tmp_path / "ids.txt")]
+    calls = {"distinct": [], "rows": 0}
+    real_distinct, real_rows = store.distinct_values, cli._exclude_rows
+
+    def counting_distinct(path, column):
+        calls["distinct"].append(column)
+        return real_distinct(path, column)
+
+    def counting_rows(*a, **kw):
+        calls["rows"] += 1
+        return real_rows(*a, **kw)
+
+    monkeypatch.setattr(store, "distinct_values", counting_distinct)
+    monkeypatch.setattr(cli, "_exclude_rows", counting_rows)
+    for chunk in (1, 7, 1000):
+        calls["distinct"].clear()
+        calls["rows"] = 0
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"memo{chunk}.parquet")]) == 0
+        assert calls["distinct"].count("model") == len(two_corpora) and calls["rows"] == 1
+    _space_load_without_memo(monkeypatch)
+    for chunk in (1, 7, 1000):
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"fresh{chunk}.parquet")]) == 0
+        assert (tmp_path / f"memo{chunk}.parquet").read_bytes() == (tmp_path / f"fresh{chunk}.parquet").read_bytes()
+        assert (tmp_path / f"memo{chunk}.meta.json").read_text() == (tmp_path / f"fresh{chunk}.meta.json").read_text()
+    got = pd.read_parquet(tmp_path / "memo7.parquet")
+    assert not got.stimulus_id.isin(["ext-musopen-001", "ext-librispeech-007", "ext-librispeech-002"]).any()
+    assert not ((got.stimulus_id == "ext-librispeech-004") & got.time.isin(["0.0", "1.5"])).any()
+    assert ((got.stimulus_id == "ext-librispeech-004") & (got.time == "0.5")).any()
+
+
+def _ref_duplicate_labels(labels):
+    # the pre-Counter form of the duplicate-label message
+    return sorted({lab for lab in labels if labels.count(lab) > 1})[:5]
+
+
+@pytest.mark.parametrize("shared", [1, 3, N_STIM])
+def test_space_load_duplicate_label_error_is_unchanged(two_corpora, tmp_path, shared):
+    import argparse
+
+    from psytwill.cli import _space_load
+    from psytwill.exceptions import SpaceError
+
+    # a second table re-holding `shared` stimuli of the first (the same stimulus extracted twice)
+    df = pd.read_parquet(two_corpora[0])
+    ids = sorted(df.stimulus_id.unique())[-shared:]
+    dup_path = tmp_path / "dup_audio_frames_features.parquet"
+    df[df.stimulus_id.isin(ids)].to_parquet(dup_path, index=False)
+    tables = [str(two_corpora[0]), str(two_corpora[1]), str(dup_path)]
+
+    def ns(paths):
+        return argparse.Namespace(features=paths, key="stimulus_id,time", window=0.5, exclude_ids=None,
+                                  exclude_rows=None)
+
+    labels = []
+    for p in tables:
+        spaces, *_ = _space_load(ns([p]), members=["a"], verbose=False)
+        labels += spaces["a"].labels
+    n_dup = len(labels) - len(set(labels))
+    assert n_dup == shared * N_BINS
+    with pytest.raises(SpaceError) as exc:
+        _space_load(ns(tables), members=["a"], verbose=False)
+    assert str(exc.value) == (
+        f"model 'a' has {n_dup} row label(s) present in more than one table "
+        f"(e.g. {_ref_duplicate_labels(labels)}); each table must hold distinct stimuli")

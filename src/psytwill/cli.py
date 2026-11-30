@@ -649,7 +649,8 @@ def _assert_tables_framing(paths: list[str]) -> None:
 
 def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                 partial_features: dict[str, list[str]] | None = None, verbose: bool = True,
-                want_labels: bool = False, targets: list[str] | tuple[str, ...] = ()):
+                want_labels: bool = False, targets: list[str] | tuple[str, ...] = (),
+                memo: dict | None = None):
     """Load member spaces one model at a time (a 300 M-row group table does
     not fit in pandas whole), dropping --exclude-ids rows. Returns
     (spaces, members, n_excluded, report).
@@ -672,6 +673,11 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     ``targets`` names the members that are outside targets (`space fit
     --targets`): only they are read from ``args.target_features`` tables; every
     other member is read from ``args.features`` alone.
+
+    ``memo`` (a dict the caller keeps across calls with the same tables and
+    exclusion files, as chunked `space project` does per chunk) holds what does
+    not depend on the slice: each table's models and the --exclude-ids /
+    --exclude-rows sets, so those are read once rather than once per chunk.
     """
     import numpy as np
 
@@ -696,9 +702,16 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
 
         cache = RowCache(Path(args.row_cache))
     member_tables = {str(path) for path in args.features}
+    if memo is None:
+        memo = {}
+    table_models = memo.setdefault("models", {})
     for path in tables:
-        models_in = cache.models(path, lambda p: distinct_values(p, "model")) if cache else \
-            distinct_values(path, "model")
+        if cache:
+            models_in = cache.models(path, lambda p: distinct_values(p, "model"))
+        else:
+            if str(path) not in table_models:
+                table_models[str(path)] = distinct_values(path, "model")
+            models_in = table_models[str(path)]
         for m in sorted(models_in):
             where.setdefault(m, []).append(str(path))
     # a --target-features table feeds the targets only, never a member
@@ -718,8 +731,14 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     _assert_tables_framing(sorted({p for m in members for p in tables_of[m]}))
     ids: set[str] = set()
     if args.exclude_ids:
-        ids = {line.strip() for line in Path(args.exclude_ids).read_text().splitlines() if line.strip()}
-    drop_rows = _exclude_rows(getattr(args, "exclude_rows", None), key)
+        if ("exclude_ids", args.exclude_ids) not in memo:
+            memo["exclude_ids", args.exclude_ids] = {
+                line.strip() for line in Path(args.exclude_ids).read_text().splitlines() if line.strip()}
+        ids = memo["exclude_ids", args.exclude_ids]
+    rows_file = getattr(args, "exclude_rows", None)
+    if ("exclude_rows", rows_file, key) not in memo:
+        memo["exclude_rows", rows_file, key] = _exclude_rows(rows_file, key)
+    drop_rows = memo["exclude_rows", rows_file, key]
     spaces: dict = {}
     loaded: dict = {}
     for m in members:
@@ -766,7 +785,9 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                         "in every table it is stacked from")
             labels = [lab for part in parts for lab in part.labels]
             if len(set(labels)) != len(labels):
-                dup = sorted({lab for lab in labels if labels.count(lab) > 1})[:5]
+                from collections import Counter
+
+                dup = sorted(lab for lab, c in Counter(labels).items() if c > 1)[:5]
                 raise SpaceError(
                     f"model {m!r} has {len(labels) - len(set(labels))} row label(s) present in more "
                     f"than one table (e.g. {dup}); each table must hold distinct stimuli")
@@ -1545,9 +1566,11 @@ def _run_space_project(args: argparse.Namespace) -> None:
         chunks = [ids[i:i + args.chunk_size] for i in range(0, len(ids), args.chunk_size)]
         feats = {m: list(fit.map.whiteners[m].features) for m in fit.members}
         frames = []
+        memo: dict = {}  # tables' models and exclusion sets, read once for every chunk
         for i, chunk in enumerate(chunks):
             ns = argparse.Namespace(**{**vars(args), "include_ids": set(chunk)})
-            spaces, _, _, _ = _space_load(ns, members=fit.members, partial_features=feats, verbose=False)
+            spaces, _, _, _ = _space_load(ns, members=fit.members, partial_features=feats, verbose=False,
+                                          memo=memo)
             if min(sp.n for sp in spaces.values()) == 0:
                 continue  # a member with no rows here: the inner alignment places none of them
             spaces, absent, rec = _read_members(fit, spaces, segs, args.window, args.causal)
