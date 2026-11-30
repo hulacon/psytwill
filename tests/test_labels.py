@@ -523,3 +523,86 @@ def test_refresh_labels_records_an_input_change_the_kept_block_hides(tmp_path):
     sha = lambda m: m["inputs"][0]["models"]["clip"]["labels_sha256"]
     assert sha(meta1) != sha(meta0)
     assert meta1["refreshed"]
+
+
+# -- stack_labels skips the diff when the two blocks are equal: same winner, refusals and warnings ---------
+
+
+def _reference_stack_labels(model, held, new, *, what="features table", fix=""):
+    """stack_labels as it was before the equal-block shortcut (always diffs)."""
+    from psytwill.labels import STRUCTURAL_KEYS, LabelSource, _when, diff_labels
+
+    if held is None:
+        return new
+    columns = held.columns | new.columns
+    fix = fix or ("run `<extractor> sidecar refresh` on every input so they carry the same "
+                  "labels, then rebuild or `psytwill features --refresh-labels` the table")
+    if (held.labels is None) != (new.labels is None):
+        lab, unl = (held, new) if held.labels is not None else (new, held)
+        raise SpaceError(
+            f"`labels` mismatch for model {model!r}: {lab.path} declares labels and {unl.path} "
+            f"declares none (a 1.0/1.1 sidecar). One {what} cannot mix them; {fix}.")
+    if held.labels is None:
+        return LabelSource(None, new.path, new.created_at, frozenset(columns))
+    structural, descriptive = diff_labels(held.labels, new.labels, sorted(columns))
+    if structural:
+        shown = "; ".join(structural[:4]) + (f"; ... ({len(structural)} in all)" if len(structural) > 4 else "")
+        raise SpaceError(
+            f"`labels` mismatch for model {model!r} between {held.path} and {new.path}: {shown}. "
+            f"{', '.join(STRUCTURAL_KEYS)} must agree for every column; {fix}.")
+    winner = new if _when(new.created_at) >= _when(held.created_at) else held
+    if descriptive:
+        loser = held if winner is new else new
+        shown = "; ".join(descriptive[:3]) + (" ..." if len(descriptive) > 3 else "")
+        warnings.warn(
+            f"model {model!r}: descriptive labels differ between {loser.path} and {winner.path} "
+            f"({shown}); keeping the newer sidecar's ({winner.path}).", stacklevel=3)
+    return LabelSource(winner.labels, winner.path, winner.created_at, frozenset(columns))
+
+
+def _stack_outcome(fn, *args, **kw):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            got = fn(*args, **kw)
+            out = ("ok", None if got is None else (got.labels, got.path, got.created_at, got.columns))
+        except (SpaceError, InputError) as exc:
+            out = (type(exc).__name__, str(exc))
+    return out, [str(w.message) for w in caught]
+
+
+def test_stack_labels_on_equal_blocks_matches_the_full_diff():
+    import copy
+
+    from psytwill.labels import LabelSource, stack_labels
+
+    base = {"default": {"interpretability": "opaque", "derivation": "embedding", "Units": "a.u."},
+            "columns": {"m_002": {"interpretability": "nameable", "LongName": "two"},
+                        "m_005": {"Units": None}}}
+    nan = float("nan")
+    shared_nan = {"default": {"interpretability": "opaque", "derivation": "embedding", "Units": nan}}
+    unresolved = {"default": {"interpretability": "opaque"},
+                  "columns": {"m_001": {"derivation": "embedding"}}}  # m_000 never gets a derivation
+    probe = {"default": {"interpretability": "opaque", "derivation": "probe", "derived_from": "ck"},
+             "columns": {"m_003": {"derived_from": None}}}  # a probe column left without derived_from
+    cols_a = frozenset(f"m_{j:03d}" for j in range(0, 6))
+    cols_b = frozenset(f"m_{j:03d}" for j in range(3, 9))
+    stamps = [None, "", "not a date", "2026-01-01T10:00:00-05:00", "2026-01-01T12:00:00+00:00",
+              "2026-01-01T15:00:00Z"]
+    blocks = [base, copy.deepcopy(base), {**base, "columns": {**base["columns"], "m_004": {"LongName": "x"}}},
+              {**base, "default": {**base["default"], "derivation": "formula"}}, shared_nan, unresolved, probe,
+              {"default": {"interpretability": "opaque", "derivation": "embedding", "Units": 1}},
+              {"default": {"interpretability": "opaque", "derivation": "embedding", "Units": 1.0}}, None]
+    n = 0
+    for i, a in enumerate(blocks):
+        for b in (blocks[i], copy.deepcopy(blocks[i]), *blocks):
+            for ta, tb in ((stamps[0], stamps[1]), (stamps[3], stamps[4]), (stamps[5], stamps[4]),
+                           (stamps[2], stamps[2])):
+                for ca, cb in ((cols_a, cols_a), (cols_a, cols_b)):
+                    held, new = LabelSource(a, "/in/a.json", ta, ca), LabelSource(b, "/in/b.json", tb, cb)
+                    for kw in ({}, {"what": "fit", "fix": "refresh every table"}):
+                        assert _stack_outcome(stack_labels, "m", held, new, **kw) == \
+                            _stack_outcome(_reference_stack_labels, "m", held, new, **kw)
+                        n += 1
+    assert stack_labels("m", None, LabelSource(base, "/x", None, cols_a)).labels is base
+    assert n > 1000

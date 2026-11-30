@@ -287,6 +287,21 @@ def diff_labels(a: Mapping[str, Any], b: Mapping[str, Any], columns: Iterable[st
     return structural, descriptive
 
 
+def _same_block(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Whether two raw blocks are equal so that :func:`diff_labels` finds nothing.
+
+    Plain ``==`` short-cuts on identity, so a NaN shared by both would compare
+    equal here but not in the diff; such a block (or one JSON cannot write)
+    is left to the diff.
+    """
+    try:
+        if json.dumps(a, sort_keys=True, allow_nan=False) != json.dumps(b, sort_keys=True, allow_nan=False):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return a == b
+
+
 def _when(ts: str | None) -> tuple[int, float]:
     """Sort key for a sidecar's ``created_at``: unparseable/missing sorts oldest.
 
@@ -336,7 +351,12 @@ def stack_labels(model: str, held: LabelSource | None, new: LabelSource, *, what
             f"declares none (a 1.0/1.1 sidecar). One {what} cannot mix them; {fix}.")
     if held.labels is None:
         return LabelSource(None, new.path, new.created_at, frozenset(columns))
-    structural, descriptive = diff_labels(held.labels, new.labels, sorted(columns))
+    if _same_block(held.labels, new.labels):
+        # nothing can differ; resolving once still refuses what the diff would
+        resolve(held.labels, sorted(columns))
+        structural, descriptive = [], []
+    else:
+        structural, descriptive = diff_labels(held.labels, new.labels, sorted(columns))
     if structural:
         shown = "; ".join(structural[:4]) + (f"; ... ({len(structural)} in all)" if len(structural) > 4 else "")
         raise SpaceError(
