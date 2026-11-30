@@ -41,9 +41,13 @@ import sys
 from pathlib import Path
 
 from psytwill import __version__
-from psytwill.compare import DEFAULT_K
-from psytwill.decompose import DEFAULT_RANK_CAP
 from psytwill.exceptions import InputError, PsytwillError, SpaceError
+
+# Copies of compare.DEFAULT_K and decompose.DEFAULT_RANK_CAP: importing those
+# modules here would load numpy, pandas and sklearn on every CLI call (even
+# --help). tests/test_cli.py pins each copy to its source.
+DEFAULT_K = 20
+DEFAULT_RANK_CAP = 128
 
 
 def _parse_spaces(arg: str | None) -> dict[str, str | None] | None:
@@ -493,8 +497,20 @@ def _run_viz_movies(args: argparse.Namespace) -> None:
         slugs=args.slugs.split(",") if args.slugs else None,
         projections=parse_projection_spec(args.projections),
         families=not args.no_families,
+        n_jobs=args.jobs,
     )
     print(f"psytwill viz movies -> {page}")
+
+
+def _at_least_one(text: str) -> int:
+    """argparse type: an integer >= 1 (a worker count)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value}: give at least 1")
+    return value
 
 
 def _run_battery(args: argparse.Namespace) -> None:
@@ -645,7 +661,8 @@ def _assert_tables_framing(paths: list[str]) -> None:
 
 def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                 partial_features: dict[str, list[str]] | None = None, verbose: bool = True,
-                want_labels: bool = False, targets: list[str] | tuple[str, ...] = ()):
+                want_labels: bool = False, targets: list[str] | tuple[str, ...] = (),
+                memo: dict | None = None):
     """Load member spaces one model at a time (a 300 M-row group table does
     not fit in pandas whole), dropping --exclude-ids rows. Returns
     (spaces, members, n_excluded, report).
@@ -668,6 +685,13 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     ``targets`` names the members that are outside targets (`space fit
     --targets`): only they are read from ``args.target_features`` tables; every
     other member is read from ``args.features`` alone.
+
+    ``memo`` (a dict the caller keeps across calls with the same tables and
+    exclusion files, as chunked `space project` does per chunk) holds what does
+    not depend on the slice: each table's models and sidecar fields (nulls,
+    labels, checkpoints), the framing check of the member tables, and the
+    --exclude-ids / --exclude-rows sets, so those are read once rather than
+    once per chunk.
     """
     import numpy as np
 
@@ -680,10 +704,19 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     where: dict[str, list[str]] = {}
     # `space fit --target-features`: tables read for outside targets only
     tables = list(args.features) + list(getattr(args, "target_features", None) or [])
-    table_nulls = {str(path): group_nulls(path) for path in tables}
+    if memo is None:
+        memo = {}
+
+    def sidecar(field, reader, path):
+        # sidecar fields are read only (never mutated below), so one parse serves every call
+        if (field, str(path)) not in memo:
+            memo[field, str(path)] = reader(path)
+        return memo[field, str(path)]
+
+    table_nulls = {str(path): sidecar("nulls", group_nulls, path) for path in tables}
     # labels and checkpoints matter only to a fit (projection uses the fit's columns)
-    table_labels = {str(path): group_labels(path) for path in tables} if want_labels else {}
-    table_ckpts = {str(path): group_checkpoints(path) for path in tables} if want_labels else {}
+    table_labels = {str(path): sidecar("labels", group_labels, path) for path in tables} if want_labels else {}
+    table_ckpts = {str(path): sidecar("ckpts", group_checkpoints, path) for path in tables} if want_labels else {}
     # the stage-0 row cache (rule 10.2): whole-table reads only; a slice read (chunked
     # `space project`) is not what an entry holds
     cache = None
@@ -692,9 +725,14 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
 
         cache = RowCache(Path(args.row_cache))
     member_tables = {str(path) for path in args.features}
+    table_models = memo.setdefault("models", {})
     for path in tables:
-        models_in = cache.models(path, lambda p: distinct_values(p, "model")) if cache else \
-            distinct_values(path, "model")
+        if cache:
+            models_in = cache.models(path, lambda p: distinct_values(p, "model"))
+        else:
+            if str(path) not in table_models:
+                table_models[str(path)] = distinct_values(path, "model")
+            models_in = table_models[str(path)]
         for m in sorted(models_in):
             where.setdefault(m, []).append(str(path))
     # a --target-features table feeds the targets only, never a member
@@ -711,11 +749,20 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         # a non-target is read from --features alone, so list only what those tables offer it
         avail = sorted(where if all(m in targets for m in missing) else where_members)
         raise SpaceError(f"member(s) {missing} not in the given tables; available {avail}")
-    _assert_tables_framing(sorted({p for m in members for p in tables_of[m]}))
+    framed = tuple(sorted({p for m in members for p in tables_of[m]}))
+    if ("framing", framed) not in memo:  # a refusal raises on the first call, so only a pass is kept
+        _assert_tables_framing(list(framed))
+        memo["framing", framed] = True
     ids: set[str] = set()
     if args.exclude_ids:
-        ids = {line.strip() for line in Path(args.exclude_ids).read_text().splitlines() if line.strip()}
-    drop_rows = _exclude_rows(getattr(args, "exclude_rows", None), key)
+        if ("exclude_ids", args.exclude_ids) not in memo:
+            memo["exclude_ids", args.exclude_ids] = {
+                line.strip() for line in Path(args.exclude_ids).read_text().splitlines() if line.strip()}
+        ids = memo["exclude_ids", args.exclude_ids]
+    rows_file = getattr(args, "exclude_rows", None)
+    if ("exclude_rows", rows_file, key) not in memo:
+        memo["exclude_rows", rows_file, key] = _exclude_rows(rows_file, key)
+    drop_rows = memo["exclude_rows", rows_file, key]
     spaces: dict = {}
     loaded: dict = {}
     for m in members:
@@ -762,7 +809,9 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                         "in every table it is stacked from")
             labels = [lab for part in parts for lab in part.labels]
             if len(set(labels)) != len(labels):
-                dup = sorted({lab for lab in labels if labels.count(lab) > 1})[:5]
+                from collections import Counter
+
+                dup = sorted(lab for lab, c in Counter(labels).items() if c > 1)[:5]
                 raise SpaceError(
                     f"model {m!r} has {len(labels) - len(set(labels))} row label(s) present in more "
                     f"than one table (e.g. {dup}); each table must hold distinct stimuli")
@@ -1541,9 +1590,11 @@ def _run_space_project(args: argparse.Namespace) -> None:
         chunks = [ids[i:i + args.chunk_size] for i in range(0, len(ids), args.chunk_size)]
         feats = {m: list(fit.map.whiteners[m].features) for m in fit.members}
         frames = []
+        memo: dict = {}  # tables' models and exclusion sets, read once for every chunk
         for i, chunk in enumerate(chunks):
             ns = argparse.Namespace(**{**vars(args), "include_ids": set(chunk)})
-            spaces, _, _, _ = _space_load(ns, members=fit.members, partial_features=feats, verbose=False)
+            spaces, _, _, _ = _space_load(ns, members=fit.members, partial_features=feats, verbose=False,
+                                          memo=memo)
             if min(sp.n for sp in spaces.values()) == 0:
                 continue  # a member with no rows here: the inner alignment places none of them
             spaces, absent, rec = _read_members(fit, spaces, segs, args.window, args.causal)
@@ -1638,6 +1689,77 @@ def _run_space_view_add(args: argparse.Namespace) -> None:
           f"{len(doc['views'])} view(s))")
 
 
+#: Long rows per row group of a `space view apply` table: pyarrow's default, so
+#: the table streamed block by block is the file one whole-frame to_parquet wrote.
+_VIEW_ROW_GROUP = 1024 * 1024
+
+
+def _write_view_table(out: Path, df, keys: list[str], Z, model: str) -> None:
+    """Write view scores ``Z`` (one row per ``df`` row) as a long-form features
+    table: one row per score row x column, row-major.
+
+    Built and written one row group at a time, so memory holds ``Z`` and one
+    block rather than the whole long frame (several hundred bytes a long row).
+    The Arrow schema is worked out once, from every score row's keys, so a
+    block whose object-dtype key holds only None still takes the column's type.
+    Without pyarrow (pandas on another parquet engine) the whole frame is
+    written in one to_parquet, as before streaming.
+    """
+    import numpy as np
+    import pandas as pd
+
+    n, r = Z.shape
+    w = max(3, len(str(r - 1)))
+    # `space project` writes keys as split label strings; the store's sub-stimulus keys (time, chunk_idx...)
+    # are numeric, and bench bins `time` arithmetically. stimulus_id stays a string even when it looks numeric.
+    total = n * r
+    kcols = {}
+    for kc in keys:
+        col = df[kc]
+        if kc != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except (TypeError, ValueError):
+                pass
+        # the dtype the whole repeated column would infer (repeating a value changes no inference;
+        # with no long rows, the column repeated zero times is empty and infers from nothing)
+        values = col.to_numpy()
+        kcols[kc] = pd.Series(values if total else values[:0]).array
+    names = np.array([f"{model}_{j:0{w}d}" for j in range(r)])
+    flat = Z.reshape(-1)
+
+    def block(row, j, value):
+        long = pd.DataFrame({kc: v.take(row) for kc, v in kcols.items()})
+        long["model"] = model
+        long["feature"] = names[j]
+        long["value"] = value
+        long["value_str"] = pd.Series([None] * len(long), dtype="string")
+        long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
+        return long
+
+    def rows_of(start, stop):
+        return np.divmod(np.arange(start, stop), r) if r else (np.arange(0), np.arange(0))
+
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        block(*rows_of(0, total), flat).to_parquet(out, index=False)
+        return
+    # every score row once holds every key value the long frame repeats, so it infers the same
+    # Arrow types and pandas metadata; with no long rows (r = 0) the one empty block is the frame
+    srow = np.arange(n) if total else np.arange(0)
+    schema = pa.Table.from_pandas(block(srow, np.zeros(len(srow), dtype=np.intp),
+                                        np.zeros(len(srow), dtype=flat.dtype)), preserve_index=False).schema
+    with pq.ParquetWriter(out, schema, compression="snappy") as writer:
+        for start in range(0, max(total, 1), _VIEW_ROW_GROUP):
+            stop = min(start + _VIEW_ROW_GROUP, total)
+            table = pa.Table.from_pandas(block(*rows_of(start, stop), flat[start:stop]), schema=schema,
+                                         preserve_index=False)
+            writer.write_table(table, row_group_size=_VIEW_ROW_GROUP)
+            del table
+
+
 def _run_space_view_apply(args: argparse.Namespace) -> None:
     import hashlib
 
@@ -1694,29 +1816,11 @@ def _run_space_view_apply(args: argparse.Namespace) -> None:
     if EMBEDDING_RE.match(f"{model}_000") is None or EMBEDDING_RE.match(f"{model}_000")["prefix"] != model:
         raise SpaceError(f"model name {model!r} would not read back as one embedding (`<model>_<jjj>` columns)")
     n, r = Z.shape
-    w = max(3, len(str(r - 1)))
-    # `space project` writes keys as split label strings; the store's sub-stimulus keys (time, chunk_idx...)
-    # are numeric, and bench bins `time` arithmetically. stimulus_id stays a string even when it looks numeric.
-    kcols = {}
-    for kc in keys:
-        col = df[kc]
-        if kc != "stimulus_id":
-            try:
-                col = pd.to_numeric(col)
-            except (TypeError, ValueError):
-                pass
-        kcols[kc] = np.repeat(col.to_numpy(), r)
-    long = pd.DataFrame(kcols)
-    long["model"] = model
-    long["feature"] = np.tile(np.array([f"{model}_{j:0{w}d}" for j in range(r)]), n)
-    long["value"] = Z.reshape(-1)
-    long["value_str"] = pd.Series([None] * len(long), dtype="string")
-    long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
     out = Path(args.output)
     if out.suffix != ".parquet":
         raise SpaceError("-o: a view table is long-form parquet (what `bench` reads)")
     out.parent.mkdir(parents=True, exist_ok=True)
-    long.to_parquet(out, index=False)
+    _write_view_table(out, df, keys, Z, model)
     record = {**rv.record(), "block": fit.block, "block_view": block_view,
               "fit_manifest": str(manifest.resolve()), "fit_manifest_sha256": sha, "views_file": views_rec,
               "form": "as_stored" if spec.g_rule == "as_stored" else "factor (Z = S L, L Lt = M; Gram-exact)",
@@ -2464,6 +2568,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip the projection-family tables (movies_<family>_<stream>, "
         "e.g. psytwill_space), whose models otherwise each get a trajectory",
+    )
+    vm.add_argument(
+        "--jobs",
+        type=_at_least_one,
+        default=1,
+        metavar="N",
+        help="worker processes for the per-film projections (default 1, serial)",
     )
     vm.add_argument(
         "-o",

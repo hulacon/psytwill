@@ -695,3 +695,332 @@ def test_cli_missing_member_refusal_lists_only_member_tables(two_corpora, tmp_pa
                  "-o", str(tmp_path / "space"), "--stem", "P", *fit_args]) == 1
     err = capsys.readouterr().err
     assert "member(s) ['b'] not in the given tables; available ['a']" in err
+
+
+def _space_load_without_memo(monkeypatch):
+    """Make every `_space_load` call read its tables and exclusion files afresh (no shared memo)."""
+    import psytwill.cli as cli
+
+    real = cli._space_load
+
+    def fresh(*a, memo=None, **kw):
+        return real(*a, **kw)
+
+    monkeypatch.setattr(cli, "_space_load", fresh)
+    return real
+
+
+def test_chunked_project_reads_models_and_exclusions_once_with_identical_output(two_corpora, tmp_path,
+                                                                                 monkeypatch):
+    import psytwill.cli as cli
+    import psytwill.store as store
+
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "--groups-from-label", "-o", str(out), "--stem", "T_m", *FIT_ARGS]) == 0
+    _gate(two_corpora[0], "b", ["ext-librispeech-000"], ["ext-librispeech-002"])
+    # binned keys (window 0.5 floors time), numeric values written as ints and floats
+    pd.DataFrame({"stimulus_id": ["ext-librispeech-004", "ext-librispeech-004", "ext-musopen-010", "nope"],
+                  "time": [0, 1.5, 2.0, 0.0]}).to_csv(tmp_path / "rows.csv", index=False)
+    (tmp_path / "ids.txt").write_text("ext-musopen-001\n\n  ext-librispeech-007 \n")
+    common = ["space", "project", "--space", str(out / "T_m.json"), "--features", *map(str, two_corpora),
+              "--key", "stimulus_id,time", "--window", "0.5", "--exclude-rows", str(tmp_path / "rows.csv"),
+              "--exclude-ids", str(tmp_path / "ids.txt")]
+    calls = {"distinct": [], "rows": 0}
+    real_distinct, real_rows = store.distinct_values, cli._exclude_rows
+
+    def counting_distinct(path, column):
+        calls["distinct"].append(column)
+        return real_distinct(path, column)
+
+    def counting_rows(*a, **kw):
+        calls["rows"] += 1
+        return real_rows(*a, **kw)
+
+    monkeypatch.setattr(store, "distinct_values", counting_distinct)
+    monkeypatch.setattr(cli, "_exclude_rows", counting_rows)
+    for chunk in (1, 7, 1000):
+        calls["distinct"].clear()
+        calls["rows"] = 0
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"memo{chunk}.parquet")]) == 0
+        assert calls["distinct"].count("model") == len(two_corpora) and calls["rows"] == 1
+    _space_load_without_memo(monkeypatch)
+    for chunk in (1, 7, 1000):
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"fresh{chunk}.parquet")]) == 0
+        assert (tmp_path / f"memo{chunk}.parquet").read_bytes() == (tmp_path / f"fresh{chunk}.parquet").read_bytes()
+        assert (tmp_path / f"memo{chunk}.meta.json").read_text() == (tmp_path / f"fresh{chunk}.meta.json").read_text()
+    got = pd.read_parquet(tmp_path / "memo7.parquet")
+    assert not got.stimulus_id.isin(["ext-musopen-001", "ext-librispeech-007", "ext-librispeech-002"]).any()
+    assert not ((got.stimulus_id == "ext-librispeech-004") & got.time.isin(["0.0", "1.5"])).any()
+    assert ((got.stimulus_id == "ext-librispeech-004") & (got.time == "0.5")).any()
+
+
+def _sidecar(path, models, nulls=None, labels=None):
+    """A minimal features sidecar beside ``path``: models, their nulls and (optionally) labels."""
+    from psytwill.features import FEATURES_SCHEMA_VERSION
+
+    meta = {"schema_version": FEATURES_SCHEMA_VERSION, "models": list(models),
+            "model_nulls": nulls or {m: None for m in models}}
+    if labels is not None:
+        meta["model_labels"] = labels
+        meta["model_labels_from"] = {m: {"path": str(path), "created_at": "2020-01-01T00:00:00"} for m in labels}
+    path.with_suffix(".meta.json").write_text(json.dumps(meta))
+
+
+def test_chunked_project_parses_each_sidecar_as_often_as_a_whole_read(two_corpora, tmp_path, monkeypatch):
+    import collections
+    from pathlib import Path
+
+    import psytwill.features as features
+
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", *map(str, two_corpora), "--key", "stimulus_id,time",
+                 "--window", "0.5", "--groups-from-label", "-o", str(out), "--stem", "T_s", *FIT_ARGS]) == 0
+    _gate(two_corpora[0], "b", ["ext-librispeech-000"], ["ext-librispeech-002"])
+    for p in two_corpora:
+        _sidecar(p, ["a", "b"])
+    common = ["space", "project", "--space", str(out / "T_s.json"), "--features", *map(str, two_corpora),
+              "--key", "stimulus_id,time", "--window", "0.5"]
+    parses = collections.Counter()
+    real_meta = features._table_meta
+
+    def counting_meta(meta_path):
+        parses[Path(meta_path).name] += 1
+        return real_meta(meta_path)
+
+    monkeypatch.setattr(features, "_table_meta", counting_meta)
+    assert main([*common, "-o", str(tmp_path / "whole.parquet")]) == 0
+    whole = dict(parses)
+    assert set(whole) == {p.with_suffix(".meta.json").name for p in two_corpora}
+    for chunk in (1, 7, 1000):
+        parses.clear()
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"memo{chunk}.parquet")]) == 0
+        assert dict(parses) == whole  # the chunk count does not multiply sidecar reads
+    pd.testing.assert_frame_equal(pd.read_parquet(tmp_path / "memo7.parquet"),
+                                  pd.read_parquet(tmp_path / "whole.parquet"),
+                                  check_exact=False, rtol=0, atol=1e-10)
+    _space_load_without_memo(monkeypatch)
+    for chunk in (1, 7, 1000):
+        assert main([*common, "--chunk-size", str(chunk), "-o", str(tmp_path / f"fresh{chunk}.parquet")]) == 0
+        assert (tmp_path / f"memo{chunk}.parquet").read_bytes() == (tmp_path / f"fresh{chunk}.parquet").read_bytes()
+        assert (tmp_path / f"memo{chunk}.meta.json").read_text() == (tmp_path / f"fresh{chunk}.meta.json").read_text()
+
+
+def test_space_load_memo_reads_labels_and_checkpoints_once(two_corpora, monkeypatch):
+    import argparse
+    import collections
+
+    import psytwill.features as features
+    from psytwill.cli import _space_load
+
+    labels = {m: {"default": {"interpretability": "latent", "derivation": "embedding"}} for m in ("a", "b")}
+    for p in two_corpora:
+        _sidecar(p, ["a", "b"], labels=labels)
+    args = argparse.Namespace(features=[str(p) for p in two_corpora], key="stimulus_id,time", window=0.5,
+                              exclude_ids=None, exclude_rows=None)
+    calls = collections.Counter()
+    for name in ("group_nulls", "group_labels", "group_checkpoints", "group_framing"):
+        real = getattr(features, name)
+
+        def counting(path, _real=real, _name=name):
+            calls[_name] += 1
+            return _real(path)
+
+        monkeypatch.setattr(features, name, counting)
+    fresh = _space_load(args, members=["a", "b"], verbose=False, want_labels=True)
+    assert calls == {n: len(two_corpora) for n in ("group_nulls", "group_labels", "group_checkpoints",
+                                                     "group_framing")}
+    memo: dict = {}
+    calls.clear()
+    got = [_space_load(args, members=["a", "b"], verbose=False, want_labels=True, memo=memo) for _ in range(3)]
+    assert calls == {n: len(two_corpora) for n in ("group_nulls", "group_labels", "group_checkpoints",
+                                                     "group_framing")}
+    for spaces, members, n_ex, rep in got:
+        assert members == fresh[1] and n_ex == fresh[2]
+        assert rep.nulls == fresh[3].nulls and rep.labels == fresh[3].labels == labels
+        assert rep.checkpoints == fresh[3].checkpoints and rep.label_sources == fresh[3].label_sources
+        for m in members:
+            assert spaces[m].labels == fresh[0][m].labels
+            np.testing.assert_array_equal(spaces[m].X, fresh[0][m].X)
+
+
+def _ref_duplicate_labels(labels):
+    # the pre-Counter form of the duplicate-label message
+    return sorted({lab for lab in labels if labels.count(lab) > 1})[:5]
+
+
+@pytest.mark.parametrize("shared", [1, 3, N_STIM])
+def test_space_load_duplicate_label_error_is_unchanged(two_corpora, tmp_path, shared):
+    import argparse
+
+    from psytwill.cli import _space_load
+    from psytwill.exceptions import SpaceError
+
+    # a second table re-holding `shared` stimuli of the first (the same stimulus extracted twice)
+    df = pd.read_parquet(two_corpora[0])
+    ids = sorted(df.stimulus_id.unique())[-shared:]
+    dup_path = tmp_path / "dup_audio_frames_features.parquet"
+    df[df.stimulus_id.isin(ids)].to_parquet(dup_path, index=False)
+    tables = [str(two_corpora[0]), str(two_corpora[1]), str(dup_path)]
+
+    def ns(paths):
+        return argparse.Namespace(features=paths, key="stimulus_id,time", window=0.5, exclude_ids=None,
+                                  exclude_rows=None)
+
+    labels = []
+    for p in tables:
+        spaces, *_ = _space_load(ns([p]), members=["a"], verbose=False)
+        labels += spaces["a"].labels
+    n_dup = len(labels) - len(set(labels))
+    assert n_dup == shared * N_BINS
+    with pytest.raises(SpaceError) as exc:
+        _space_load(ns(tables), members=["a"], verbose=False)
+    assert str(exc.value) == (
+        f"model 'a' has {n_dup} row label(s) present in more than one table "
+        f"(e.g. {_ref_duplicate_labels(labels)}); each table must hold distinct stimuli")
+
+
+def _ref_view_table(out, df, keys, Z, model, **to_parquet):
+    """The whole-frame melt `space view apply` wrote before it streamed row groups."""
+    from psytwill import __version__
+
+    n, r = Z.shape
+    w = max(3, len(str(r - 1)))
+    kcols = {}
+    for kc in keys:
+        col = df[kc]
+        if kc != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except (TypeError, ValueError):
+                pass
+        kcols[kc] = np.repeat(col.to_numpy(), r)
+    long = pd.DataFrame(kcols)
+    long["model"] = model
+    long["feature"] = np.tile(np.array([f"{model}_{j:0{w}d}" for j in range(r)]), n)
+    long["value"] = Z.reshape(-1)
+    long["value_str"] = pd.Series([None] * len(long), dtype="string")
+    long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
+    long.to_parquet(out, index=False, **to_parquet)
+
+
+def _infer_string(value):
+    """pandas' string-inference switch as a context; pandas releases without the switch infer
+    strings always, so the off case is skipped there."""
+    import contextlib
+
+    try:
+        return pd.option_context("future.infer_string", value)
+    except (KeyError, AttributeError, pd.errors.OptionError):
+        if value:
+            return contextlib.nullcontext()
+        pytest.skip("this pandas has no future.infer_string switch (strings are always inferred)")
+
+
+def _view_keys(n, rng):
+    return pd.DataFrame({
+        "stimulus_id": [f"{i // 3:03d}" for i in range(n)],  # numeric-looking ids stay strings
+        "time": [f"{0.5 * (i % 3)}" for i in range(n)],  # numeric key, parsed
+        "voice": [["spk-a", "spk-b", None][i % 3] for i in range(n)],  # string key with a missing value
+        "chunk_idx": [str(i % 4) for i in range(n)],  # integer key
+    })
+
+
+@pytest.mark.parametrize("n,r", [(0, 3), (1, 1), (5, 1), (5, 0), (13, 7), (40, 12)])
+@pytest.mark.parametrize("block", [None, 1, 5, 7, 1000])
+@pytest.mark.parametrize("infer_string", [True, False])  # False: pandas < 3's object-dtype strings
+def test_view_table_streamed_is_the_whole_frame_file(tmp_path, monkeypatch, request, n, r, block, infer_string):
+    import psytwill.cli as cli
+
+    ctx = _infer_string(infer_string)
+    ctx.__enter__()
+    request.addfinalizer(lambda: ctx.__exit__(None, None, None))
+    rng = np.random.default_rng(n * 100 + r)
+    df = _view_keys(n, rng)
+    Z = rng.normal(size=(n, r))
+    if n > 2 and r:
+        Z[1] = np.nan
+        Z[2, 0] = np.inf
+    keys = ["stimulus_id", "time", "voice", "chunk_idx"]
+    if block is None:  # pyarrow's own default row group length on both sides
+        ref_kw = {}
+    else:
+        monkeypatch.setattr(cli, "_VIEW_ROW_GROUP", block)
+        ref_kw = {"row_group_size": block}
+    _ref_view_table(tmp_path / "ref.parquet", df, keys, Z, "t_view_sim", **ref_kw)
+    cli._write_view_table(tmp_path / "new.parquet", df, keys, Z, "t_view_sim")
+    assert (tmp_path / "new.parquet").read_bytes() == (tmp_path / "ref.parquet").read_bytes()
+    got, want = pd.read_parquet(tmp_path / "new.parquet"), pd.read_parquet(tmp_path / "ref.parquet")
+    pd.testing.assert_frame_equal(got, want)
+    if n * r:
+        assert got.feature.iloc[:r].tolist() == [f"t_view_sim_{j:03d}" for j in range(r)]
+
+
+def test_view_table_streamed_matches_across_default_row_groups(tmp_path):
+    # more long rows than one default row group: same row groups, same bytes. This also guards
+    # the assumption that _VIEW_ROW_GROUP is pyarrow's default row-group length (what a one-shot
+    # to_parquet uses); if a pyarrow release changes that default, this fails with no code change.
+    import pyarrow.parquet as pq
+
+    from psytwill.cli import _VIEW_ROW_GROUP, _write_view_table
+
+    n, r = 1500, 1000  # 1.5 M long rows
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({"stimulus_id": [f"ext-x-{i:05d}" for i in range(n)]})
+    Z = rng.normal(size=(n, r))
+    _ref_view_table(tmp_path / "ref.parquet", df, ["stimulus_id"], Z, "big")
+    _write_view_table(tmp_path / "new.parquet", df, ["stimulus_id"], Z, "big")
+    assert pq.ParquetFile(tmp_path / "new.parquet").metadata.num_row_groups == -(-n * r // _VIEW_ROW_GROUP) == 2
+    assert (tmp_path / "new.parquet").read_bytes() == (tmp_path / "ref.parquet").read_bytes()
+
+
+@pytest.mark.parametrize("infer_string", [False, True])
+@pytest.mark.parametrize("block", [1, 4, 9, 1000])
+def test_view_table_object_key_with_an_all_none_block_is_the_whole_frame_file(tmp_path, monkeypatch,
+                                                                                infer_string, block):
+    # pandas < 3 (or future.infer_string off) holds string keys as object: a block whose
+    # voice / stimulus_id values are all None must still take the whole column's Arrow type
+    import pyarrow.parquet as pq
+
+    import psytwill.cli as cli
+
+    n, r = 12, 3
+    rng = np.random.default_rng(7)
+    with _infer_string(infer_string):
+        df = pd.DataFrame({
+            "stimulus_id": [None if 3 <= i < 9 else f"ext-x-{i:03d}" for i in range(n)],
+            "voice": [None if 2 <= i < 10 else "spk-a" for i in range(n)],
+            "time": [f"{0.5 * (i % 3)}" for i in range(n)],
+        })
+        keys = ["stimulus_id", "voice", "time"]
+        Z = rng.normal(size=(n, r))
+        monkeypatch.setattr(cli, "_VIEW_ROW_GROUP", block)
+        _ref_view_table(tmp_path / "ref.parquet", df, keys, Z, "t_view_sim", row_group_size=block)
+        cli._write_view_table(tmp_path / "new.parquet", df, keys, Z, "t_view_sim")
+        got, want = pq.ParquetFile(tmp_path / "new.parquet"), pq.ParquetFile(tmp_path / "ref.parquet")
+        assert got.schema_arrow.equals(want.schema_arrow, check_metadata=True)
+        assert got.metadata.num_row_groups == want.metadata.num_row_groups == -(-n * r // block)
+        assert (tmp_path / "new.parquet").read_bytes() == (tmp_path / "ref.parquet").read_bytes()
+        pd.testing.assert_frame_equal(pd.read_parquet(tmp_path / "new.parquet"),
+                                      pd.read_parquet(tmp_path / "ref.parquet"))
+
+
+def test_view_table_without_pyarrow_writes_the_whole_frame_through_pandas(tmp_path, monkeypatch):
+    # pyarrow is not a runtime dependency: with another pandas parquet engine the table is the
+    # whole long frame handed to to_parquet, as before streaming
+    import sys
+
+    import psytwill.cli as cli
+
+    n, r = 13, 7
+    rng = np.random.default_rng(1)
+    df, Z = _view_keys(n, rng), rng.normal(size=(n, r))
+    keys = ["stimulus_id", "time", "voice", "chunk_idx"]
+    seen = []
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", lambda self, out, **kw: seen.append((self, out, kw)))
+    _ref_view_table(tmp_path / "ref.parquet", df, keys, Z, "t_view_sim")
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)  # `import pyarrow.parquet` raises
+    cli._write_view_table(tmp_path / "new.parquet", df, keys, Z, "t_view_sim")
+    (want, _, want_kw), (got, out, got_kw) = seen
+    assert out == tmp_path / "new.parquet" and got_kw == want_kw == {"index": False}
+    pd.testing.assert_frame_equal(got, want, check_exact=True)
