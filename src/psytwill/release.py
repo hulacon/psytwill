@@ -243,7 +243,8 @@ def resolve_attached(entries: Sequence[dict], *, root: str | Path | None = None,
         # runs, families) and malformed sidecars name models without declaring them
         for p in walked[r].get(model, []):
             meta = _read_sidecar(p)
-            if meta is None or not isinstance((meta.get("models") or {}).get(model), dict):
+            models = None if meta is None else meta.get("models")
+            if not isinstance(models, dict) or not isinstance(models.get(model), dict):
                 continue
             if not e.get("package") or meta.get("extractor") == e["package"]:
                 sidecars.append((p, meta))

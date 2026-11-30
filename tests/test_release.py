@@ -428,3 +428,28 @@ def test_resolve_attached_walks_each_root_once_with_the_same_result(store, tmp_p
         with pytest.raises(SpaceError) as old:
             _resolve_attached_walk_reference(bad, root=store)
         assert str(new.value) == str(old.value)
+
+
+@pytest.mark.parametrize("models", [["head"], "head", 1])
+def test_resolve_attached_rereads_with_the_walk_filter(store, monkeypatch, models):
+    """A sidecar rewritten between the root walk and the entry's re-read so its
+    ``models`` is no longer an object is skipped, as the walk skips it, not a
+    crash."""
+    from psytwill import release
+    from psytwill.release import resolve_attached
+
+    real = release._producer_index
+
+    def walk_then_rewrite(r):
+        index = real(r)
+        for p in index["head"]:
+            meta = json.loads(p.read_text())
+            p.write_text(json.dumps({**meta, "models": models}))
+        return index
+
+    monkeypatch.setattr(release, "_producer_index", walk_then_rewrite)
+    with pytest.raises(SpaceError, match="no sidecar under") as new:
+        resolve_attached([_entry()], root=store)
+    with pytest.raises(SpaceError) as old:
+        _resolve_attached_walk_reference([_entry()], root=store)
+    assert str(new.value) == str(old.value)
