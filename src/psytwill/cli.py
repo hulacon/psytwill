@@ -1665,6 +1665,61 @@ def _run_space_view_add(args: argparse.Namespace) -> None:
           f"{len(doc['views'])} view(s))")
 
 
+#: Long rows per row group of a `space view apply` table: pyarrow's default, so
+#: the table streamed block by block is the file one whole-frame to_parquet wrote.
+_VIEW_ROW_GROUP = 1024 * 1024
+
+
+def _write_view_table(out: Path, df, keys: list[str], Z, model: str) -> None:
+    """Write view scores ``Z`` (one row per ``df`` row) as a long-form features
+    table: one row per score row x column, row-major.
+
+    Built and written one row group at a time, so memory holds ``Z`` and one
+    block rather than the whole long frame (several hundred bytes a long row).
+    """
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    n, r = Z.shape
+    w = max(3, len(str(r - 1)))
+    # `space project` writes keys as split label strings; the store's sub-stimulus keys (time, chunk_idx...)
+    # are numeric, and bench bins `time` arithmetically. stimulus_id stays a string even when it looks numeric.
+    kcols = {}
+    for kc in keys:
+        col = df[kc]
+        if kc != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except (TypeError, ValueError):
+                pass
+        # the dtype the whole repeated column would infer (repeating a value changes no inference)
+        kcols[kc] = pd.Series(col.to_numpy()).array
+    names = np.array([f"{model}_{j:0{w}d}" for j in range(r)])
+    flat = Z.reshape(-1)
+    total = n * r
+    writer = None
+    try:
+        for start in range(0, max(total, 1), _VIEW_ROW_GROUP):
+            stop = min(start + _VIEW_ROW_GROUP, total)
+            row, j = np.divmod(np.arange(start, stop), r) if r else (np.arange(0), np.arange(0))
+            long = pd.DataFrame({kc: v.take(row) for kc, v in kcols.items()})
+            long["model"] = model
+            long["feature"] = names[j]
+            long["value"] = flat[start:stop]
+            long["value_str"] = pd.Series([None] * len(long), dtype="string")
+            long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
+            table = pa.Table.from_pandas(long, preserve_index=False)
+            if writer is None:
+                writer = pq.ParquetWriter(out, table.schema, compression="snappy")
+            writer.write_table(table, row_group_size=_VIEW_ROW_GROUP)
+            del long, table
+    finally:
+        if writer is not None:
+            writer.close()
+
+
 def _run_space_view_apply(args: argparse.Namespace) -> None:
     import hashlib
 
@@ -1721,29 +1776,11 @@ def _run_space_view_apply(args: argparse.Namespace) -> None:
     if EMBEDDING_RE.match(f"{model}_000") is None or EMBEDDING_RE.match(f"{model}_000")["prefix"] != model:
         raise SpaceError(f"model name {model!r} would not read back as one embedding (`<model>_<jjj>` columns)")
     n, r = Z.shape
-    w = max(3, len(str(r - 1)))
-    # `space project` writes keys as split label strings; the store's sub-stimulus keys (time, chunk_idx...)
-    # are numeric, and bench bins `time` arithmetically. stimulus_id stays a string even when it looks numeric.
-    kcols = {}
-    for kc in keys:
-        col = df[kc]
-        if kc != "stimulus_id":
-            try:
-                col = pd.to_numeric(col)
-            except (TypeError, ValueError):
-                pass
-        kcols[kc] = np.repeat(col.to_numpy(), r)
-    long = pd.DataFrame(kcols)
-    long["model"] = model
-    long["feature"] = np.tile(np.array([f"{model}_{j:0{w}d}" for j in range(r)]), n)
-    long["value"] = Z.reshape(-1)
-    long["value_str"] = pd.Series([None] * len(long), dtype="string")
-    long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
     out = Path(args.output)
     if out.suffix != ".parquet":
         raise SpaceError("-o: a view table is long-form parquet (what `bench` reads)")
     out.parent.mkdir(parents=True, exist_ok=True)
-    long.to_parquet(out, index=False)
+    _write_view_table(out, df, keys, Z, model)
     record = {**rv.record(), "block": fit.block, "block_view": block_view,
               "fit_manifest": str(manifest.resolve()), "fit_manifest_sha256": sha, "views_file": views_rec,
               "form": "as_stored" if spec.g_rule == "as_stored" else "factor (Z = S L, L Lt = M; Gram-exact)",

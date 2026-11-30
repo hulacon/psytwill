@@ -789,3 +789,78 @@ def test_space_load_duplicate_label_error_is_unchanged(two_corpora, tmp_path, sh
     assert str(exc.value) == (
         f"model 'a' has {n_dup} row label(s) present in more than one table "
         f"(e.g. {_ref_duplicate_labels(labels)}); each table must hold distinct stimuli")
+
+
+def _ref_view_table(out, df, keys, Z, model, **to_parquet):
+    """The whole-frame melt `space view apply` wrote before it streamed row groups."""
+    from psytwill import __version__
+
+    n, r = Z.shape
+    w = max(3, len(str(r - 1)))
+    kcols = {}
+    for kc in keys:
+        col = df[kc]
+        if kc != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except (TypeError, ValueError):
+                pass
+        kcols[kc] = np.repeat(col.to_numpy(), r)
+    long = pd.DataFrame(kcols)
+    long["model"] = model
+    long["feature"] = np.tile(np.array([f"{model}_{j:0{w}d}" for j in range(r)]), n)
+    long["value"] = Z.reshape(-1)
+    long["value_str"] = pd.Series([None] * len(long), dtype="string")
+    long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
+    long.to_parquet(out, index=False, **to_parquet)
+
+
+def _view_keys(n, rng):
+    return pd.DataFrame({
+        "stimulus_id": [f"{i // 3:03d}" for i in range(n)],  # numeric-looking ids stay strings
+        "time": [f"{0.5 * (i % 3)}" for i in range(n)],  # numeric key, parsed
+        "voice": [["spk-a", "spk-b", None][i % 3] for i in range(n)],  # string key with a missing value
+        "chunk_idx": [str(i % 4) for i in range(n)],  # integer key
+    })
+
+
+@pytest.mark.parametrize("n,r", [(0, 3), (1, 1), (5, 1), (13, 7), (40, 12)])
+@pytest.mark.parametrize("block", [None, 1, 5, 7, 1000])
+def test_view_table_streamed_is_the_whole_frame_file(tmp_path, monkeypatch, n, r, block):
+    import psytwill.cli as cli
+
+    rng = np.random.default_rng(n * 100 + r)
+    df = _view_keys(n, rng)
+    Z = rng.normal(size=(n, r))
+    if n > 2:
+        Z[1] = np.nan
+        Z[2, 0] = np.inf
+    keys = ["stimulus_id", "time", "voice", "chunk_idx"]
+    if block is None:  # pyarrow's own default row group length on both sides
+        ref_kw = {}
+    else:
+        monkeypatch.setattr(cli, "_VIEW_ROW_GROUP", block)
+        ref_kw = {"row_group_size": block}
+    _ref_view_table(tmp_path / "ref.parquet", df, keys, Z, "t_view_sim", **ref_kw)
+    cli._write_view_table(tmp_path / "new.parquet", df, keys, Z, "t_view_sim")
+    assert (tmp_path / "new.parquet").read_bytes() == (tmp_path / "ref.parquet").read_bytes()
+    got, want = pd.read_parquet(tmp_path / "new.parquet"), pd.read_parquet(tmp_path / "ref.parquet")
+    pd.testing.assert_frame_equal(got, want)
+    if n * r:
+        assert got.feature.iloc[:r].tolist() == [f"t_view_sim_{j:03d}" for j in range(r)]
+
+
+def test_view_table_streamed_matches_across_default_row_groups(tmp_path):
+    # more long rows than one default row group: same row groups, same bytes
+    import pyarrow.parquet as pq
+
+    from psytwill.cli import _VIEW_ROW_GROUP, _write_view_table
+
+    n, r = 1500, 1000  # 1.5 M long rows
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({"stimulus_id": [f"ext-x-{i:05d}" for i in range(n)]})
+    Z = rng.normal(size=(n, r))
+    _ref_view_table(tmp_path / "ref.parquet", df, ["stimulus_id"], Z, "big")
+    _write_view_table(tmp_path / "new.parquet", df, ["stimulus_id"], Z, "big")
+    assert pq.ParquetFile(tmp_path / "new.parquet").metadata.num_row_groups == -(-n * r // _VIEW_ROW_GROUP) == 2
+    assert (tmp_path / "new.parquet").read_bytes() == (tmp_path / "ref.parquet").read_bytes()
