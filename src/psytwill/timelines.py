@@ -440,7 +440,10 @@ def load_item_features(
     Only untimed rows qualify (``time``, ``onset`` and ``offset`` all null):
     a timeline attaches features *of the item*, not of a moment within it.
     Returns the wide frame keyed by ``(stimulus_id, voice)`` and the
-    model -> feature-columns map.
+    model -> feature-columns map. The frame holds one row per
+    ``(stimulus_id, voice)`` pair the table holds (a missing voice is its own
+    key), not the full stimulus x voice product: a stimulus has no row for a
+    voice the table gives it no values in.
     """
     p = Path(features_path)
     # only the columns read below: a store's other columns (value_str, the
