@@ -464,7 +464,7 @@ def _archive_previous(stem: Path, release: Release) -> str | None:
 
 def write_family(release: Release, results: Sequence[GrainResult], stem: str | Path, *, set_name: str,
                  registry: str | Path, id_join: str | None, id_pattern: str | None,
-                 runtime_sec: float | None = None) -> Path:
+                 runtime_sec: float | None = None, parity: dict | None = None) -> Path:
     stem = Path(stem)
     if stem.suffix:
         raise SpaceError(f"-o {stem}: give the family stem without a suffix (tables land at <stem>.csv, <stem>_<table>.csv)")
@@ -548,6 +548,7 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                 } for r in results},
             "absent": rel.get("absent", []),
             "archived_previous": archived,
+            "parity": parity,
         },
         "output": output,
         "models": models,

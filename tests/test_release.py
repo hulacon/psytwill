@@ -123,7 +123,7 @@ def test_member_windows_are_recorded_and_checked(tmp_path):
     ok = _new_block(tmp_path, "A", "stimulus_id,time",
                     {"clap": (10.0, "battery"), "pitch": ("grid", "battery"), "conv": ("event", "labels")})
     rel = build_release(name="sp", version="0.2.0", blocks=[ok])
-    assert rel["release_schema_version"] == "1.6"
+    assert rel["release_schema_version"] == "1.7"
     assert rel["blocks"]["A"]["member_windows"] == {"clap": 10.0, "pitch": "grid", "conv": "event"}
     bad = _new_block(tmp_path, "B", "stimulus_id,time", {"x": (None, "undeclared")})
     with pytest.raises(SpaceError, match="x: no window declared"):
@@ -228,7 +228,7 @@ def _entry(**kw):
 def test_attached_members_are_pinned_and_verified(fitted, store):
     rel = build_release(name="sp", version="0.2.0", blocks=[fitted["P"]], attached_root=store,
                         attached=[_entry(), _entry(model="norms", basis="bar", columns=["norms_a"])])
-    assert rel["release_schema_version"] == "1.6"
+    assert rel["release_schema_version"] == "1.7"
     head, norms = rel["attached"]
     assert (head["n_cells"], head["columns"], head["package"]) == (2, ["head_x", "head_y"], "viz2psy")
     assert sorted(Path(f).name for f in head["files"]) == ["head.csv", "head.csv", "head.meta.json", "head.meta.json"]
