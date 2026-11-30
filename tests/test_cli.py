@@ -153,3 +153,35 @@ def test_compose_rejects_a_malformed_modality_map(tmp_path, capsys):
     assert main(["compose", str(ev), "--stores", str(store), "-o", str(tmp_path / "o"),
                  "--modality-map", "clip"]) == 1
     assert "Bad --modality-map entry" in capsys.readouterr().err
+
+
+def test_cli_default_constants_match_their_modules():
+    # cli.py keeps copies so that importing it stays light; they must not drift
+    import psytwill.cli as cli
+    from psytwill.compare import DEFAULT_K
+    from psytwill.decompose import DEFAULT_RANK_CAP
+
+    assert cli.DEFAULT_K == DEFAULT_K
+    assert cli.DEFAULT_RANK_CAP == DEFAULT_RANK_CAP
+    p = cli.build_parser()
+    assert p.parse_args(["compare", "a.parquet", "-o", "g"]).k == DEFAULT_K
+    assert p.parse_args(["decompose", "a.parquet", "-o", "d", "--source", "a:b"]).rank_cap == DEFAULT_RANK_CAP
+
+
+def test_cli_import_and_help_load_no_numeric_stack():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import psytwill
+
+    # run the tree under test, not whatever psytwill the interpreter would find
+    env = {**os.environ, "PYTHONPATH": str(Path(psytwill.__file__).resolve().parents[1])}
+    code = ("import sys, contextlib, io; import psytwill.cli as c\n"
+            "with contextlib.redirect_stdout(io.StringIO()):\n"
+            "    try: c.main(['--help'])\n"
+            "    except SystemExit: pass\n"
+            "print(','.join(m for m in ('numpy', 'pandas', 'sklearn', 'scipy', 'pyarrow') if m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
+    assert out.stdout.strip() == ""

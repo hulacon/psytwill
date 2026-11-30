@@ -41,9 +41,13 @@ import sys
 from pathlib import Path
 
 from psytwill import __version__
-from psytwill.compare import DEFAULT_K
-from psytwill.decompose import DEFAULT_RANK_CAP
 from psytwill.exceptions import InputError, PsytwillError, SpaceError
+
+# Copies of compare.DEFAULT_K and decompose.DEFAULT_RANK_CAP: importing those
+# modules here would load numpy, pandas and sklearn on every CLI call (even
+# --help). tests/test_cli.py pins each copy to its source.
+DEFAULT_K = 20
+DEFAULT_RANK_CAP = 128
 
 
 def _parse_spaces(arg: str | None) -> dict[str, str | None] | None:
