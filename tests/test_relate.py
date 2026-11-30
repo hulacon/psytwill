@@ -674,10 +674,12 @@ def _ref_stability(X, Y, fit, *, groups=None, n_splits=5, random_state=0, rank_c
     return out
 
 
-@pytest.mark.parametrize("case", ["plain", "grouped_nan", "rank_cap", "fixed_k"])
+@pytest.mark.parametrize("case", ["plain", "grouped_nan", "rank_cap", "fixed_k", "float32"])
 def test_fit_relation_stability_matches_a_fresh_refit_of_each_fold(case):
     A, B, rng = _latents(seed=3)
     kw = {}
+    if case == "float32":  # the CV fits float64 copies; the stability read keeps the caller's dtype
+        A, B = A.astype(np.float32), B.astype(np.float32)
     if case == "grouped_nan":
         A = A.copy()
         A[[5, 6]] = np.nan

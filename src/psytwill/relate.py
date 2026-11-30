@@ -66,6 +66,7 @@ from psytwill.decompose import (
     _cv_cca,
     _permuted_corr,
     _Whitener,
+    cv_splits,
     fit_cca,
 )
 from psytwill.exceptions import InputError, SpaceError
@@ -342,8 +343,12 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
     Pa, Pb = top.transform_a(X), top.transform_b(Y)
     top.r = _colwise_corr(Pa, Pb)  # the exact in-sample r, not the (n - 1) / n singular value
 
+    # cv_cca's own fold fits: the rows here are all finite, so its folds are these rows'. It fitted
+    # float64 copies, so other input dtypes refit each fold in the caller's dtype instead.
+    if not (np.asarray(X).dtype == np.float64 and np.asarray(Y).dtype == np.float64):
+        fold_maps = (fit_cca(X[train], Y[train], rc) for train, _ in cv_splits(len(X), g, n_splits, random_state))
     stab = {"a": [], "b": []}
-    for fm in fold_maps:  # cv_cca's own fold fits: the rows here are all finite, so its folds are these rows'
+    for fm in fold_maps:
         stab["a"].append(_subspace_overlap(fm.transform_a(X, k), Pa))
         stab["b"].append(_subspace_overlap(fm.transform_b(Y, k), Pb))
 
