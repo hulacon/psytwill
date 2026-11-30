@@ -1759,3 +1759,167 @@ def test_legacy_structural_fill_places_the_row_but_is_not_presence(members):
                                     features=sp["b"].features))
     np.testing.assert_allclose(S, fit.project(filled)[0], atol=1e-12)  # placed through the sentinel
     assert not present["b"][:20].any() and present["b"][20:].all() and present["a"].all()
+
+
+# --------------------------------------------------------------------------
+# efficiency rewrites: each is pinned bit for bit to the implementation it replaced
+# --------------------------------------------------------------------------
+
+def _ref_scores_from_concat(bm, W, k=None):
+    """BlockMap.scores_from_concat as it was before patterns were deduplicated on packed rows."""
+    from psytwill.placement import EXISTS_TOL
+
+    k = bm.k_max if k is None else min(int(k), bm.k_max)
+    if k == 0:
+        return np.zeros((np.asarray(W).shape[0], 0))
+    Wc = np.asarray(W, dtype=float) - bm.block_mean
+    present = ~np.isnan(Wc)
+    if present.all():
+        return Wc @ bm.block_components[:k].T
+    V = bm.block_components[:k].T
+    S = np.full((Wc.shape[0], k), np.nan)
+    pats, inv = np.unique(present, axis=0, return_inverse=True)
+    inv = np.asarray(inv).ravel()
+    for p, pat in enumerate(pats):
+        rows = np.flatnonzero(inv == p)
+        if pat.all():
+            S[rows] = Wc[rows] @ V
+            continue
+        Vp = V[pat]
+        sv = np.linalg.svd(Vp, compute_uv=False) if Vp.size else np.zeros(0)
+        if sv.size < k or sv[-1] <= EXISTS_TOL:
+            continue
+        S[rows] = np.linalg.lstsq(Vp, Wc[np.ix_(rows, pat)].T, rcond=None)[0].T
+    return S
+
+
+def _gated_block(seed, n, dims, weighted=False, pairwise=False):
+    """A block map on synthetic members, and its concatenation with gated members masked."""
+    rng = np.random.default_rng(seed)
+    Z = rng.normal(size=(n, 8))
+    sp = {}
+    for i, d in enumerate(dims):
+        m = f"m{i}"
+        X = Z @ rng.normal(size=(8, d)) + 0.3 * rng.normal(size=(n, d))
+        sp[m] = SpaceMatrix(name=m, labels=[f"s{j:04d}" for j in range(n)], X=X,
+                            features=[f"{m}_{j:03d}" for j in range(d)])
+    gates = [rng.random(n) < 0.7 for _ in dims]
+    gates[0][:] = True
+    if pairwise:  # absent members on the fit rows too: the pairwise-covariance path
+        for i, m in enumerate(sp):
+            sp[m].X[~gates[i]] = np.nan
+    w = rng.uniform(0.2, 3.0, size=n) if weighted else None
+    bm = fit_block_map(sp, list(sp), np.arange(n), weights=w)
+    W = bm.concat(sp)
+    off = np.cumsum([0] + [bm.whiteners[m].rank for m in bm.members])
+    for i in range(1, len(dims)):
+        W[~gates[i], off[i]:off[i + 1]] = np.nan
+    return bm, W
+
+
+@pytest.mark.parametrize("seed,n,dims,weighted,pairwise", [
+    (0, 300, (6, 5, 4), False, False),
+    (1, 400, (10, 3, 2, 1), True, False),
+    (2, 250, (5, 5, 5), False, True),
+    (3, 350, (7, 4, 3), True, True),
+])
+def test_scores_from_concat_matches_the_unpacked_pattern_dedupe(seed, n, dims, weighted, pairwise):
+    bm, W = _gated_block(seed, n, dims, weighted, pairwise)
+    rng = np.random.default_rng(seed + 10)
+    W2 = W.copy()
+    W2[rng.random(W.shape) < 0.02] = np.nan  # a NaN inside a member's slice: its own pattern
+    W2[5] = np.nan  # an all-absent row
+    for X in (W, W2, W2[:1], W2[5:6], W2[:0]):
+        for k in (None, 1, 2, 3, bm.k_max - 1, bm.k_max + 5):
+            got, want = bm.scores_from_concat(X, k), _ref_scores_from_concat(bm, X, k)
+            assert got.shape == want.shape and got.dtype == want.dtype
+            np.testing.assert_array_equal(got, want)
+    # more columns than one byte holds, and widths that do and do not fill the last byte
+    from psytwill.space import _unique_patterns
+
+    for cols in (1, 7, 8, 9, 64, 203):
+        P = rng.random((500, cols)) < 0.5
+        P[::3] = P[0]  # duplicate rows
+        want_p, want_i = np.unique(P, axis=0, return_inverse=True)
+        got_p, got_i = _unique_patterns(P)
+        assert got_p.dtype == bool
+        np.testing.assert_array_equal(got_p, want_p)
+        np.testing.assert_array_equal(got_i, np.asarray(want_i).ravel())
+
+
+def _gated_members(seed, n, dims, gated=(1,)):
+    """Members over one latent; members at ``gated`` positions undefined (masked) on a third of the rows."""
+    rng = np.random.default_rng(seed)
+    Z = rng.normal(size=(n, 5))
+    sp, nulls = {}, {}
+    for i, d in enumerate(dims):
+        m = f"m{i}"
+        X = Z @ rng.normal(size=(5, d)) + 0.2 * rng.normal(size=(n, d))
+        feats = [f"{m}_{j:03d}" for j in range(d)]
+        nulls[m] = {}
+        if i in gated:
+            X[np.arange(n) % 3 == i % 3] = np.nan
+            nulls[m] = {f: {"means": "undefined", "when": "gate off"} for f in feats}
+        sp[m] = SpaceMatrix(name=m, labels=[f"s{j:04d}" for j in range(n)], X=X, features=feats)
+    return sp, nulls
+
+
+def _same_rows(a, b):
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
+
+
+@pytest.mark.parametrize("extra", [
+    dict(),
+    dict(eval_n=120, block_size=None),
+    dict(eval_n=120, block_size=6),
+    dict(per_corpus=True),
+    dict(corpus_weights="equal"),
+    dict(targets=("m2",)),
+])
+def test_ridge_criterion_with_cached_member_graphs_equals_rebuilding_them(monkeypatch, extra):
+    """The member side's neighbour graph is cached across the k schedule; every curve row is unchanged."""
+    import psytwill.compare as compare
+    import psytwill.space as space
+
+    sp, nulls = _gated_members(4, 360, (6, 5, 4))
+    corpora = np.where(np.arange(360) < 180, "c1", "c2")
+    kw = dict(n_splits=3, n_perm=120, eval_n=None, k_nn=8, k_schedule=(1, 2, 3, 4, 6, 8), criterion="ridge",
+              r2_min=1.01, nulls=nulls, corpora=corpora, member_gates={"m0": (), "m1": (), "m2": ()})
+    kw.update(extra)
+    members = [m for m in sp if m not in kw.get("targets", ())]
+    real_knn, n_knn = compare.knn_indices, [0]
+
+    def counted(*a, **k):
+        n_knn[0] += 1
+        return real_knn(*a, **k)
+
+    monkeypatch.setattr(compare, "knn_indices", counted)
+    monkeypatch.setattr(space, "knn_indices", counted)
+    got = fit_block(sp, members, block="T", **kw)
+    n_cached = n_knn[0]
+    real_check = space.check_member
+
+    def uncached(*a, knn_cache=None, **k):
+        return real_check(*a, **k)
+
+    monkeypatch.setattr(space, "check_member", uncached)
+    n_knn[0] = 0
+    want = fit_block(sp, members, block="T", **kw)
+    assert n_cached < n_knn[0]  # the cache was used
+    assert len(got.curve) == len(want.curve) > 0
+    assert _same_rows(got.curve, want.curve)
+    assert _same_rows(got.manifest, {**want.manifest, "fitted_at": got.manifest["fitted_at"]})
+    assert got.k == want.k
+
+
+def test_check_member_with_a_knn_cache_refuses_in_the_same_order_as_without():
+    # the cached member graph is built before the null runs, so the null's own argument check
+    # must still come first: a call failing both the n_perm and the k_nn check names n_perm either way
+    rng = np.random.default_rng(0)
+    S, Y = rng.normal(size=(40, 3)), rng.normal(size=(40, 4))
+    msgs = []
+    for cache in (None, {}):
+        with pytest.raises(SpaceError) as e:
+            check_member(S, Y, member="m", k=3, fold=0, n_perm=0, k_nn=0, knn_cache=cache)
+        msgs.append(str(e.value))
+    assert msgs[0] == msgs[1] and "n_perm" in msgs[0]

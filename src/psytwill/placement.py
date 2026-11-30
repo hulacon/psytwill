@@ -297,7 +297,7 @@ def row_census(contract: dict, bm, k: int, present: Mapping[str, np.ndarray],
 
 
 def class_keeps(fold_maps, aligned, folds, present: Mapping[str, np.ndarray], corpora, cls: dict, *,
-                low_variance: float, min_rows: int) -> dict:
+                low_variance: float, min_rows: int, held: Sequence | None = None) -> dict:
     """What each of ``cls``'s present members keeps at its ``k_prime_stable`` (rule 5.1's estimator).
 
     On each fold's held-out rows where every member of the class is present,
@@ -305,6 +305,9 @@ def class_keeps(fold_maps, aligned, folds, present: Mapping[str, np.ndarray], co
     re-placed by the fold map's least squares at k', and each present member's
     variance kept is scored as the coverage leg scores it. Per member: the
     worst scored cell over folds x scopes, and the pooled value per fold.
+
+    ``held`` (one ``_held_out`` per fold, of ``fold_maps`` on ``folds``' test
+    rows) lets a caller scoring several classes concatenate each fold once.
     """
     from psytwill.space import _HeldOut, _held_out, _worst_cells, variance_kept_cells
 
@@ -314,7 +317,7 @@ def class_keeps(fold_maps, aligned, folds, present: Mapping[str, np.ndarray], co
         return {m: None for m in members}
     rows: list[dict] = []
     for fi, (fm, (_, test)) in enumerate(zip(fold_maps, folds)):
-        ho = _held_out(fm, aligned, test)
+        ho = _held_out(fm, aligned, test) if held is None else held[fi]
         in_class = np.ones(len(next(iter(present.values()))), dtype=bool)
         for m in members:
             in_class &= np.asarray(present[m], dtype=bool)

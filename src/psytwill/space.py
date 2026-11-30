@@ -40,6 +40,7 @@ project).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import warnings
@@ -54,6 +55,9 @@ from psytwill import __version__
 from psytwill.compare import (
     DEFAULT_ALPHAS,
     DEFAULT_K,
+    _align,
+    _check_n_perm,
+    knn_indices,
     neighbor_overlap_null,
     ridge_predictivity,
 )
@@ -614,8 +618,7 @@ class BlockMap:
             return Wc @ self.block_components[:k].T
         V = self.block_components[:k].T  # (sum rank, k)
         S = np.full((Wc.shape[0], k), np.nan)
-        pats, inv = np.unique(present, axis=0, return_inverse=True)
-        inv = np.asarray(inv).ravel()
+        pats, inv = _unique_patterns(present)
         for p, pat in enumerate(pats):
             rows = np.flatnonzero(inv == p)
             if pat.all():
@@ -637,6 +640,19 @@ class BlockMap:
             S = (W - self.block_mean) @ self.block_components.T
             return S if k is None else S[:, :k]
         return self.scores_from_concat(W, k)
+
+
+def _unique_patterns(present: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``np.unique(present, axis=0, return_inverse=True)`` for a 2-D bool matrix, on packed rows.
+
+    Packing each row's bits (big-endian, zero-padded) keeps the rows' order, so
+    the patterns come back identical and in the same order; sorting the packed
+    rows is ~8x cheaper than sorting one byte per column.
+    """
+    packed = np.packbits(present, axis=1)
+    pats, inv = np.unique(packed, axis=0, return_inverse=True)
+    pats = np.unpackbits(pats, axis=1, count=present.shape[1]).astype(bool)
+    return pats, np.asarray(inv).ravel()
 
 
 def member_present(space: SpaceMatrix) -> np.ndarray:
@@ -1258,7 +1274,7 @@ def check_member(scores: np.ndarray, space_X: np.ndarray, *, member: str, k: int
                  groups: Sequence | None = None, k_nn: int = DEFAULT_K, n_perm: int = 250,
                  eval_n: int | None = 5000, block_size: int | None = None,
                  random_state: int = 0, alphas: Sequence[float] = DEFAULT_ALPHAS,
-                 metric: str = "cosine") -> MemberCheck:
+                 metric: str = "cosine", knn_cache: dict | None = None) -> MemberCheck:
     """Ridge R^2 (scores -> space) and neighbour overlap vs null on the given rows.
 
     ``metric`` applies to BOTH sides of the neighbour comparison. The mixed
@@ -1267,17 +1283,36 @@ def check_member(scores: np.ndarray, space_X: np.ndarray, *, member: str, k: int
 
     Rows must be in temporal order when ``block_size`` is set; the overlap
     subsample is then drawn as whole blocks (see :func:`eval_subsample`).
+
+    ``knn_cache`` (a dict the caller keeps) reuses the member side's
+    neighbour graph wherever its overlap rows hold exactly the same values,
+    as they do across a k schedule that places the same rows.
     """
     n = scores.shape[0]
     sub, sampling = eval_subsample(n, eval_n, block_size, np.random.default_rng(random_state + fold))
     rr = ridge_predictivity(scores, space_X, groups=groups, alphas=alphas, random_state=random_state)
+    knn_y = None
+    if knn_cache is not None:
+        _check_n_perm(n_perm)  # the null's own first check, before the cached graph is built
+        knn_y = _cached_knn(knn_cache, scores[sub], space_X[sub], k_nn, metric)
     nr = neighbor_overlap_null(scores[sub], space_X[sub], k=k_nn, n_perm=n_perm,
-                               metric=metric, block_size=block_size, random_state=random_state)
+                               metric=metric, block_size=block_size, random_state=random_state,
+                               knn_y=knn_y)
     return MemberCheck(member=member, k=k, fold=fold, r2=float(rr.r2), overlap=float(nr.observed),
                        overlap_p=float(nr.p_value), null_mean=float(nr.null_mean), n_rows=int(n),
                        metric=metric, eval_rows=int(sub.size), eval_sampling=sampling,
                        null_sd=float(nr.null_sd), null_q99=float(np.quantile(nr.null, 0.99)))
 
+
+
+def _cached_knn(cache: dict, X: np.ndarray, Y: np.ndarray, k: int, metric: str) -> np.ndarray:
+    """``Y``'s neighbour graph as :func:`neighbor_overlap_null` builds it, keyed on the rows' bytes."""
+    _, B, _, _ = _align(X, Y)
+    B = np.ascontiguousarray(B)
+    key = (metric, int(k), B.shape, B.dtype.str, hashlib.blake2b(B.tobytes(), digest_size=16).digest())
+    if key not in cache:
+        cache[key] = knn_indices(B, k=k, metric=metric)
+    return cache[key]
 
 
 def _check_present(scores: np.ndarray, space_X: np.ndarray, present: np.ndarray,
@@ -2383,6 +2418,8 @@ def fit_block(
             schedule = sorted({int(k) for k in k_schedule if 1 <= int(k) < k_top} | {k_top})
         curve: list[dict] = []
         chosen: int | None = None
+        # a member's neighbour graph on the same rows is the same at every k
+        knn_cache: dict = {}
         fold_concat = [fm.concat(aligned, test) for fm, (_, test) in zip(fold_maps, folds)]
         masked = [bool(np.isnan(W).any()) for W in fold_concat]
         # a complete concatenation scores once at full k and is sliced (0.20.0);
@@ -2433,7 +2470,7 @@ def fit_block(
                     mc = _check_present(S, aligned[m].X[test], present[m][test], placed, member=m,
                                         k=k, fold=fi, groups=gt, k_nn=k_nn, n_perm=n_perm,
                                         eval_n=eval_n, block_size=block_size,
-                                        random_state=random_state,
+                                        random_state=random_state, knn_cache=knn_cache,
                                         metric=metric_for_rank(fold_maps[fi].whiteners[m].rank))
                     all_pass &= _record(mc, "all")
                 for t in targets:
@@ -2443,7 +2480,7 @@ def fit_block(
                     _record(_check_present(S, aligned[t].X[test], present[t][test], placed, member=t,
                                            k=k, fold=fi, groups=gt, k_nn=k_nn, n_perm=n_perm,
                                            eval_n=eval_n, block_size=block_size,
-                                           random_state=random_state,
+                                           random_state=random_state, knn_cache=knn_cache,
                                            metric=metric_for_rank(target_whiteners[fi][t].rank)), "all")
             if per_corpus:
                 placed = np.isfinite(S_oof).all(axis=1)
@@ -2463,7 +2500,7 @@ def fit_block(
                                             placed[sel], member=m, k=k, fold=0,
                                             groups=None if g is None else g[sel], k_nn=k_nn,
                                             n_perm=n_perm, eval_n=eval_n, block_size=block_size,
-                                            random_state=random_state, metric=metric,
+                                            random_state=random_state, knn_cache=knn_cache, metric=metric,
                                             min_rows_per_k=min_rows_per_k,
                                             whitener=fold_maps[0].whiteners[m],
                                             min_spread=min_spread)
@@ -2484,7 +2521,7 @@ def fit_block(
                                             placed[sel], member=t, k=k, fold=0,
                                             groups=None if g is None else g[sel], k_nn=k_nn,
                                             n_perm=n_perm, eval_n=eval_n, block_size=block_size,
-                                            random_state=random_state,
+                                            random_state=random_state, knn_cache=knn_cache,
                                             metric=metric_for_rank(target_whiteners[0][t].rank),
                                             min_rows_per_k=min_rows_per_k,
                                             whitener=target_whiteners[0][t], min_spread=min_spread)
@@ -2520,9 +2557,13 @@ def fit_block(
     placement["census"] = row_census(placement, final, chosen, {m: present[m] for m in members},
                                      row_corpora, cond_max=cond_max)
     if not ridge and score:
+        # each fold's held-out rows are concatenated once for every class
+        held = ([_held_out(fm, aligned, test) for fm, (_, test) in zip(fold_maps, folds)]
+                if any(int(c["k_prime_stable"]) >= 1 for c in placement["classes"]) else None)
         for cls in placement["classes"]:
             cls["keeps"] = class_keeps(fold_maps, aligned, folds, present, corp, cls,
-                                       low_variance=low_variance, min_rows=min_cell_rows)
+                                       low_variance=low_variance, min_rows=min_cell_rows, held=held)
+        del held
     pr = {m: float(final.whiteners[m].participation_ratio) for m in members}
     pr_sum = float(sum(pr.values()))
     lam = np.asarray(final.block_eigenvalues, dtype=float)

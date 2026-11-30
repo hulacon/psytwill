@@ -28,6 +28,8 @@ every reader.
 
 from __future__ import annotations
 
+import heapq
+import numbers
 from dataclasses import dataclass
 
 import numpy as np
@@ -106,9 +108,17 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
     and one Gaussian block per draw). Draws are made in X's column space (its
     covariance's eigen-directions above :data:`NULL_REL_TOL` of the largest,
     eigenvalues scaled by the largest), so ``k`` must lie below X's rank.
+
+    Each draw is QR-factored in that eigenbasis (``Qe``, d x k), and its share
+    is read from the covariance eigenvalues ``lam`` as
+    ``(rows - 1) * sum(lam * rowsq(Qe)) / ||Xc||^2``, which equals
+    :func:`captured_share` of the basis ``evecs @ Qe`` up to rounding; that
+    d x k product is formed only for the ``n`` kept draws.
     """
     if not 0 < k < X.shape[1]:
         raise SpaceError(f"k={k} must lie strictly between 0 and X's {X.shape[1]} columns")
+    if not isinstance(n, numbers.Integral) or isinstance(n, bool) or n < 1:
+        raise SpaceError(f"n={n!r} must be an integer >= 1 (the number of nearest subspaces kept)")
     if n > n_pool:
         raise SpaceError(f"n={n} nearest cannot exceed the pool of {n_pool} draws")
     rng = _rng(random_state)
@@ -116,20 +126,23 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
     tot = (Xc ** 2).sum()
     evals, evecs = np.linalg.eigh(np.cov(Xc, rowvar=False))
     live = evals > evals.max() * NULL_REL_TOL if evals.max() > 0 else np.zeros(evals.shape, dtype=bool)
-    evals, evecs = evals[live] / evals.max(), evecs[:, live]
+    lam, evecs = evals[live], evecs[:, live]
+    evals = lam / evals.max()
     d = int(evals.size)
     if k >= d:
         raise SpaceError(f"k={k} must lie below X's rank {d} (random k-subspaces are drawn in X's "
                          "column space)")
+    # each live direction's share of the total variance, as Xc^T Xc = (rows - 1) * cov
+    weight = lam * ((X.shape[0] - 1) / tot)
 
     def draw(g):
+        """One draw's orthonormal basis in the eigenbasis (d x k) and its captured share."""
         G = rng.standard_normal((d, k)) * (evals ** (g / 2))[:, None]
-        Q, _ = np.linalg.qr(evecs @ G)
-        return Q
+        Qe, _ = np.linalg.qr(G)
+        return Qe, float(weight @ (Qe ** 2).sum(1))
 
     grid = np.linspace(-4, 4, 81) if gamma_grid is None else np.asarray(gamma_grid, dtype=float)
-    mean_share = np.array([np.mean([((Xc @ draw(g)) ** 2).sum() / tot for _ in range(sweep_reps)])
-                           for g in grid])
+    mean_share = np.array([np.mean([draw(g)[1] for _ in range(sweep_reps)]) for g in grid])
     below, above = grid[mean_share <= target_share], grid[mean_share >= target_share]
     if not len(below) or not len(above):
         raise SpaceError(
@@ -137,18 +150,25 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
             f"(sweep spans {mean_share.min():.4f}-{mean_share.max():.4f}); widen gamma_grid")
     g_lo, g_hi = below.max() - 0.1, above.min() + 0.1
     lo, hi = min(g_lo, g_hi), max(g_lo, g_hi)
-    cand = []
-    for _ in range(n_pool):
-        g = rng.uniform(lo, hi)
-        G = rng.standard_normal((d, k)) * (evals ** (g / 2))[:, None]
-        Q, _ = np.linalg.qr(evecs @ G)
-        cand.append((abs(float(((Xc @ Q) ** 2).sum() / tot) - target_share), Q))
-    cand.sort(key=lambda c: c[0])
+    # only the n nearest draws are kept (a max-heap on (distance, draw index),
+    # so ties go to the earlier draw, as a stable sort of the whole pool would)
+    best: list = []
+    for i in range(n_pool):
+        Qe, share = draw(rng.uniform(lo, hi))
+        dist = abs(share - target_share)
+        if len(best) < n:
+            heapq.heappush(best, (-dist, -i, share, Qe))
+        elif dist < -best[0][0]:
+            heapq.heapreplace(best, (-dist, -i, share, Qe))
+    cand = sorted(((-nd, -ni, share, Qe) for nd, ni, share, Qe in best), key=lambda c: (c[0], c[1]))
     if cand[n - 1][0] > tol:
         raise SpaceError(
             f"variance matching failed: the {n}-th nearest random subspace is {cand[n - 1][0]:.4f} from the "
             f"target share {target_share:.4f} (tol {tol}); enlarge n_pool or lower n")
-    bases = [Q for _, Q in cand[:n]]
-    shares = np.array([float(((Xc @ Q) ** 2).sum() / tot) for Q in bases])
+    shares = np.array([share for _, _, share, _ in cand[:n]])
+    bases = [Qe for *_, Qe in cand[:n]]
+    del best, cand  # each eigenbasis block is freed as its basis replaces it
+    for j in range(n):
+        bases[j] = evecs @ bases[j]
     return MatchedSubspaces(bases=bases, shares=shares, target_share=float(target_share),
                             gamma_bracket=(float(lo), float(hi)))
