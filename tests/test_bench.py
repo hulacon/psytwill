@@ -1581,3 +1581,64 @@ def test_rdm_rank_means_are_the_exact_fraction_means(sizes):
     np.testing.assert_array_equal(mean_all, _exact_scaled_rank_mean(w, list(w.columns)))  # bit for bit
     for k in w.columns:
         np.testing.assert_array_equal(others[k], _exact_scaled_rank_mean(w, [q for q in w.columns if q != k]))
+
+
+# ------------------------------------------- efficiency: equal to the previous implementations
+#
+# Each reference below is the previous (dense or scalar) implementation, kept so the
+# streaming or vectorised replacement is held to it on inputs that include the edge cases.
+
+
+def _noise_ceiling_dense_reference(triplets, *, n_boot=2000, seed=0):
+    from psytwill.bench.oddoneout import TRIPLET_COLUMNS
+
+    tri = triplets.astype({c: str for c in TRIPLET_COLUMNS})
+    key = ["|".join(sorted(t)) for t in zip(tri["item1"], tri["item2"], tri["item3"])]
+    d = pd.DataFrame({"triplet": key, "odd": tri["odd"].to_numpy()})
+    counts = d.groupby(["triplet", "odd"]).size().unstack(fill_value=0)
+    n = counts.sum(axis=1)
+    rep = counts[n >= 2]
+    if rep.empty:
+        raise BenchError("no triplet is answered more than once; a noise ceiling needs repeats")
+    consistency = rep.max(axis=1) / rep.sum(axis=1)
+    return {"ceiling": bootstrap_mean(consistency.to_numpy(), n_boot=n_boot, seed=seed),
+            "n_triplets_repeated": int(len(rep)), "n_triplets_single": int((n < 2).sum()),
+            "answers_per_triplet_median": float(rep.sum(axis=1).median()), "unit": "triplet"}
+
+
+def _random_triplets(rng, n_items, n_unique, max_rep=4):
+    names = np.array([f"it{i:03d}" for i in range(n_items)])
+    tri = np.array([rng.choice(n_items, 3, replace=False) for _ in range(n_unique)])
+    tri = np.repeat(tri, rng.integers(1, max_rep + 1, size=n_unique), axis=0)
+    tri = np.array([rng.permutation(t) for t in tri])  # the same triplet listed in different orders
+    odd = tri[np.arange(len(tri)), rng.integers(0, 3, len(tri))]
+    return pd.DataFrame({"item1": names[tri[:, 0]], "item2": names[tri[:, 1]], "item3": names[tri[:, 2]],
+                         "odd": names[odd]})
+
+
+@pytest.mark.parametrize("case", ["random", "ties", "numeric_ids", "categorical", "one_repeated", "unsorted_index"])
+def test_noise_ceiling_long_counts_equal_the_dense_table(case):
+    rng = np.random.default_rng(70)
+    df = _random_triplets(rng, 12, 60)
+    if case == "ties":  # every repeated triplet split evenly: the modal share is a tie
+        df = pd.DataFrame([("a", "b", "c", "a"), ("c", "b", "a", "b"), ("d", "e", "f", "d"), ("e", "f", "d", "e"),
+                           ("e", "d", "f", "f"), ("x", "y", "z", "z")], columns=list(df.columns))
+    elif case == "numeric_ids":
+        df = df.apply(lambda c: c.str.removeprefix("it").astype("Int64"))
+    elif case == "categorical":
+        df = df.astype("category")
+    elif case == "one_repeated":
+        df = pd.DataFrame([("a", "b", "c", "c"), ("b", "c", "a", "c")], columns=list(df.columns))
+    elif case == "unsorted_index":
+        df = df.sample(frac=1, random_state=3).set_index(np.arange(len(df))[::-1] * 7)
+    assert noise_ceiling(df, n_boot=300, seed=4) == _noise_ceiling_dense_reference(df, n_boot=300, seed=4)
+
+
+@pytest.mark.parametrize("rows", [[], [("x", "y", "z", "z"), ("p", "q", "r", "q")]])
+def test_noise_ceiling_long_counts_refuse_what_the_dense_table_refused(rows):
+    df = pd.DataFrame(rows, columns=["item1", "item2", "item3", "odd"], dtype=str)
+    with pytest.raises(BenchError) as new:
+        noise_ceiling(df)
+    with pytest.raises(BenchError) as old:
+        _noise_ceiling_dense_reference(df)
+    assert str(new.value) == str(old.value)

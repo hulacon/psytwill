@@ -87,12 +87,15 @@ def noise_ceiling(triplets: pd.DataFrame, *, n_boot: int = 2000, seed: int = 0) 
     tri = triplets.astype({c: str for c in TRIPLET_COLUMNS})
     key = ["|".join(sorted(t)) for t in zip(tri["item1"], tri["item2"], tri["item3"])]
     d = pd.DataFrame({"triplet": key, "odd": tri["odd"].to_numpy()})
-    counts = d.groupby(["triplet", "odd"]).size().unstack(fill_value=0)
-    n = counts.sum(axis=1)
-    rep = counts[n >= 2]
-    if rep.empty:
+    # long (triplet, odd) counts, never a dense triplet x item table: that is
+    # n_triplets x n_items cells, nearly all zero
+    counts = d.groupby(["triplet", "odd"]).size()
+    by = counts.groupby(level="triplet", sort=True)
+    n, top = by.sum(), by.max()
+    rep = n >= 2
+    if not rep.any():
         raise BenchError("no triplet is answered more than once; a noise ceiling needs repeats")
-    consistency = rep.max(axis=1) / rep.sum(axis=1)
+    consistency = top[rep] / n[rep]
     return {"ceiling": bootstrap_mean(consistency.to_numpy(), n_boot=n_boot, seed=seed),
-            "n_triplets_repeated": int(len(rep)), "n_triplets_single": int((n < 2).sum()),
-            "answers_per_triplet_median": float(rep.sum(axis=1).median()), "unit": "triplet"}
+            "n_triplets_repeated": int(rep.sum()), "n_triplets_single": int((n < 2).sum()),
+            "answers_per_triplet_median": float(n[rep].median()), "unit": "triplet"}
