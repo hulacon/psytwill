@@ -247,7 +247,9 @@ def compare_spaces(
     def side(measure: str, name: str):
         key = (measure, name)
         if key not in sides:
-            A = np.asarray(spaces[name].X, dtype=float)
+            # C order, as the per-pair path's row copy in _align gives, so the
+            # BLAS products (and their rounding) do not depend on layout.
+            A = np.ascontiguousarray(spaces[name].X, dtype=float)
             if measure == "rsa":
                 sides[key] = _rsa_side(A, rsa_metric)
             elif measure == "cka_rbf":
@@ -298,7 +300,8 @@ def compare_spaces(
                     alpha_max=max(res.alphas_selected) if res.alphas_selected else None,
                 )
             elif measure == "cka_linear" and clean and not _linear_cka_gram_form(n_rows, X.dim, Y.dim):
-                A, B = _column_center(np.asarray(X.X, dtype=float)), _column_center(np.asarray(Y.X, dtype=float))
+                A = _column_center(np.ascontiguousarray(X.X, dtype=float))
+                B = _column_center(np.ascontiguousarray(Y.X, dtype=float))
                 row.update(value=_linear_cka_feature_form(A, B, side(measure, a), side(measure, b)))
             elif measure == "cka_rbf" and clean:
                 row.update(value=_rbf_cka_from_sides(side(measure, a), side(measure, b)))

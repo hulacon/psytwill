@@ -489,6 +489,32 @@ def test_per_space_reuse_reproduces_the_per_pair_cells(budget, monkeypatch):
     assert res.pairs.loc[res.pairs["measure"] == "neighbor_overlap", "k"].eq(5).all()
 
 
+def test_per_space_reuse_does_not_depend_on_memory_layout():
+    """A Fortran-ordered space (``DataFrame.to_numpy()``) gives the same bits as a C-ordered one.
+
+    The per-pair functions copy rows through ``_align``, which always yields C
+    order, so their cells never depended on layout; the reused states must not either.
+    """
+    rng = np.random.RandomState(7)
+    n = 150
+    base = rng.randn(n, 3)
+    c_order = {
+        f"w{d:03d}": space(f"w{d:03d}", base @ rng.randn(3, d) + rng.randn(n, d)) for d in (3, 7, 64, 90, 200)
+    }
+    f_order = {
+        name: SpaceMatrix(name=s.name, labels=s.labels, X=np.asfortranarray(s.X), features=s.features)
+        for name, s in c_order.items()
+    }
+    assert all(not s.X.flags.c_contiguous for s in f_order.values())
+    measures = ["cka_linear", "cka_rbf", "rsa", "neighbor_overlap"]
+    got_c = compare_spaces(c_order, measures=measures, k=5, n_permutations=0).pairs
+    got_f = compare_spaces(f_order, measures=measures, k=5, n_permutations=0).pairs
+    want = _per_pair_reference(c_order, measures, k=5)
+    for got in (got_c, got_f):
+        cells = list(got[["source", "target", "measure", "value"]].itertuples(index=False, name=None))
+        assert cells == [w[:4] for w in want]
+
+
 def test_per_space_reuse_keeps_the_rsa_row_floor():
     """Fewer than 3 rows still raises the per-pair function's error."""
     two = {"a": space("a", np.eye(2)), "b": space("b", np.ones((2, 2)))}
