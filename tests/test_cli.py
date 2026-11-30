@@ -185,3 +185,34 @@ def test_cli_import_and_help_load_no_numeric_stack():
             "print(','.join(m for m in ('numpy', 'pandas', 'sklearn', 'scipy', 'pyarrow') if m in sys.modules))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
     assert out.stdout.strip() == ""
+
+
+@pytest.mark.parametrize("argv,n_jobs", [([], 1), (["--jobs", "1"], 1), (["--jobs", "3"], 3)])
+def test_viz_movies_jobs_reaches_the_bundle_builder(tmp_path, monkeypatch, argv, n_jobs):
+    import psytwill.viz.build as build
+
+    seen = []
+    monkeypatch.setattr(build, "build_movies_bundle", lambda **kw: seen.append(kw) or tmp_path / "index.html")
+    assert main(["viz", "movies", "--features-dir", str(tmp_path), "--films-dir", str(tmp_path), *argv]) == 0
+    assert len(seen) == 1 and seen[0]["n_jobs"] == n_jobs
+
+
+@pytest.mark.parametrize("bad", ["0", "-2", "two", "1.5"])
+def test_viz_movies_refuses_jobs_below_one_at_parsing(tmp_path, monkeypatch, capsys, bad):
+    import psytwill.viz.build as build
+
+    monkeypatch.setattr(build, "build_movies_bundle", lambda **kw: pytest.fail("built with a bad --jobs"))
+    with pytest.raises(SystemExit) as exc:
+        main(["viz", "movies", "--features-dir", str(tmp_path), "--films-dir", str(tmp_path), "--jobs", bad])
+    assert exc.value.code == 2
+    assert "argument --jobs:" in capsys.readouterr().err  # a type refusal, not an unknown flag
+
+
+def test_viz_movies_jobs_help():
+    import psytwill.cli as cli
+
+    vm = next(a for a in cli.build_parser()._actions if a.dest == "command").choices["viz"]
+    movies = next(a for a in vm._actions if a.dest == "viz_verb").choices["movies"]
+    jobs = next(a for a in movies._actions if a.dest == "jobs")
+    assert jobs.default == 1
+    assert jobs.help == "worker processes for the per-film projections (default 1, serial)"

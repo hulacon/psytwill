@@ -497,8 +497,20 @@ def _run_viz_movies(args: argparse.Namespace) -> None:
         slugs=args.slugs.split(",") if args.slugs else None,
         projections=parse_projection_spec(args.projections),
         families=not args.no_families,
+        n_jobs=args.jobs,
     )
     print(f"psytwill viz movies -> {page}")
+
+
+def _at_least_one(text: str) -> int:
+    """argparse type: an integer >= 1 (a worker count)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value}: give at least 1")
+    return value
 
 
 def _run_battery(args: argparse.Namespace) -> None:
@@ -2556,6 +2568,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip the projection-family tables (movies_<family>_<stream>, "
         "e.g. psytwill_space), whose models otherwise each get a trajectory",
+    )
+    vm.add_argument(
+        "--jobs",
+        type=_at_least_one,
+        default=1,
+        metavar="N",
+        help="worker processes for the per-film projections (default 1, serial)",
     )
     vm.add_argument(
         "-o",
