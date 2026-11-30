@@ -1013,3 +1013,67 @@ def test_fill_grid_matches_the_per_run_scan(stamp):
                                   _fill_grid_scan_reference(empty, runs, W, stamp, feats))
     pd.testing.assert_frame_equal(fill_grid(empty, runs, W, stamp),
                                   _fill_grid_scan_reference(empty, runs, W, stamp))
+
+
+def test_stream_stamps_read_each_store_once_per_stream(monkeypatch):
+    """Stamps equal a fresh read per model; each store is read once per stream
+    and dropped after its last model, so reads are not all held at once."""
+    from pathlib import Path
+
+    from psytwill import compose
+
+    w = 0.5
+    data = {
+        Path("s1"): pd.DataFrame({"time": [0.0, 0.5, 0.25, 0.75], "model": ["a", "a", "b", "b"]}),
+        Path("s2"): pd.DataFrame({"time": [1.0, 1.5, np.nan], "model": ["c", "c", "d"]}),
+        Path("s3"): pd.DataFrame({"time": [0.25], "model": ["e"]}),
+    }
+
+    def plan(model, store, stream, modality="audio", grain="gridded"):
+        return {"model": model, "store": Path(store), "stream": stream,
+                "modality": modality, "grain": grain}
+
+    plans = [
+        plan("a", "s1", "movies_frames", "visual"),
+        plan("c", "s2", "movies_frames", "visual"),
+        plan("x", "s1", "movies_frames", "visual", grain="untimed"),
+        plan("d", "s2", "movies_frames", "visual"),
+        plan("b", "s1", "movies_audio_frames"),
+        plan("e", "s3", "movies_audio_frames"),
+        plan("t", "s1", "movies_transcript_words", "text", grain="chunked"),
+        plan("z", "s3", "movies_fam_audio_frames", grain="untimed"),
+    ]
+    import weakref
+
+    reads, live, held_at_read = [], [], []
+
+    def fake_pq(store, cols, ids=None):
+        assert cols == ["time", "model"]
+        held_at_read.append(sum(r() is not None for r in live))
+        reads.append(store)
+        df = data[store].copy()
+        live.append(weakref.ref(df))
+        return df
+
+    monkeypatch.setattr(compose, "_pq", fake_pq)
+    got = compose._stream_stamps(plans, w, ["i"])
+    # the earlier code: one read per gridded model
+    ref = {}
+    for stem in sorted({p["stream"] for p in plans}):
+        sp = [p for p in plans if p["stream"] == stem]
+        if all(p["modality"] == "text" for p in sp):
+            continue
+        found = {}
+        for p in sp:
+            if p["grain"] == "gridded":
+                t = data[p["store"]]
+                st = compose.grid_stamp(t.loc[t["model"] == p["model"], "time"].to_numpy(), w)
+                if st is not None:
+                    found[p["model"]] = st
+        ref[stem] = (found.popitem()[1] if found
+                     else compose.STREAM_STAMP[compose.GRID_STREAMS[sp[0]["modality"]]])
+    assert got == ref == {"movies_audio_frames": "center", "movies_frames": "start",
+                          "movies_fam_audio_frames": "center"}
+    assert reads == [Path("s1"), Path("s3"), Path("s1"), Path("s2")]
+    # at most the frame the previous model was stamped from is still alive
+    assert max(held_at_read) <= 1

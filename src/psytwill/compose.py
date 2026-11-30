@@ -775,18 +775,23 @@ def _stream_stamps(plans: Sequence[dict[str, Any]], window: float,
     agree), else the movie group tables' default. Transcript streams have no
     grid and no entry. Reads ``time`` for the presented ``ids`` only."""
     out: dict[str, str] = {}
-    times: dict[Path, pd.DataFrame] = {}  # one read per store, not per model
     for stem in sorted({p["stream"] for p in plans}):
         stem_plans = [p for p in plans if p["stream"] == stem]
         if all(p["modality"] == "text" for p in stem_plans):
             continue
         found: dict[str, str] = {}
-        for p in stem_plans:
+        # one read per store in a stream, not per model, each dropped after
+        # the store's last model so reads are not all held at once
+        times: dict[Path, pd.DataFrame] = {}
+        last = {p["store"]: i for i, p in enumerate(stem_plans) if p["grain"] == "gridded"}
+        for i, p in enumerate(stem_plans):
             if p["grain"] != "gridded":
                 continue
             if p["store"] not in times:
                 times[p["store"]] = _pq(p["store"], ["time", "model"], ids=ids)
             t = times[p["store"]]
+            if last[p["store"]] == i:
+                del times[p["store"]]
             st = grid_stamp(t.loc[t["model"] == p["model"], "time"].to_numpy(), window)
             if st is not None:
                 found[f"{p['store'].name}:{p['model']}"] = st
