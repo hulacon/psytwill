@@ -1691,6 +1691,8 @@ def _carry_unit(m: dict, *, old: Path, new_in: Path, new_wav: str, force: bool,
     ``rows_cache`` ({path: (fields, rows)}) holds the packed unit's parsed tables
     across its recordings; the caller clears it when the packed unit changes.
     The slicers copy every row they change, so the cached rows are never altered.
+    It holds every carried family's tables of the packed unit at once, so the
+    peak is their sum rather than the largest one table.
     """
     from psytwill import carry as cr
 

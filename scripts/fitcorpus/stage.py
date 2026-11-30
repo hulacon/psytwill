@@ -360,6 +360,7 @@ def adapt_gigaspeech(args) -> tuple[int, list[tuple[str, list]], object]:
           f"{total / 3600:.1f} h of {args.budget_hours} h budget, {len(wanted)} segments")
     max_groups = getattr(args, "max_groups", None)
     if max_groups:  # a pilot decodes only the groups stage_recordings keeps: read only their audio
+        # (so a pilot checks the audio of its own groups only, not of the whole budget)
         wanted = {s.extra["segment_id"] for _, segs in pilot_groups(groups, max_groups) for s in segs}
     audio: dict[str, bytes] = {}
     if not args.dry_run:
