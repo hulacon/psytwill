@@ -6,8 +6,10 @@ generically norm.
 """
 
 import json
+import os
 import re
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -1103,3 +1105,91 @@ def test_a_chunk_family_before_a_time_family_keeps_the_stamp_reference(
     media = {"film-a": M.film_media(films_three_chunks / "film-a")}
     out = M.compute_family_projections(features_dir, media)["film-a"]
     assert sorted(e["family"] for e in out) == ["aaa", "zzz"]
+
+
+# ---------------------------------------------------------------------------
+# n_jobs: the per-(film, model) MDS calls in a process pool
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def jobs_dir(family_dir):
+    """family_dir plus a family with real MDS work: two films, 40 points of
+    6 random dimensions each, on the battery's frame stamp."""
+    rng = np.random.default_rng(7)
+    rows = []
+    for slug in ("film-a", "film-b"):
+        values = rng.standard_normal((40, 6)).cumsum(axis=0)
+        for d in range(6):
+            rows += _rows(slug, "big_v", f"big_v_{d:03d}",
+                          [(i * 0.5, float(values[i, d])) for i in range(40)])
+    pd.DataFrame(rows, columns=COLUMNS).to_parquet(
+        family_dir / "movies_big_frames_features.parquet")
+    return family_dir
+
+
+def test_mds_pool_returns_the_serial_arrays_in_order():
+    rng = np.random.default_rng(3)
+    mats = [rng.standard_normal((n, 8)).cumsum(axis=0) for n in (60, 12, 90, 3, 45)]
+    got: dict[int, list] = {1: [], 2: []}
+    for n_jobs, out in got.items():
+        with M._MDSRunner(n_jobs) as mds:
+            for i, mat in enumerate(mats):
+                mds.submit(mat, lambda xy, i=i, out=out: out.append((i, xy)))
+    assert [i for i, _ in got[2]] == list(range(len(mats)))
+    for (_, a), (_, b) in zip(got[1], got[2]):
+        assert a.dtype == b.dtype and np.array_equal(a, b)
+
+
+def test_mds_pool_workers_run_single_threaded(monkeypatch):
+    # workers inherit the parent's environment at spawn; the initializer
+    # must bring BLAS/OpenMP down to one thread whatever it says
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    import threadpoolctl
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        monkeypatch.setenv(var, "3")
+    with ProcessPoolExecutor(1, mp_context=get_context("spawn"),
+                             initializer=M._single_thread_worker) as pool:
+        info = pool.submit(threadpoolctl.threadpool_info).result()
+        env = [pool.submit(os.getenv, v).result()
+               for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")]
+    assert info and all(lib["num_threads"] == 1 for lib in info)
+    assert env == ["1", "1", "1"]
+
+
+def test_n_jobs_gives_the_serial_trajectories_and_payload(
+        jobs_dir, films_three_chunks, tmp_path):
+    media = {slug: M.film_media(films_three_chunks / slug)
+             for slug in ("film-a", "film-b")}
+    spec = {"visual": "clip", "text": "minilm"}
+    serial = M.compute_projections(jobs_dir, spec, media)
+    assert serial == M.compute_projections(jobs_dir, spec, media, n_jobs=2)
+    fam = M.compute_family_projections(jobs_dir, media)
+    assert fam == M.compute_family_projections(jobs_dir, media, n_jobs=2)
+    assert sorted(e["model"] for e in fam["film-b"]) == ["big_v"]
+    assert len(fam["film-a"][0]["xy"]) == 40
+
+    for n_jobs in (1, 2):
+        build_movies_bundle(jobs_dir, films_three_chunks, out_dir=tmp_path / f"j{n_jobs}",
+                            projections=spec, n_jobs=n_jobs)
+    one, two = tmp_path / "j1" / "data", tmp_path / "j2" / "data"
+    names = sorted(p.name for p in one.iterdir())
+    assert names == ["film-a.js", "film-b.js"]
+    assert names == sorted(p.name for p in two.iterdir())
+    for name in names:
+        assert (one / name).read_bytes() == (two / name).read_bytes()
+
+
+@pytest.mark.parametrize("n_jobs", [0, -1, 1.5, True, "2"])
+def test_n_jobs_below_one_or_not_a_count_is_refused(
+        jobs_dir, films_three_chunks, tmp_path, n_jobs):
+    media = {"film-a": M.film_media(films_three_chunks / "film-a")}
+    with pytest.raises(InputError, match="n_jobs"):
+        M.compute_projections(jobs_dir, {"visual": "clip"}, media, n_jobs=n_jobs)
+    with pytest.raises(InputError, match="n_jobs"):
+        M.compute_family_projections(jobs_dir, media, n_jobs=n_jobs)
+    out = tmp_path / "bundle"
+    with pytest.raises(InputError, match="n_jobs"):
+        build_movies_bundle(jobs_dir, films_three_chunks, out_dir=out, n_jobs=n_jobs)
+    assert not out.exists()  # refused before any work

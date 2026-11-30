@@ -74,14 +74,20 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
                         registry: Path | None = None,
                         slugs: list[str] | None = None,
                         projections: dict[str, str] | None = None,
-                        families: bool = True) -> Path:
+                        families: bool = True,
+                        n_jobs: int = 1) -> Path:
     """Build the bundle; returns the path of the written page.
 
     ``projections`` maps modality -> embedding model for the per-film 2D
     trajectories (default ``movies.PROJECTION_DEFAULTS``; ``{}`` disables).
     ``families`` adds a trajectory for every model of every projection-family
     table found beside the battery tables (``movies.discover_families``).
+    ``n_jobs > 1`` runs the per-(film, model) MDS projections in that many
+    worker processes (spawned, so a calling script needs the usual
+    ``if __name__ == "__main__":`` guard); the bundle is the same as a
+    single-threaded serial build's.
     """
+    n_jobs = movies_mod._check_jobs(n_jobs)
     features_dir = Path(features_dir)
     films_dir = Path(films_dir)
     if not films_dir.is_dir():
@@ -111,11 +117,12 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
         slug_media[slug] = movies_mod.film_media(films_dir / slug)
 
     proj_by_slug = (movies_mod.compute_projections(features_dir, projections,
-                                                   slug_media)
+                                                   slug_media, n_jobs=n_jobs)
                     if projections else {})
     family_tables = movies_mod.discover_families(features_dir) if families else []
     if family_tables:
-        fam_by_slug = movies_mod.compute_family_projections(features_dir, slug_media)
+        fam_by_slug = movies_mod.compute_family_projections(features_dir, slug_media,
+                                                            n_jobs=n_jobs)
         for slug, entries in fam_by_slug.items():
             proj_by_slug.setdefault(slug, []).extend(entries)
 
