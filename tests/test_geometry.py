@@ -419,3 +419,135 @@ def test_a_measure_named_twice_runs_once(inventory):
 def test_negative_permutation_count_is_refused(inventory):
     with pytest.raises(SpaceError, match="n_permutations"):
         compare_spaces(inventory, measures=["neighbor_overlap"], n_permutations=-5, k=5)
+
+
+# --- per-space state reuse: the same table as the per-pair path -------------
+
+
+def _per_pair_reference(spaces, measures, *, k=5, rsa_metric="correlation", knn_metric="cosine"):
+    """The symmetric cells as the driver computed them before per-space reuse.
+
+    Each cell calls the public per-pair function on the two stored matrices and
+    counts its dropped rows from the matrices themselves, so nothing is shared
+    between pairs. "Bit-identical" below is relative to these current per-pair
+    functions; they are in turn held to the earlier implementations in
+    test_compare (rtol 1e-12 for CKA, exact for RSA and kNN).
+    """
+    from psytwill.compare import cka, neighbor_overlap, second_order_rsa
+
+    names = sorted(spaces)
+    rows = []
+    for measure in measures:
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                X, Y = spaces[a].X, spaces[b].X
+                if measure == "cka_linear":
+                    value = cka(X, Y, kernel="linear")
+                elif measure == "cka_rbf":
+                    value = cka(X, Y, kernel="rbf")
+                elif measure == "rsa":
+                    value = second_order_rsa(X, Y, metric=rsa_metric)
+                else:
+                    value = neighbor_overlap(X, Y, k=k, metric=knn_metric)
+                dropped = int((np.isnan(X).any(axis=1) | np.isnan(Y).any(axis=1)).sum())
+                rows.append((a, b, measure, value, len(X) - dropped, dropped))
+    return rows
+
+
+def _reuse_inventory():
+    rng = np.random.RandomState(4)
+    n = 40
+    base = rng.randn(n, 3)
+    out = {}
+    # widths on both sides of the linear CKA form switch (n x n Gram vs d x d)
+    for name, d in (("w02", 2), ("w07", 7), ("w64", 64), ("w90", 90)):
+        out[name] = space(name, base @ rng.randn(3, d) + rng.randn(n, d))
+    ties = space("ties", rng.randint(0, 3, (n, 2)).astype(float))  # tied neighbours and ranks
+    out["ties"] = ties
+    flat = space("flat", np.ones((n, 4)))  # constant: zero denominators
+    out["flat"] = flat
+    holes = base @ rng.randn(3, 5)
+    holes[[3, 17]] = np.nan  # takes the per-pair path
+    out["holes"] = space("holes", holes)
+    return out
+
+
+@pytest.mark.parametrize("budget", [0, 2 << 30])
+def test_per_space_reuse_reproduces_the_per_pair_cells(budget, monkeypatch):
+    """Reused per-space states give bit-identical cells, held whole or one source at a time."""
+    from psytwill import geometry
+
+    monkeypatch.setattr(geometry, "_SIDE_CACHE_BYTES", budget)
+    spaces = _reuse_inventory()
+    measures = ["cka_linear", "cka_rbf", "rsa", "neighbor_overlap"]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        res = compare_spaces(spaces, measures=measures, k=5, n_permutations=0)
+        want = _per_pair_reference(spaces, measures, k=5)
+    got = list(res.pairs[["source", "target", "measure", "value", "n_used", "n_dropped"]].itertuples(index=False, name=None))
+    assert [g[:3] for g in got] == [w[:3] for w in want]  # same rows, same order
+    for g, w in zip(got, want):
+        assert g[3] == w[3] or (np.isnan(g[3]) and np.isnan(w[3])), g[:3]
+        assert g[4:] == w[4:], g[:3]
+    assert res.pairs.loc[res.pairs["measure"] == "neighbor_overlap", "k"].eq(5).all()
+
+
+def test_per_space_reuse_does_not_depend_on_memory_layout():
+    """A Fortran-ordered space (``DataFrame.to_numpy()``) gives the same bits as a C-ordered one.
+
+    The per-pair functions copy rows through ``_align``, which always yields C
+    order, so their cells never depended on layout; the reused states must not either.
+    """
+    rng = np.random.RandomState(7)
+    n = 150
+    base = rng.randn(n, 3)
+    c_order = {
+        f"w{d:03d}": space(f"w{d:03d}", base @ rng.randn(3, d) + rng.randn(n, d)) for d in (3, 7, 64, 90, 200)
+    }
+    f_order = {
+        name: SpaceMatrix(name=s.name, labels=s.labels, X=np.asfortranarray(s.X), features=s.features)
+        for name, s in c_order.items()
+    }
+    assert all(not s.X.flags.c_contiguous for s in f_order.values())
+    measures = ["cka_linear", "cka_rbf", "rsa", "neighbor_overlap"]
+    got_c = compare_spaces(c_order, measures=measures, k=5, n_permutations=0).pairs
+    got_f = compare_spaces(f_order, measures=measures, k=5, n_permutations=0).pairs
+    want = _per_pair_reference(c_order, measures, k=5)
+    for got in (got_c, got_f):
+        cells = list(got[["source", "target", "measure", "value"]].itertuples(index=False, name=None))
+        assert cells == [w[:4] for w in want]
+
+
+def test_per_space_reuse_keeps_the_rsa_row_floor():
+    """Fewer than 3 rows still raises the per-pair function's error."""
+    two = {"a": space("a", np.eye(2)), "b": space("b", np.ones((2, 2)))}
+    with pytest.raises(SpaceError, match="at least 3 rows"):
+        compare_spaces(two, measures=["rsa"], n_permutations=0)
+
+
+def test_manifest_participation_ratio_is_read_once_per_space(rng, monkeypatch):
+    from psytwill import compare, geometry
+
+    calls = []
+    real = compare.participation_ratio
+    monkeypatch.setattr(geometry, "participation_ratio", lambda X: calls.append(1) or real(X))
+    inv = {n: space(n, rng.randn(30, 3)) for n in ("a", "b", "c")}
+    res = compare_spaces(inv, measures=["cka_linear"], n_permutations=0)
+    assert len(calls) == 3
+    for n in inv:
+        row = res.manifest.set_index("space").loc[n]
+        assert row["participation_ratio"] == real(inv[n].X)
+        assert row["pr_fraction"] == real(inv[n].X) / 3
+
+
+@pytest.mark.parametrize("budget, expected", [(2 << 30, 6), (0, 5 + 15)])
+def test_per_space_states_are_built_once_per_space_within_budget(budget, expected, monkeypatch):
+    """Six NaN-free spaces: six RSA states held whole, else one per source plus one per pairing."""
+    from psytwill import compare, geometry
+
+    calls = []
+    monkeypatch.setattr(geometry, "_SIDE_CACHE_BYTES", budget)
+    monkeypatch.setattr(geometry, "_rsa_side", lambda A, m: calls.append(1) or compare._rsa_side(A, m))
+    spaces = _reuse_inventory()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        compare_spaces(spaces, measures=["rsa"], n_permutations=0)
+    assert len(calls) == expected

@@ -407,8 +407,15 @@ def split_half_reliability(
     finite = ~np.isnan(A).any(axis=1)
     A, g = A[finite], g[finite]
     _refuse_inf(A, "X")
-    order = {lab: i for i, lab in enumerate(pd.unique(g))}
-    members = {lab: np.flatnonzero(g == lab) for lab in order}
+    labels = pd.unique(g)
+    order = {lab: i for i, lab in enumerate(labels)}
+    codes, uniques = pd.factorize(g)  # first-appearance order, as pd.unique
+    if len(uniques) == len(order) == len(labels) and not pd.isna(labels).any():
+        # one stable sort, not one scan of every row per group: rows ascend within a group
+        bounds = np.cumsum(np.bincount(codes, minlength=len(labels)))[:-1]
+        members = dict(zip(labels, np.split(np.argsort(codes, kind="stable"), bounds)))
+    else:  # a missing label (never equal to itself under ==) keeps the per-label scan
+        members = {lab: np.flatnonzero(g == lab) for lab in order}
     singletons = [lab for lab, idx in members.items() if len(idx) < 2]
     usable = [lab for lab in order if len(members[lab]) >= 2]
     if len(usable) < 3:
@@ -421,15 +428,22 @@ def split_half_reliability(
     rng = np.random.RandomState(random_state)
     per_split: list[float] = []
     for _ in range(n_splits):
-        left = np.empty((len(usable), A.shape[1]))
+        # dimension-major, so each dimension's half-pools are one contiguous row
+        left = np.empty((A.shape[1], len(usable)))
         right = np.empty_like(left)
         for row, lab in enumerate(usable):
             idx = members[lab].copy()
             rng.shuffle(idx)
             half = len(idx) // 2
-            left[row] = A[idx[:half]].mean(axis=0)
-            right[row] = A[idx[half:]].mean(axis=0)
-        rs = [_pearson(left[:, d], right[:, d]) for d in range(A.shape[1])]
+            left[:, row] = A[idx[:half]].mean(axis=0)
+            right[:, row] = A[idx[half:]].mean(axis=0)
+        # _pearson per dimension, with the centring done for all dimensions at once
+        left -= left.mean(axis=1, keepdims=True)
+        right -= right.mean(axis=1, keepdims=True)
+        rs = []
+        for a, b in zip(left, right):
+            denom = np.sqrt(a @ a) * np.sqrt(b @ b)
+            rs.append(0.0 if denom == 0 else float(a @ b / denom))
         per_split.append(float(np.mean(rs)))
 
     half_r = float(np.mean(per_split))
@@ -458,8 +472,30 @@ def linear_cka(X, Y) -> float:
     """
     A, B, _, _ = _align(X, Y)
     A, B = _column_center(A), _column_center(B)
+    if _linear_cka_gram_form(A.shape[0], A.shape[1], B.shape[1]):
+        # fewer rows than columns: the same three Frobenius terms from the n x n
+        # Grams, since ||B'A||^2 = tr(AA' BB') and ||A'A|| = ||AA'||
+        Ka, Kb = A @ A.T, B @ B.T
+        cross = (Ka * Kb).sum()
+        denom = np.linalg.norm(Ka, ord="fro") * np.linalg.norm(Kb, ord="fro")
+        return 0.0 if denom == 0 else float(cross / denom)
+    return _linear_cka_feature_form(A, B, _linear_self_term(A), _linear_self_term(B))
+
+
+def _linear_cka_gram_form(n: int, da: int, db: int) -> bool:
+    """Whether the n x n Gram form of linear CKA is cheaper than the d x d one."""
+    return n * (da + db) < da * db + da * da + db * db
+
+
+def _linear_self_term(A: np.ndarray) -> float:
+    """``||A'A||_F`` of a column-centred space: its side of the feature-space denominator."""
+    return np.linalg.norm(A.T @ A, ord="fro")
+
+
+def _linear_cka_feature_form(A: np.ndarray, B: np.ndarray, self_a: float, self_b: float) -> float:
+    """Feature-space linear CKA of centred ``A``, ``B`` from their self terms."""
     cross = np.linalg.norm(B.T @ A, ord="fro") ** 2
-    denom = np.linalg.norm(A.T @ A, ord="fro") * np.linalg.norm(B.T @ B, ord="fro")
+    denom = self_a * self_b
     return 0.0 if denom == 0 else float(cross / denom)
 
 
@@ -477,17 +513,30 @@ def _rbf_gram(A: np.ndarray, gamma: float | None) -> np.ndarray:
 
 
 def _center_gram(K: np.ndarray) -> np.ndarray:
-    n = K.shape[0]
-    H = np.eye(n) - np.ones((n, n)) / n
-    return H @ K @ H
+    """``H K H`` with ``H = I - 11'/n``, by row and column means: O(n^2), not two O(n^3) products."""
+    return K - K.mean(axis=1, keepdims=True) - K.mean(axis=0, keepdims=True) + K.mean()
 
 
 def rbf_cka(X, Y, *, gamma: float | None = None) -> float:
-    """RBF-kernel CKA with a median-distance bandwidth by default."""
+    """RBF-kernel CKA with a median-distance bandwidth by default.
+
+    A space whose RBF Gram is numerically constant (identical rows, or
+    distances that vanish against the bandwidth) has no kernel variance and
+    reads 0.0, as a constant space does under linear CKA.
+    """
     A, B, _, _ = _align(X, Y)
-    Kc, Lc = _center_gram(_rbf_gram(A, gamma)), _center_gram(_rbf_gram(B, gamma))
-    denom = np.linalg.norm(Kc, ord="fro") * np.linalg.norm(Lc, ord="fro")
-    return 0.0 if denom == 0 else float((Kc * Lc).sum() / denom)
+    return _rbf_cka_from_sides(_rbf_side(A, gamma), _rbf_side(B, gamma))
+
+
+def _rbf_side(A: np.ndarray, gamma: float | None) -> tuple[np.ndarray, float]:
+    """One space's half of :func:`rbf_cka`: its centred Gram and that Gram's norm."""
+    Kc = _center_gram(_rbf_gram(A, gamma))
+    return Kc, np.linalg.norm(Kc, ord="fro")
+
+
+def _rbf_cka_from_sides(a: tuple[np.ndarray, float], b: tuple[np.ndarray, float]) -> float:
+    denom = a[1] * b[1]
+    return 0.0 if denom == 0 else float((a[0] * b[0]).sum() / denom)
 
 
 def cka(X, Y, *, kernel: Literal["linear", "rbf"] = "linear", gamma=None) -> float:
@@ -512,8 +561,20 @@ def second_order_rsa(X, Y, *, metric: str = "correlation") -> float:
     A, B, _, _ = _align(X, Y)
     if A.shape[0] < 3:
         raise SpaceError("Second-order RSA needs at least 3 rows.")
-    func = get_metric(metric).func
-    return _spearman(_offdiag(func(A, A)), _offdiag(func(B, B)))
+    return _rsa_from_sides(_rsa_side(A, metric), _rsa_side(B, metric))
+
+
+def _rsa_side(A: np.ndarray, metric: str) -> tuple[np.ndarray, float]:
+    """One space's half of :func:`second_order_rsa`: centred off-diagonal RDM ranks and their norm."""
+    r = _rank(_offdiag(get_metric(metric).func(A, A)))
+    r = r - r.mean()
+    return r, np.linalg.norm(r)
+
+
+def _rsa_from_sides(a: tuple[np.ndarray, float], b: tuple[np.ndarray, float]) -> float:
+    """:func:`_pearson` of two sides already centred by :func:`_rsa_side`."""
+    denom = a[1] * b[1]
+    return 0.0 if denom == 0 else float(a[0] @ b[0] / denom)
 
 
 # --------------------------------------------------------------------------
@@ -537,13 +598,40 @@ def knn_indices(X, *, k: int = DEFAULT_K, metric: str = "cosine") -> np.ndarray:
             "name the rows the caller holds)."
         )
     cfg = get_metric(metric)
-    sign = -1.0 if cfg.form == "similarity" else 1.0  # rank nearest first
-    D = sign * cfg.func(A, A)
+    D = cfg.func(A, A)
+    if cfg.form == "similarity":  # rank nearest first; in place, so one n x n array is live
+        np.negative(D, out=D)
     np.fill_diagonal(D, np.inf)  # never a neighbour of itself
-    # .copy(): the slice is otherwise a view pinning the full n x n argsort
-    # array — a cached graph must cost n*k, not n^2 (231 GB across 33 cached
-    # spaces at n=29,598, vs 156 MB copied).
-    return np.argsort(D, axis=1, kind="stable")[:, : min(k, n - 1)].copy()
+    # The result owns n*k memory, never a view of an n x n array: a cached graph
+    # must cost n*k, not n^2 (231 GB across 33 cached spaces at n=29,598).
+    return _nearest_first(D, min(k, n - 1))
+
+
+_KNN_CHUNK_ENTRIES = 1 << 23  # distance entries per selection block (64 MB of indices)
+
+
+def _nearest_first(D: np.ndarray, k: int) -> np.ndarray:
+    """``np.argsort(D, axis=1, kind="stable")[:, :k]``, without sorting or holding n x n indices.
+
+    Each block of rows is partitioned to its ``k`` smallest entries, which are
+    then ordered by (value, column), the order a stable sort gives ties. A row
+    where ties straddle the cut (more than ``k`` entries at or below the k-th
+    value) or a NaN distance makes the partitioned set ambiguous is sorted in
+    full, as before, so the result is the same in every case.
+    """
+    n_rows, n_cols = D.shape
+    out = np.empty((n_rows, k), dtype=np.intp)
+    step = max(1, _KNN_CHUNK_ENTRIES // max(n_cols, 1))
+    for s in range(0, n_rows, step):
+        Dc = D[s:s + step]
+        part = np.argpartition(Dc, k - 1, axis=1)[:, :k]
+        vals = np.take_along_axis(Dc, part, axis=1)
+        order = np.lexsort((part, vals), axis=1)
+        out[s:s + step] = np.take_along_axis(part, order, axis=1)
+        kth = np.take_along_axis(vals, order[:, -1:], axis=1)  # NaN when the row holds one
+        for r in np.flatnonzero((Dc <= kth).sum(axis=1) != k):
+            out[s + r] = np.argsort(Dc[r], kind="stable")[:k]
+    return out
 
 
 _OVERLAP_CHUNK = 4096  # rows per broadcast block: chunk x k x k bools (6.6 MB at k 40)

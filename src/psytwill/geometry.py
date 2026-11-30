@@ -44,6 +44,15 @@ from psytwill.compare import (
     DEFAULT_ALPHAS,
     DEFAULT_K,
     MEASURE_REGISTRY,
+    _column_center,
+    _linear_cka_feature_form,
+    _linear_cka_gram_form,
+    _linear_self_term,
+    _overlap_from_knn,
+    _rbf_cka_from_sides,
+    _rbf_side,
+    _rsa_from_sides,
+    _rsa_side,
     applicability,
     cka,
     get_measure,
@@ -132,8 +141,18 @@ def _blank_row() -> dict:
     return {c: None for c in PAIR_COLUMNS}
 
 
-def _nan_rows(X: np.ndarray) -> int:
-    return int(np.isnan(X).any(axis=1).sum())
+# Bytes of per-space measure state (RSA ranks, RBF Grams) held across a whole
+# measure. Past it, only the current source space's state is held, which still
+# halves the per-pair work and adds one space's state to the peak.
+_SIDE_CACHE_BYTES = 2 << 30
+
+
+def _side_bytes(measure: str, n: int) -> int:
+    if measure == "rsa":
+        return 8 * n * (n - 1) // 2
+    if measure == "cka_rbf":
+        return 8 * n * n
+    return 8  # cka_linear: one scalar
 
 
 def compare_spaces(
@@ -200,7 +219,8 @@ def compare_spaces(
     # Per-space kNN graphs, built once and reused across that space's 34
     # pairings. Only valid where no rows are dropped, so a space carrying NaN
     # falls back to the per-pair path rather than indexing rows that moved.
-    nan_counts = {n: _nan_rows(spaces[n].X) for n in names}
+    nan_masks = {n: np.isnan(spaces[n].X).any(axis=1) for n in names}
+    nan_counts = {n: int(nan_masks[n].sum()) for n in names}
     knn_cache: dict[str, np.ndarray] = {}
     if "neighbor_overlap" in wanted:
         for n in names:
@@ -219,12 +239,38 @@ def compare_spaces(
     total = n_asym * len(ordered) + n_sym * len(unordered)
     done = 0
 
+    # Per-space halves of the symmetric measures, built once per space rather
+    # than once per pairing; same NaN rule as the kNN graphs. Each value is
+    # computed by the same code as the per-pair function, so it is identical.
+    sides: dict[tuple[str, str], object] = {}
+
+    def side(measure: str, name: str):
+        key = (measure, name)
+        if key not in sides:
+            # C order, as the per-pair path's row copy in _align gives, so the
+            # BLAS products (and their rounding) do not depend on layout.
+            A = np.ascontiguousarray(spaces[name].X, dtype=float)
+            if measure == "rsa":
+                sides[key] = _rsa_side(A, rsa_metric)
+            elif measure == "cka_rbf":
+                sides[key] = _rbf_side(A, None)
+            else:
+                sides[key] = _linear_self_term(_column_center(A))
+        return sides[key]
+
+    n_clean = sum(1 for n in names if nan_counts[n] == 0)
     rows: list[dict] = []
     for measure in wanted:
         cfg = get_measure(measure)
         pairs = unordered if cfg.symmetric else ordered
+        sides.clear()
+        hold_all = n_clean * _side_bytes(measure, n_rows) <= _SIDE_CACHE_BYTES
         for a, b in pairs:
             X, Y = spaces[a], spaces[b]
+            if not hold_all:  # keep the source space's state only, while its pairings run
+                for key in [key for key in sides if key[1] != a]:
+                    del sides[key]
+            clean = not (nan_counts[a] or nan_counts[b])
             row = _blank_row()
             row.update(
                 source=a,
@@ -253,9 +299,17 @@ def compare_spaces(
                     alpha_min=min(res.alphas_selected) if res.alphas_selected else None,
                     alpha_max=max(res.alphas_selected) if res.alphas_selected else None,
                 )
+            elif measure == "cka_linear" and clean and not _linear_cka_gram_form(n_rows, X.dim, Y.dim):
+                A = _column_center(np.ascontiguousarray(X.X, dtype=float))
+                B = _column_center(np.ascontiguousarray(Y.X, dtype=float))
+                row.update(value=_linear_cka_feature_form(A, B, side(measure, a), side(measure, b)))
+            elif measure == "cka_rbf" and clean:
+                row.update(value=_rbf_cka_from_sides(side(measure, a), side(measure, b)))
             elif measure in ("cka_linear", "cka_rbf"):
                 kernel = "linear" if measure == "cka_linear" else "rbf"
                 row.update(value=cka(X.X, Y.X, kernel=kernel))
+            elif measure == "rsa" and clean and n_rows >= 3:
+                row.update(value=_rsa_from_sides(side(measure, a), side(measure, b)))
             elif measure == "rsa":
                 row.update(value=second_order_rsa(X.X, Y.X, metric=rsa_metric))
             elif measure == "neighbor_overlap":
@@ -282,6 +336,8 @@ def compare_spaces(
                         block_size=res.block_size,
                         k=k,
                     )
+                elif cached(a, b) is not None and cached(b, a) is not None:
+                    row.update(value=_overlap_from_knn(cached(a, b), cached(b, a)), k=k)
                 else:
                     row.update(
                         value=neighbor_overlap(X.X, Y.X, k=k, metric=knn_metric), k=k
@@ -294,9 +350,7 @@ def compare_spaces(
                 )
 
             if row["n_used"] is None:  # every measure but ridge drops jointly
-                dropped = int(
-                    (np.isnan(X.X).any(axis=1) | np.isnan(Y.X).any(axis=1)).sum()
-                )
+                dropped = int((nan_masks[a] | nan_masks[b]).sum())
                 row.update(n_used=n_rows - dropped, n_dropped=dropped)
 
             rows.append(row)
@@ -304,13 +358,14 @@ def compare_spaces(
             if progress is not None:
                 progress(done, total, f"{measure} {a} -> {b}")
 
+    prs = {n: participation_ratio(spaces[n].X) for n in names}
     manifest = pd.DataFrame(
         [
             {
                 "space": n,
                 "dim": spaces[n].dim,
                 "n": spaces[n].n,
-                "participation_ratio": participation_ratio(spaces[n].X),
+                "participation_ratio": prs[n],
                 # Contract B section 4.4: a participation ratio must name its
                 # basis. compare.participation_ratio centers columns without
                 # scaling them, so this manifest is the COVARIANCE basis -- the
@@ -320,7 +375,7 @@ def compare_spaces(
                 # 5.07 here and 90.37 there; without this field a consumer has
                 # no way to know the two were never comparable.
                 "pr_basis": "covariance",
-                "pr_fraction": participation_ratio(spaces[n].X) / spaces[n].dim,
+                "pr_fraction": prs[n] / spaces[n].dim,
                 "modality": spaces[n].modality,
                 "extractor": spaces[n].extractor,
                 "n_replicates": spaces[n].n_replicates,

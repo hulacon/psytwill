@@ -594,3 +594,285 @@ def test_infinite_values_are_refused_not_dropped_or_zeroed(which):
             split_half_reliability(X, g)
         else:
             group_bootstrap_r2(X, np.zeros_like(X), g, n_boot=20)
+
+
+# --- CKA: the O(n^2) centring and the n x n linear form ----------------------
+# Reference implementations are the earlier forms, kept here so the faster
+# ones are held to them rather than only to known values.
+
+
+def _center_gram_reference(K):
+    n = K.shape[0]
+    H = np.eye(n) - np.ones((n, n)) / n
+    return H @ K @ H
+
+
+def _rbf_cka_reference(X, Y, gamma=None):
+    from psytwill import compare
+
+    A, B, _, _ = compare._align(X, Y)
+    Kc = _center_gram_reference(compare._rbf_gram(A, gamma))
+    Lc = _center_gram_reference(compare._rbf_gram(B, gamma))
+    denom = np.linalg.norm(Kc, ord="fro") * np.linalg.norm(Lc, ord="fro")
+    return 0.0 if denom == 0 else float((Kc * Lc).sum() / denom)
+
+
+def _linear_cka_reference(X, Y):
+    from psytwill import compare
+
+    A, B, _, _ = compare._align(X, Y)
+    A, B = compare._column_center(A), compare._column_center(B)
+    cross = np.linalg.norm(B.T @ A, ord="fro") ** 2
+    denom = np.linalg.norm(A.T @ A, ord="fro") * np.linalg.norm(B.T @ B, ord="fro")
+    return 0.0 if denom == 0 else float(cross / denom)
+
+
+def _cka_fixtures():
+    rng = np.random.default_rng(11)
+    cases = []
+    for n, da, db, offset in [(3, 1, 1, 0.0), (3, 5, 2, 0.0), (40, 3, 7, 100.0), (60, 200, 150, 0.0),
+                              (25, 400, 3, 1e3), (300, 20, 20, 1e-3), (120, 128, 512, 10.0)]:
+        X = rng.standard_normal((n, da)) * rng.uniform(0.1, 10, da) + offset
+        Y = rng.standard_normal((n, db)) + offset
+        m = min(da, db)
+        Y[:, :m] += 0.5 * X[:, :m]
+        cases.append((X, Y))
+    X, Y = cases[3]
+    X, Y = X.copy(), Y.copy()
+    X[4, 0] = np.nan  # a NaN row, dropped jointly
+    Y[9, 3] = np.nan
+    cases.append((X, Y))
+    return cases
+
+
+@pytest.mark.parametrize("case", range(len(_cka_fixtures())))
+def test_rbf_cka_matches_the_projection_centring(case):
+    X, Y = _cka_fixtures()[case]
+    for gamma in (None, 0.05):
+        assert rbf_cka(X, Y, gamma=gamma) == pytest.approx(_rbf_cka_reference(X, Y, gamma), rel=1e-12, abs=0)
+
+
+def test_cka_of_a_constant_space_is_zero():
+    """A space whose RBF Gram is numerically constant reads exactly 0.0 under RBF CKA.
+
+    That covers identical rows, and also distances that vanish against the
+    bandwidth: the median-bandwidth Gram then rounds to all ones. An all-equal
+    Gram centres to exactly zero by means; the two-product centring left a
+    ~1e-16 residue there, and CKA normalised that residue into an arbitrary
+    value. The denominator is now exactly 0 and the read is 0.0, the convention
+    linear CKA already followed. This is an accepted output change.
+    """
+    rng = np.random.default_rng(2)
+    X, Y = np.ones((10, 30)), rng.standard_normal((10, 40))
+    assert rbf_cka(X, Y) == 0.0 and rbf_cka(Y, X) == 0.0
+    assert linear_cka(X, Y) == 0.0 == _linear_cka_reference(X, Y)
+    # near-constant: every row equal to Y[0] except row 0, shifted by 1e-9
+    Z = np.tile(Y[0], (10, 1))
+    Z[0] += 1e-9
+    assert rbf_cka(Z, Y) == 0.0 and rbf_cka(Y, Z) == 0.0
+
+
+def test_center_gram_matches_the_projection_form():
+    from psytwill.compare import _center_gram
+
+    rng = np.random.default_rng(3)
+    for n in (1, 2, 5, 80):
+        K = rng.standard_normal((n, n))
+        K = K @ K.T + 50.0
+        np.testing.assert_allclose(_center_gram(K), _center_gram_reference(K), rtol=1e-12, atol=1e-12 * np.abs(K).max())
+
+
+@pytest.mark.parametrize("case", range(len(_cka_fixtures())))
+def test_linear_cka_matches_the_feature_space_form(case):
+    X, Y = _cka_fixtures()[case]
+    assert linear_cka(X, Y) == pytest.approx(_linear_cka_reference(X, Y), rel=1e-12, abs=0)
+    assert linear_cka(Y, X) == pytest.approx(_linear_cka_reference(Y, X), rel=1e-12, abs=0)
+
+
+def test_linear_cka_orthogonal_spaces_read_zero_in_both_forms():
+    """Exactly unrelated spaces: both forms are rounding noise around 0, nothing more."""
+    rng = np.random.default_rng(5)
+    Q, _ = np.linalg.qr(rng.standard_normal((50, 50)) - 0.0)
+    Q = Q - Q.mean(axis=0)  # centred columns, still near-orthogonal subspaces
+    X = Q[:, :10] @ rng.standard_normal((10, 300))
+    Y = Q[:, 20:30] @ rng.standard_normal((10, 300))
+    assert abs(linear_cka(X, Y) - _linear_cka_reference(X, Y)) < 1e-12
+
+
+def _second_order_rsa_reference(X, Y, metric):
+    """Spearman of the two off-diagonal RDMs, through the per-pair helpers."""
+    from psytwill import compare
+    from psytwill.metrics import get_metric
+
+    A, B, _, _ = compare._align(X, Y)
+    func = get_metric(metric).func
+    a, b = compare._rank(compare._offdiag(func(A, A))), compare._rank(compare._offdiag(func(B, B)))
+    a, b = a - a.mean(), b - b.mean()
+    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    return 0.0 if denom == 0 else float(a @ b / denom)
+
+
+@pytest.mark.parametrize("metric", ["correlation", "cosine", "euclidean", "spearman"])
+def test_second_order_rsa_matches_the_spearman_form(metric):
+    """Split into per-space sides, RSA is the same float as before, ties and constants included."""
+    rng = np.random.default_rng(13)
+    cases = list(_cka_fixtures())
+    cases.append((rng.integers(0, 3, (30, 2)).astype(float), rng.standard_normal((30, 4))))  # tied ranks
+    cases.append((np.ones((12, 3)), rng.standard_normal((12, 5))))  # constant RDM side
+    for X, Y in cases:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            got, want = second_order_rsa(X, Y, metric=metric), _second_order_rsa_reference(X, Y, metric)
+        assert got == want or (np.isnan(got) and np.isnan(want))
+
+
+# --- kNN selection: partition, then the stable sort's tie order ---------------
+
+
+def _knn_reference(X, k, metric):
+    from psytwill import compare
+    from psytwill.metrics import get_metric
+
+    A = compare._as_2d(X, "X")
+    n = A.shape[0]
+    cfg = get_metric(metric)
+    sign = -1.0 if cfg.form == "similarity" else 1.0
+    D = sign * cfg.func(A, A)
+    np.fill_diagonal(D, np.inf)
+    return np.argsort(D, axis=1, kind="stable")[:, : min(k, n - 1)].copy()
+
+
+def _knn_fixtures():
+    rng = np.random.default_rng(7)
+    dup = rng.standard_normal((40, 3))
+    dup[rng.integers(0, 40, 20)] = dup[0]  # exact duplicate rows: tied distances
+    zeros = rng.standard_normal((30, 4))
+    zeros[::3] = 0.0  # zero-norm rows: cosine 0 against everything
+    inf = rng.standard_normal((25, 3))
+    inf[6, 1] = np.inf  # NaN distances, which a stable sort puts last
+    return [
+        rng.standard_normal((3, 2)),
+        rng.integers(0, 3, (60, 2)).astype(float),  # a coarse grid: ties everywhere
+        rng.integers(0, 2, (50, 1)).astype(float),  # one column, two values
+        dup,
+        zeros,
+        inf,
+        rng.standard_normal((200, 16)),
+    ]
+
+
+@pytest.mark.parametrize("case", range(len(_knn_fixtures())))
+@pytest.mark.parametrize("metric", ["cosine", "correlation", "spearman", "euclidean"])
+@pytest.mark.parametrize("chunk", [1, 7, 1 << 23])
+def test_knn_indices_matches_the_stable_argsort(case, metric, chunk, monkeypatch):
+    """Same neighbours, same tie order, same dtype as a full stable argsort, for any block size."""
+    from psytwill import compare
+
+    monkeypatch.setattr(compare, "_KNN_CHUNK_ENTRIES", chunk)
+    X = _knn_fixtures()[case]
+    n = X.shape[0]
+    with np.errstate(invalid="ignore"):
+        for k in (1, 2, 5, n - 1, n + 4):
+            got, want = knn_indices(X, k=k, metric=metric), _knn_reference(X, k, metric)
+            assert got.dtype == want.dtype and got.shape == want.shape
+            np.testing.assert_array_equal(got, want)
+
+
+def test_knn_indices_takes_the_lowest_index_among_tied_neighbours():
+    # row 0 sits at distance 1 from rows 1..4 alike; a stable sort lists them in index order
+    X = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [5.0, 5.0]])
+    assert knn_indices(X, k=2, metric="euclidean")[0].tolist() == [1, 2]
+    assert knn_indices(X, k=4, metric="euclidean")[0].tolist() == [1, 2, 3, 4]
+
+
+# --- split-half reliability: one grouping pass, centring per split ------------
+
+
+def _split_half_reference(X, groups, *, n_splits=50, random_state=0):
+    """The earlier per-label scan and per-dimension _pearson, for equivalence."""
+    import pandas as pd
+
+    from psytwill import compare
+
+    A = compare._as_2d(X, "X")
+    g = np.asarray(groups)
+    finite = ~np.isnan(A).any(axis=1)
+    A, g = A[finite], g[finite]
+    order = {lab: i for i, lab in enumerate(pd.unique(g))}
+    members = {lab: np.flatnonzero(g == lab) for lab in order}
+    singletons = [lab for lab, idx in members.items() if len(idx) < 2]
+    usable = [lab for lab in order if len(members[lab]) >= 2]
+    rng = np.random.RandomState(random_state)
+    per_split = []
+    for _ in range(n_splits):
+        left = np.empty((len(usable), A.shape[1]))
+        right = np.empty_like(left)
+        for row, lab in enumerate(usable):
+            idx = members[lab].copy()
+            rng.shuffle(idx)
+            half = len(idx) // 2
+            left[row] = A[idx[:half]].mean(axis=0)
+            right[row] = A[idx[half:]].mean(axis=0)
+        rs = [compare._pearson(left[:, d], right[:, d]) for d in range(A.shape[1])]
+        per_split.append(float(np.mean(rs)))
+    return per_split, len(usable), len(singletons)
+
+
+def _reliability_fixtures():
+    import pandas as pd
+
+    rng = np.random.default_rng(13)
+    out = []
+    # shuffled integer labels, uneven replicate counts, singletons
+    g = np.concatenate([np.repeat(np.arange(30), rng.integers(1, 7, 30)), [99, 98]])
+    rng.shuffle(g)
+    X = rng.standard_normal((len(g), 6)) + 0.3 * (g[:, None] % 5)
+    out.append((X, g))
+    # string labels in an object array, first-appearance order differing from sorted
+    gs = np.array([f"stim-{v:02d}" for v in g], dtype=object)
+    out.append((X, gs))
+    # a NaN replicate row, a constant dimension (Pearson 0), one dimension
+    X2 = X.copy()
+    X2[3, 2] = np.nan
+    X2[:, 4] = 7.0
+    out.append((X2, g))
+    out.append((X[:, :1], g))
+    # a float label column with a NaN label: never equal to itself, so its rows are a singleton
+    gf = g.astype(float)
+    gf[gf == g[0]] = np.nan
+    out.append((X, gf))
+    # None as a label (equal to itself under ==) and a mixed-type object column
+    go = g.astype(object)
+    go[go == g[1]] = None
+    out.append((X, go))
+    gm = np.array([v if v % 2 else str(v) for v in g], dtype=object)
+    out.append((X, gm))
+    # from pandas: a categorical and an Int64 column, as callers pass them
+    out.append((X, pd.Categorical(gs)))
+    out.append((X, pd.array(g, dtype="Int64")))
+    # many replicates per group (pairwise-summed half means), wide space
+    gw = np.repeat(np.arange(8), 40)
+    out.append((rng.standard_normal((320, 40)) + rng.standard_normal((8, 40)).repeat(40, axis=0), gw))
+    return out
+
+
+@pytest.mark.parametrize("case", range(len(_reliability_fixtures())))
+def test_split_half_reliability_matches_the_label_scan(case):
+    from psytwill.compare import split_half_reliability
+
+    X, g = _reliability_fixtures()[case]
+    for seed in (0, 5):
+        res = split_half_reliability(X, g, n_splits=7, random_state=seed)
+        per_split, n_groups, n_singleton = _split_half_reference(X, g, n_splits=7, random_state=seed)
+        assert res.per_split == per_split  # bit-identical: same RNG draws, same reductions
+        assert (res.n_groups, res.n_singleton, res.n_splits) == (n_groups, n_singleton, 7)
+
+
+def test_split_half_reliability_refuses_a_pandas_na_label_as_before(rng):
+    """Pinned for equivalence with the label scan, not as a designed refusal."""
+    import pandas as pd
+
+    from psytwill.compare import split_half_reliability
+
+    g = np.array(["a", "a", "b", "b", "c", "c", pd.NA, pd.NA], dtype=object)
+    with pytest.raises(TypeError, match="ambiguous"):
+        split_half_reliability(rng.randn(8, 3), g, n_splits=2)
