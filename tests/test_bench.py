@@ -2059,3 +2059,121 @@ def test_write_reconstruction_table_equals_the_previous_build(tmp_path, case):
     _write_reconstruction_list_reference(lm, apply, name="r_m", member=member, key=key, out=old)
     pd.testing.assert_frame_equal(pd.read_parquet(new), pd.read_parquet(old))
     assert new.read_bytes() == old.read_bytes()  # the same file, byte for byte
+
+
+def _load_concat_per_member_reference(features, models, *, key=("stimulus_id",), window=None, drop_ids=frozenset()):
+    """The previous load_concat: every member loaded on its own (one scan and one read per member)."""
+    from psytwill.bench.core import _without, load_model
+
+    parts = {m: load_model(features, m, key=key, window=window) for m in models}
+    if drop_ids:
+        parts = {m: _without(p, set(drop_ids)) for m, p in parts.items()}
+    common = set.intersection(*(set(p.labels) for p in parts.values()))
+    if not common:
+        raise BenchError(f"models {list(models)} share no row label")
+    labels = sorted(common)
+    blocks, names, info = [], [], {"members": list(models), "n_rows": len(labels), "rows_lost": {},
+                                   "nan_columns_dropped": {}, "constant_columns_dropped": {}}
+    for m, p in parts.items():
+        pos = {lab: i for i, lab in enumerate(p.labels)}
+        X = p.X[[pos[lab] for lab in labels]]
+        info["rows_lost"][m] = len(p.labels) - len(labels)
+        nan_col = np.isnan(X).any(axis=0)
+        sd = np.nanstd(X, axis=0)
+        const = ~nan_col & (sd == 0)
+        keep = ~nan_col & ~const
+        info["nan_columns_dropped"][m] = int(nan_col.sum())
+        info["constant_columns_dropped"][m] = int(const.sum())
+        if not keep.any():
+            raise BenchError(f"member {m!r} keeps no column on these rows (all NaN or constant)")
+        Xk = X[:, keep]
+        blocks.append((Xk - Xk.mean(0)) / Xk.std(0))
+        names += [f"{m}:{f}" for f, k in zip(p.features, keep) if k]
+    sm = SpaceMatrix(name="+".join(models), labels=labels, X=np.hstack(blocks), features=names)
+    info["n_columns"] = sm.dim
+    return sm, info
+
+
+def _load_concat_tables(tmp_path):
+    """Three tables: members split across them, one member in two tables, nulls, a constant, a string model."""
+    rng = np.random.default_rng(77)
+    ids = [f"s{i:02d}" for i in range(24)]
+
+    def long(name, labels, X):
+        return _long(_sm(name, labels, X), "v").drop(columns="chunk_idx")
+
+    Xb = rng.normal(size=(22, 3))
+    Xb[4, 1] = np.nan
+    Xc = rng.normal(size=(24, 2))
+    Xc[:, 0] = 5.0  # constant
+    t0 = pd.concat([long("a", ids, rng.normal(size=(24, 3)) * 50), long("b", ids[:22], Xb),
+                    long("d", ids[:12], rng.normal(size=(12, 4)))])
+    t1 = pd.concat([long("c", ids, Xc), long("d", ids[12:], rng.normal(size=(12, 4)))])
+    words = long("w", ids, np.zeros((24, 1)))
+    words["value"], words["value_str"] = np.nan, pd.array(["x"] * len(words), dtype="string")
+    t2 = pd.concat([long("e", ids[::-1], rng.normal(size=(24, 2))), words])
+    t2 = t2.astype({"model": "category", "feature": "category", "stimulus_id": "category"})  # dictionary-encoded
+    paths = []
+    for i, t in enumerate((t0, t1, t2)):
+        paths.append(tmp_path / f"t{i}_features.parquet")
+        t.to_parquet(paths[-1])
+    return paths
+
+
+@pytest.mark.parametrize("members,drop", [(["a", "b", "c", "d", "e"], frozenset()), (["e", "a"], frozenset()),
+                                          (("d", "b"), {"s03", "s15"}), (["c"], frozenset()),
+                                          (["a", "a", "b"], frozenset())])
+def test_load_concat_reads_each_table_once_and_equals_per_member_loads(tmp_path, monkeypatch, members, drop):
+    pytest.importorskip("pyarrow")
+    import psytwill.bench.core as core
+
+    paths = _load_concat_tables(tmp_path)
+    calls = []
+    real = core.load_spaces
+    monkeypatch.setattr(core, "load_spaces", lambda path, **kw: calls.append(path) or real(path, **kw))
+    sm, info = load_concat(paths, members, drop_ids=drop)
+    assert len(calls) == len(set(calls))  # each table read at most once
+    monkeypatch.setattr(core, "load_spaces", real)
+    ref, ref_info = _load_concat_per_member_reference(paths, members, drop_ids=drop)
+    assert info == ref_info
+    assert (sm.name, sm.labels, sm.features) == (ref.name, ref.labels, ref.features)
+    np.testing.assert_array_equal(sm.X, ref.X)
+
+
+@pytest.mark.parametrize("members", [["a", "w"], ["a", "nope"], ["b", "x_only"]])
+def test_load_concat_reads_each_table_once_and_refuses_what_per_member_loads_refused(tmp_path, members):
+    pytest.importorskip("pyarrow")
+    paths = _load_concat_tables(tmp_path)
+    if "x_only" in members:  # the same rows in two tables
+        dup = pd.read_parquet(paths[0])
+        dup[dup["model"] == "b"].assign(model="x_only").to_parquet(paths[1].with_name("u_features.parquet"))
+        dup[dup["model"] == "b"].assign(model="x_only").to_parquet(paths[1].with_name("v_features.parquet"))
+        paths = [*paths, paths[1].with_name("u_features.parquet"), paths[1].with_name("v_features.parquet")]
+    with pytest.raises(BenchError) as new:
+        load_concat(paths, members)
+    with pytest.raises(BenchError) as old:
+        _load_concat_per_member_reference(paths, members)
+    assert str(new.value) == str(old.value)
+
+
+def test_load_concat_reads_each_table_once_on_a_binned_time_grid(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(78)
+    labels = [f"film{f}|{t * 0.25:.2f}" for f in range(3) for t in range(16)]
+    paths = []
+    for i, names in enumerate((["a", "b"], ["c"])):
+        rows = []
+        for name in names:
+            X = rng.normal(size=(len(labels), 2))
+            for lab, x in zip(labels, X):
+                sid, t = lab.split("|")
+                rows += [(sid, float(t), name, f"{name}_{j}", float(v)) for j, v in enumerate(x)]
+        df = pd.DataFrame(rows, columns=["stimulus_id", "time", "model", "feature", "value"])
+        df["value_str"] = pd.Series(pd.NA, index=df.index, dtype="string")
+        paths.append(tmp_path / f"g{i}_features.parquet")
+        df.to_parquet(paths[-1])
+    kw = dict(key=("stimulus_id", "time"), window=0.5)
+    sm, info = load_concat(paths, ["c", "a", "b"], **kw)
+    ref, ref_info = _load_concat_per_member_reference(paths, ["c", "a", "b"], **kw)
+    assert info == ref_info and sm.labels == ref.labels and sm.features == ref.features
+    np.testing.assert_array_equal(sm.X, ref.X)

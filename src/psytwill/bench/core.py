@@ -42,11 +42,22 @@ def load_model(
     duplicate key means the same stimulus was extracted twice, and silently
     pooling it would weight that stimulus double in every score.
     """
-    parts = []
-    for path in features:
+    def read(i, path):
         if model not in distinct_values(path, "model"):
+            return None
+        return load_spaces(path, key=tuple(key), models=[model], window=window, stimulus_ids=stimulus_ids)
+
+    return _stack_model(features, model, read)
+
+
+def _stack_model(features: Sequence[str | Path], model: str, read) -> SpaceMatrix:
+    """:func:`load_model`'s stacking and refusals over ``read(i, path)``: the table's spaces, or None
+    when the model is not in it."""
+    parts = []
+    for i, path in enumerate(features):
+        got = read(i, path)
+        if got is None:
             continue
-        got = load_spaces(path, key=tuple(key), models=[model], window=window, stimulus_ids=stimulus_ids)
         if model not in got:
             raise BenchError(f"model {model!r} in {path} loaded as nothing (string-valued or empty?)")
         parts.append(got[model])
@@ -84,7 +95,25 @@ def load_concat(
     Rows whose stimulus is in ``drop_ids`` are left out first, so an item the
     caller drops never decides a column's screening or scale.
     """
-    parts = {m: load_model(features, m, key=key, window=window) for m in models}
+    # each table is scanned for its models and read once for all the members it holds, not once per
+    # member; tables are read in the order a per-member load would first reach them
+    present: dict[int, set[str]] = {}
+    tables: dict[int, dict[str, SpaceMatrix]] = {}
+
+    def reader(m):
+        def read(i, path):
+            if i not in present:
+                present[i] = distinct_values(path, "model")
+            if m not in present[i]:
+                return None
+            if i not in tables:
+                tables[i] = load_spaces(path, key=tuple(key), models=[x for x in models if x in present[i]],
+                                        window=window)
+            return tables[i]
+        return read
+
+    parts = {m: _stack_model(features, m, reader(m)) for m in models}
+    del tables  # a member stacked from several tables holds its own copy
     if drop_ids:
         parts = {m: _without(p, set(drop_ids)) for m, p in parts.items()}
     common = set.intersection(*(set(p.labels) for p in parts.values()))
