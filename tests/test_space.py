@@ -1910,3 +1910,16 @@ def test_ridge_criterion_with_cached_member_graphs_equals_rebuilding_them(monkey
     assert _same_rows(got.curve, want.curve)
     assert _same_rows(got.manifest, {**want.manifest, "fitted_at": got.manifest["fitted_at"]})
     assert got.k == want.k
+
+
+def test_check_member_with_a_knn_cache_refuses_in_the_same_order_as_without():
+    # the cached member graph is built before the null runs, so the null's own argument check
+    # must still come first: a call failing both the n_perm and the k_nn check names n_perm either way
+    rng = np.random.default_rng(0)
+    S, Y = rng.normal(size=(40, 3)), rng.normal(size=(40, 4))
+    msgs = []
+    for cache in (None, {}):
+        with pytest.raises(SpaceError) as e:
+            check_member(S, Y, member="m", k=3, fold=0, n_perm=0, k_nn=0, knn_cache=cache)
+        msgs.append(str(e.value))
+    assert msgs[0] == msgs[1] and "n_perm" in msgs[0]

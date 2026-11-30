@@ -56,6 +56,7 @@ from psytwill.compare import (
     DEFAULT_ALPHAS,
     DEFAULT_K,
     _align,
+    _check_n_perm,
     knn_indices,
     neighbor_overlap_null,
     ridge_predictivity,
@@ -1290,7 +1291,10 @@ def check_member(scores: np.ndarray, space_X: np.ndarray, *, member: str, k: int
     n = scores.shape[0]
     sub, sampling = eval_subsample(n, eval_n, block_size, np.random.default_rng(random_state + fold))
     rr = ridge_predictivity(scores, space_X, groups=groups, alphas=alphas, random_state=random_state)
-    knn_y = None if knn_cache is None else _cached_knn(knn_cache, scores[sub], space_X[sub], k_nn, metric)
+    knn_y = None
+    if knn_cache is not None:
+        _check_n_perm(n_perm)  # the null's own first check, before the cached graph is built
+        knn_y = _cached_knn(knn_cache, scores[sub], space_X[sub], k_nn, metric)
     nr = neighbor_overlap_null(scores[sub], space_X[sub], k=k_nn, n_perm=n_perm,
                                metric=metric, block_size=block_size, random_state=random_state,
                                knn_y=knn_y)
