@@ -417,3 +417,31 @@ def test_cv_cca_refusals_are_unchanged(rng):
     with pytest.raises(SpaceError, match="single group"):
         cv_cca(Xa, Xb, groups=np.zeros(60), n_perm=0)
 
+
+def test_decompose_spaces_matches_per_target_reference():
+    """One source against targets with their own NaN rows: the cached source whiteners change nothing."""
+    rng = np.random.RandomState(11)
+    n = 200
+    z = rng.randn(n, 2)
+    labels = [f"row_{i}" for i in range(n)]
+
+    def space(name, d, nan_rows=()):
+        X = np.hstack([z, rng.randn(n, d - 2)]) @ rng.randn(d, d) + 0.3 * rng.randn(n, d)
+        X[list(nan_rows)] = np.nan
+        return SpaceMatrix(name=name, labels=labels, X=X, features=[f"{name}_{j:03d}" for j in range(d)])
+
+    spaces = {"src": space("src", 8, nan_rows=[0]), "t1": space("t1", 6), "t2": space("t2", 5),
+              "t3": space("t3", 7, nan_rows=[10, 11]), "t4": space("t4", 4)}
+    groups = np.repeat(np.arange(10), 20)
+    out = decompose_spaces(spaces, "src", groups=groups, n_perm=99, rank_cap=6)
+    for tgt in ("t1", "t2", "t3", "t4"):
+        ref, _, _ = _ref_cv_cca(spaces["src"].X, spaces[tgt].X, groups=groups, n_perm=99, rank_cap=6)
+        comp = out.components[out.components["target"] == tgt]
+        np.testing.assert_array_equal(comp["r_train"], ref["r_train"])
+        np.testing.assert_array_equal(comp["r_cv"], ref["r_cv"])
+        np.testing.assert_allclose(comp["null_q"], ref["null_q"], rtol=1e-12, atol=0)
+        np.testing.assert_array_equal(comp["p_value"], ref["p_values"])
+        summ = out.summary[out.summary["target"] == tgt].iloc[0]
+        assert summ["shared_dims"] == ref["shared_dims"]
+        assert summ["n_used"] == ref["n_used"] and summ["n_dropped"] == ref["n_dropped"]
+    assert list(out.summary["target"]) == ["t1", "t2", "t3", "t4"]

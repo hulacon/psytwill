@@ -150,9 +150,13 @@ class CcaMap:
         return self.wb.transform(Y) @ self.Vt[:k].T
 
 
-def fit_cca(A: np.ndarray, B: np.ndarray, rank_cap: int) -> CcaMap:
-    """Whiten each side (PCA to ``rank_cap``) and SVD the cross-covariance."""
-    wa = _fit_whitener(A, rank_cap)
+def fit_cca(A: np.ndarray, B: np.ndarray, rank_cap: int, *, wa: _Whitener | None = None) -> CcaMap:
+    """Whiten each side (PCA to ``rank_cap``) and SVD the cross-covariance.
+
+    ``wa`` is side a's whitener when the caller already fitted it on these
+    rows of ``A`` at this ``rank_cap`` (one source read against several targets).
+    """
+    wa = _fit_whitener(A, rank_cap) if wa is None else wa
     wb = _fit_whitener(B, rank_cap)
     Za, Zb = wa.transform(A), wb.transform(B)
     U, s, Vt = thin_svd(Za.T @ Zb / len(A))
@@ -282,6 +286,19 @@ def cv_cca(
     permutation p is at most ``prefix_alpha``, and an ``n_perm`` whose smallest
     p, 1/(n_perm+1), is above ``prefix_alpha`` is refused.
     """
+    return _cv_cca(X, Y, groups=groups, n_splits=n_splits, rank_cap=rank_cap, n_perm=n_perm,
+                   block_size=block_size, prefix_alpha=prefix_alpha, random_state=random_state)[0]
+
+
+def _cv_cca(X, Y, *, groups, n_splits, rank_cap, n_perm, block_size, prefix_alpha, random_state,
+            wa_cache: dict | None = None) -> tuple[CvCcaResult, list[CcaMap]]:
+    """:func:`cv_cca`, also returning each training fold's map (in fold order).
+
+    ``wa_cache`` keeps side a's fold whiteners between calls that share ``X``
+    and ``groups`` (one source against several targets): keyed on the rows
+    that survive NaN removal and the fold settings, so a target with other
+    NaN rows gets its own.
+    """
     if n_perm:
         check_perm_floor(n_perm, prefix_alpha)
     A, B, g, n_dropped = _align(X, Y, groups)
@@ -291,17 +308,28 @@ def cv_cca(
 
     splits = cv_splits(n, g, n_splits, random_state)
     n_splits_used = len(splits)
+    wa_folds = None
+    if wa_cache is not None:
+        # the rows _align kept: those with no NaN on either side
+        Xa, Yb = np.asarray(X, dtype=float), np.asarray(Y, dtype=float)
+        kept = ~(np.isnan(Xa.reshape(len(Xa), -1)).any(axis=1) | np.isnan(Yb.reshape(len(Yb), -1)).any(axis=1))
+        key = (np.flatnonzero(kept).tobytes(), n_splits, rank_cap, random_state)
+        wa_folds = wa_cache.get(key)
 
     # Fit per fold; the component count is the smallest rank any fold reaches,
     # so every averaged component exists in every fold.
     per_fold: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    fits: list[CcaMap] = []
     ranks_x: list[int] = []
     ranks_y: list[int] = []
-    for train, test in splits:
-        cm = fit_cca(A[train], B[train], rank_cap)
+    for i, (train, test) in enumerate(splits):
+        cm = fit_cca(A[train], B[train], rank_cap, wa=None if wa_folds is None else wa_folds[i])
+        fits.append(cm)
         per_fold.append((np.clip(cm.r, 0.0, 1.0), cm.transform_a(A[test]), cm.transform_b(B[test])))
         ranks_x.append(cm.wa.rank)
         ranks_y.append(cm.wb.rank)
+    if wa_cache is not None and wa_folds is None:
+        wa_cache[key] = [cm.wa for cm in fits]
 
     C = min(min(len(s), Pa.shape[1], Pb.shape[1]) for s, Pa, Pb in per_fold)
     r_train = np.mean([s[:C] for s, _, _ in per_fold], axis=0)
@@ -345,7 +373,7 @@ def cv_cca(
         n_perm=n_perm,
         block_size=block_size,
         prefix_alpha=prefix_alpha,
-    )
+    ), fits
 
 
 # --------------------------------------------------------------------------
@@ -398,8 +426,9 @@ def decompose_spaces(
 
     comp_rows: list[dict] = []
     summ_rows: list[dict] = []
+    source_whiteners: dict = {}  # the source's fold whiteners, shared by targets with the same rows
     for i, tgt in enumerate(targets):
-        res = cv_cca(
+        res, _ = _cv_cca(
             spaces[source].X,
             spaces[tgt].X,
             groups=groups,
@@ -409,6 +438,7 @@ def decompose_spaces(
             block_size=block_size,
             prefix_alpha=prefix_alpha,
             random_state=random_state,
+            wa_cache=source_whiteners,
         )
         for c in range(res.n_components):
             comp_rows.append(
