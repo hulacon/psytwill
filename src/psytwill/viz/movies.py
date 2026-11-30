@@ -280,10 +280,12 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
             # the chunk/word rebase comes from the lanes' rows, so tokens
             # this model drops (OOV) cannot move it
             keys = _film_keys(path, slug_media, ["chunk_idx", "word_idx"])
+        # one grouping pass, not a full-table comparison per film
+        rows = _film_rows(df)
         for slug, media in slug_media.items():
-            sub = df[df["stimulus_id"] == slug]
-            if sub.empty:
+            if slug not in rows:
                 continue
+            sub = df.iloc[rows[slug]]
             if word_grain:
                 entry = _project_words(sub, modality, model, media,
                                        keys.get(slug))
@@ -294,6 +296,19 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
                 print(f"{slug}: {modality}/{model} trajectory "
                       f"({len(entry['xy'])} points)")
         del df
+    return out
+
+
+def _film_rows(df: pd.DataFrame) -> dict[str, slice | np.ndarray]:
+    """Row positions per ``stimulus_id``, in table order, for ``df.iloc`` —
+    the rows of ``df[df["stimulus_id"] == slug]`` from one grouping pass,
+    not a full-table comparison per film. A film whose rows are contiguous
+    gets a slice (no take, whose cost on a chunked string column grows with
+    the table, not the film). Films with no row (and missing ids) are
+    absent."""
+    out: dict[str, slice | np.ndarray] = {}
+    for slug, pos in df.groupby("stimulus_id", sort=False, observed=True).indices.items():
+        out[slug] = slice(pos[0], pos[-1] + 1) if pos[-1] - pos[0] + 1 == len(pos) else pos
     return out
 
 

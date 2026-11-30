@@ -18,6 +18,7 @@ import html
 import json
 import re
 import warnings
+from collections.abc import Callable
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path, PurePosixPath
@@ -53,6 +54,19 @@ def render_page(template: str, index: list[dict], media_root: str,
             "__PSYTWILL_VERSION__": html.escape(version)}
     return re.sub("|".join(map(re.escape, subs)), lambda m: subs[m.group(0)],
                   template)
+
+
+def _film_tables(tables: dict) -> Callable[[str], dict]:
+    """``slug -> {stem: that film's rows}`` over the viewer tables, from one
+    grouping pass per table: :func:`movies.film_payload`'s own per-film
+    filter then scans one film's rows, not every film's, per film."""
+    rows = {stem: movies_mod._film_rows(df)
+            for stem, df in tables.items() if not df.empty}
+
+    def film(slug: str) -> dict:
+        return {stem: tables[stem].iloc[pos[slug]]
+                for stem, pos in rows.items() if slug in pos}
+    return film
 
 
 def build_movies_bundle(features_dir: Path, films_dir: Path,
@@ -108,8 +122,9 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     index: list[dict] = []
+    film_tables = _film_tables(tables)
     for slug, media in slug_media.items():
-        payload = movies_mod.film_payload(slug, tables, films_dir,
+        payload = movies_mod.film_payload(slug, film_tables(slug), films_dir,
                                           registry_rows.get(slug),
                                           media=media,
                                           projections=proj_by_slug.get(slug))

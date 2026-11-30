@@ -928,3 +928,131 @@ def test_drag_keeps_panning_when_the_pointer_leaves_the_canvas(tmp_path):
         return state.view;
     """, films={"film-a": _js_payload(duration=10.0)})
     assert out[0] > 2 and abs((out[1] - out[0]) - 4) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# per-film row selection: one grouping pass equals a per-film mask
+# ---------------------------------------------------------------------------
+
+def _film_row_frames():
+    """Frames whose ``stimulus_id`` is str / object-with-missing /
+    categorical (unused category), laid out film-contiguous, interleaved,
+    single-row and empty, on a non-default (duplicated) index."""
+    ids = ["film-b", "film-a", "film-b", "film-c", "film-a", "film-a", "film-b"]
+    base = pd.DataFrame({"stimulus_id": ids, "time": [0.5, 0.0, 1.0, 0.0, 0.5, 1.0, 1.5],
+                         "value": [1.0, float("nan"), 3.0, 4.0, 5.0, 6.0, 7.0],
+                         "chunk_idx": pd.array([1, None, 2, 3, 4, 5, 6], dtype="Int64")},
+                        index=[7, 3, 3, 0, 9, 1, 2])
+    contiguous = base.sort_values("stimulus_id", kind="stable")
+    with_missing = base.astype({"stimulus_id": object})
+    with_missing.iloc[2, 0] = None
+    cat = base.astype({"stimulus_id": pd.CategoricalDtype(
+        ["film-a", "film-b", "film-c", "film-z"])})
+    return {"interleaved": base, "contiguous": contiguous, "missing": with_missing,
+            "categorical": cat, "single": base.iloc[[3]], "empty": base.iloc[0:0]}
+
+
+@pytest.mark.parametrize("name", list(_film_row_frames()))
+def test_film_rows_select_exactly_the_per_film_mask(name):
+    df = _film_row_frames()[name]
+    rows = M._film_rows(df)
+    present = set(df["stimulus_id"].dropna().unique())
+    assert set(rows) == present
+    for slug in ("film-a", "film-b", "film-c", "film-z"):
+        ref = df[df["stimulus_id"] == slug]
+        if ref.empty:
+            assert slug not in rows
+            continue
+        pd.testing.assert_frame_equal(df.iloc[rows[slug]], ref)
+    if name == "contiguous":
+        assert all(isinstance(r, slice) for r in rows.values())
+    if name == "interleaved":   # film-a sits at positions 1, 4, 5
+        assert not isinstance(rows["film-a"], slice)
+
+
+def _compute_projections_reference(features_dir, spec, slug_media):
+    """The per-film-mask loop of compute_projections as it was before the
+    one-pass grouping (kept verbatim apart from the helpers it calls)."""
+    import pyarrow.parquet as pq
+
+    out = {slug: [] for slug in slug_media}
+    for modality, model in spec.items():
+        stem = M.PROJECTION_STEMS[modality]
+        path = features_dir / f"{stem}_features.parquet"
+        if not path.exists():
+            continue
+        names = pq.read_table(path, columns=["feature"])["feature"].unique().to_pylist()
+        dims = sorted(n for n in names if re.fullmatch(re.escape(model) + r"_\d{3,4}", n))
+        if not dims:
+            continue
+        word_grain = stem == "movies_transcript_words"
+        cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
+        df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
+                                                          ("model", "==", model)])
+        if df.empty:
+            continue
+        if word_grain:
+            keys = M._film_keys(path, slug_media, ["chunk_idx", "word_idx"])
+        for slug, media in slug_media.items():
+            sub = df[df["stimulus_id"] == slug]
+            if sub.empty:
+                continue
+            if word_grain:
+                entry = M._project_words(sub, modality, model, media, keys.get(slug))
+            else:
+                entry = M._project_times(sub, modality, model)
+            if entry is not None:
+                out[slug].append(entry)
+    return out
+
+
+def _interleave_films(features_dir):
+    """Rewrite every table with rows ordered by feature, then time, so no
+    film's rows are contiguous, and add rows of a film with no directory."""
+    for path in features_dir.glob("movies_*_features.parquet"):
+        df = pd.read_parquet(path)
+        ghost = df[df["stimulus_id"] == "film-a"].assign(stimulus_id="film-ghost")
+        df = pd.concat([df, ghost], ignore_index=True)
+        df.sort_values(["feature", "time", "word_idx"], kind="stable").to_parquet(
+            path, index=False)
+
+
+@pytest.mark.parametrize("layout", ["as_written", "interleaved"])
+def test_projections_match_the_per_film_mask_loop(features_dir, films_dir, layout):
+    # a second visual embedding film, so film-b gets a trajectory too
+    path = features_dir / "movies_frames_features.parquet"
+    extra = [r for d in range(2) for r in _rows(
+        "film-b", "clip", f"clip_{d + 1:03d}",
+        [(i * 0.5, float((i * (d + 3)) % 5)) for i in range(6)])]
+    extra += _rows("film-a", "clip", "clip_001", [(i * 0.5, float(i % 4)) for i in range(6)])
+    pd.concat([pd.read_parquet(path), pd.DataFrame(extra, columns=COLUMNS)]).to_parquet(path)
+    if layout == "interleaved":
+        _interleave_films(features_dir)
+    (films_dir / "film-c").mkdir()   # in slug_media, no rows in any table
+    media = {s: M.film_media(films_dir / s) for s in ("film-a", "film-b", "film-c")}
+    spec = {"visual": "clip", "text": "minilm"}
+    new = M.compute_projections(features_dir, spec, media)
+    ref = _compute_projections_reference(features_dir, spec, media)
+    assert new == ref
+    assert [e["m"] for e in new["film-a"]] == ["visual", "text"]
+    assert [e["m"] for e in new["film-b"]] == ["visual"] and new["film-c"] == []
+
+
+@pytest.mark.parametrize("layout", ["as_written", "interleaved"])
+def test_per_film_tables_give_the_same_payload_as_the_full_tables(
+        features_dir, films_dir, layout):
+    from psytwill.viz.build import _film_tables
+
+    if layout == "interleaved":
+        _interleave_films(features_dir)
+    tables = M.load_tables(features_dir)
+    tables["movies_audio_beats"] = pd.DataFrame()   # a table with no scalar rows
+    (films_dir / "film-c").mkdir()
+    film = _film_tables(tables)
+    assert set(film("film-c")) == set()
+    assert set(film("film-b")) == {"movies_frames"}
+    for slug in ("film-a", "film-b", "film-c"):
+        media = M.film_media(films_dir / slug)
+        full = M.film_payload(slug, tables, films_dir, media=media)
+        split = M.film_payload(slug, film(slug), films_dir, media=media)
+        assert M.payload_js(split) == M.payload_js(full)
