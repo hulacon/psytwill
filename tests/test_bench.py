@@ -2009,3 +2009,53 @@ def test_rdm_ranked_vector_reranks_when_the_mask_changes():
     np.testing.assert_array_equal(r.ranks(m1), rankdata(v[m1]))
     np.testing.assert_array_equal(r.ranks(m2), rankdata(v[m2]))
     np.testing.assert_array_equal(r.ranks(m1.copy()), rankdata(v[m1]))
+
+
+def _write_reconstruction_list_reference(lm, apply, *, name, member, key, out):
+    """The previous long-table build (value_str from an n-element list of None); the table only, no sidecar."""
+    from psytwill import __version__
+
+    ok = np.isfinite(apply.X).all(axis=1)
+    Y = np.full((apply.n, member.dim), np.nan)
+    Y[ok] = lm.predict(apply.X[ok])
+    feats = [f"{name}_{j:04d}" for j in range(member.dim)]
+    parts = [lab.split("|") for lab in apply.labels]
+    wide = pd.DataFrame(Y, columns=feats)
+    for j, k in enumerate(key):
+        col = [p[j] for p in parts]
+        if k != "stimulus_id":
+            try:
+                col = pd.to_numeric(col)
+            except ValueError:
+                pass
+        wide.insert(j, k, col)
+    long = wide.melt(id_vars=list(key), var_name="feature", value_name="value")
+    long.insert(len(key), "model", name)
+    long["value_str"] = pd.Series([None] * len(long), dtype="string")
+    long["modality"] = member.modality
+    long["extractor"] = "psytwill-bench-reconstruct"
+    long["extractor_version"] = __version__
+    long.to_parquet(out, index=False)
+
+
+@pytest.mark.parametrize("case", ["string_key", "numeric_key", "unplaced_rows", "one_item", "no_items"])
+def test_write_reconstruction_table_equals_the_previous_build(tmp_path, case):
+    pytest.importorskip("pyarrow")
+    from psytwill.bench.core import fit_map
+    from psytwill.bench.reconstruct import write_reconstruction
+
+    rng = np.random.default_rng(76)
+    lm = fit_map(rng.normal(size=(30, 3)), rng.normal(size=(30, 4)))
+    key = ["stimulus_id", "voice"] if case == "string_key" else ["stimulus_id", "chunk_idx"]
+    labels = [f"s{i:03d}|{v}" for i in range(6) for v in (("f", "m") if case == "string_key" else ("0", "1.0"))]
+    X = rng.normal(size=(len(labels), 3))
+    if case == "unplaced_rows":
+        X[[1, 4]] = np.nan
+    n = {"one_item": 1, "no_items": 0}.get(case, len(labels))
+    apply = _sm("pspace_a", labels[:n], X[:n])
+    member = SpaceMatrix(name="m", labels=[], X=np.zeros((0, 4)), features=list("abcd"), modality="image")
+    new, old = tmp_path / "new.parquet", tmp_path / "old.parquet"
+    write_reconstruction(lm, apply, name="r_m", member=member, key=key, out=new, provenance={})
+    _write_reconstruction_list_reference(lm, apply, name="r_m", member=member, key=key, out=old)
+    pd.testing.assert_frame_equal(pd.read_parquet(new), pd.read_parquet(old))
+    assert new.read_bytes() == old.read_bytes()  # the same file, byte for byte
