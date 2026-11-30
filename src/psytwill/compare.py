@@ -518,7 +518,12 @@ def _center_gram(K: np.ndarray) -> np.ndarray:
 
 
 def rbf_cka(X, Y, *, gamma: float | None = None) -> float:
-    """RBF-kernel CKA with a median-distance bandwidth by default."""
+    """RBF-kernel CKA with a median-distance bandwidth by default.
+
+    A space whose RBF Gram is numerically constant (identical rows, or
+    distances that vanish against the bandwidth) has no kernel variance and
+    reads 0.0, as a constant space does under linear CKA.
+    """
     A, B, _, _ = _align(X, Y)
     return _rbf_cka_from_sides(_rbf_side(A, gamma), _rbf_side(B, gamma))
 
