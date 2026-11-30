@@ -3,6 +3,139 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.83.0 — 2026-11-30
+
+Minor: an efficiency pass over the whole package. Each change was checked
+against 0.82.0 by a test showing equal outputs (to 1e-12, and bit-identical
+where the order of floating-point operations is unchanged), and each has a
+measured time or memory gain. Space fits, placement and membership give
+bit-identical outputs on the same CPU type (BLAS kernels differ between
+CPU families, as before). The few intended output changes are under Changed;
+bullets elsewhere that can move a last digit say so. No schema or battery
+version changes.
+
+### Changed
+- **Readout control (`matched_subspaces`).** Each candidate's captured share
+  is read from X's eigenvalues, and a full basis is formed only for the kept
+  draws (about 3× faster). Outputs differ on rerun: readout control reads
+  differ at rounding level, kept bases differ from 0.82.0 by column signs
+  within the same subspaces, and a draw tied within an ulp of the cut can be
+  swapped.
+- **RBF CKA of a numerically constant space reads exactly 0.0**, as linear
+  CKA already did. A constant space is one with identical rows, or distances
+  that vanish against the bandwidth. Before, such a space read an arbitrary
+  value normalised from rounding residue. Outputs differ on rerun for that
+  case.
+- **`timelines.load_item_features` returns only the held
+  (stimulus_id, voice) rows,** not the full stimulus × voice product. The
+  dropped rows were all-NaN, and `build_timeline` output is unchanged.
+- **`readout` refuses a whole-battery set up front.** When a strict or
+  nameable set spans every battery column and a control is requested, the
+  refusal now comes before any read runs, with the same message. This
+  affects refused input only. An input that also has another defect now
+  names the whole-battery span first, where the defect is one the strict
+  read, or the nameable set's own read, would have reported (such as a
+  single group).
+- **`psytwill viz movies --jobs N`** (default 1, serial) runs the per-film
+  2D MDS projections in N single-threaded worker processes. Trajectories and
+  payloads are bit-identical to a single-threaded serial build.
+  `build_movies_bundle`, `compute_projections` and
+  `compute_family_projections` take the matching `n_jobs` keyword. A script
+  that passes `n_jobs > 1` needs the usual `if __name__ == "__main__":`
+  guard.
+
+### Performance
+- **Space fits** (outputs bit-identical):
+  - Masked block placement (`scores_from_concat`) deduplicates presence
+    patterns on bit-packed rows. On a synthetic gated block, fit_block time
+    fell by about 40 %.
+  - A fit builds each fold's held-out concatenation once for all gate
+    classes (`class_keeps` gains an optional `held`).
+  - The ridge k criterion reuses each member's neighbour graph across the
+    k schedule (`check_member` gains an optional `knn_cache`).
+  - `matched_subspaces` keeps only the n nearest candidates while drawing
+    the pool, so its memory no longer grows with the pool size.
+- **Features and CLI:**
+  - `psytwill features` checks each input's checkpoints, `nulls` and
+    framing once against the inputs before it, rather than quadratically. It
+    also splits numeric and string columns in linear time.
+  - Stacking tables with identical `labels` blocks skips the column diff.
+  - `psytwill --help` and CLI startup no longer import
+    numpy/pandas/scikit-learn/scipy/pyarrow, which saves about 1 s per
+    invocation.
+  - Chunked `space project` reads slice-independent inputs once per command
+    rather than once per chunk: model lists, sidecars, framing and the
+    exclusion files.
+  - The duplicate-row-label refusal is linear. Its message is unchanged.
+  - `space view apply` writes its long-form table one row group at a time.
+    The file is unchanged.
+  - `staging.pack_groups` and `staging.split_recordings` run in linear time.
+- **Space comparison and models:**
+  - RBF CKA centres its kernels by means, O(n²) rather than O(n³).
+    Rounding-level differences: under 1e-15 relative at the default
+    bandwidth, and up to about 1e-11 at an explicit near-flat bandwidth,
+    where the old form was the less accurate one.
+  - Linear CKA uses the n × n Gram form when a space has more columns than
+    rows (under 1e-14 relative).
+  - Comparing many spaces computes each space's RSA and CKA state, and its
+    neighbour graph without a permutation null, once. Its participation
+    ratio and NaN rows are also read once.
+  - kNN graphs select neighbours by partition and no longer hold an n × n
+    index array, roughly halving peak memory. Neighbour sets and tie order
+    are unchanged.
+  - Split-half reliability groups replicates in one pass.
+  - CV CCA and relation permutation nulls centre once per fold. p-values,
+    counts and shared dimensions are unchanged; null quantiles agree to
+    1e-12, so last digits can differ on rerun.
+  - `fit_relation` reuses its CV fold fits for float64 input.
+    `decompose_spaces` fits a source's fold whiteners once per row set.
+  - The random-span reproducibility baseline reads draws through one QR
+    when the rows' spectrum and offsets keep both reads within rounding
+    (agree to 1e-12). Otherwise it reads directly, as before.
+- **Timelines, compose and release:**
+  - `timelines` reads only item columns and no longer pivots the stimulus ×
+    voice product.
+  - `compose` numbers chunks and fills empty bins without per-row loops, and
+    reads each gridded store's time column once per stream.
+  - Item masks, the centre rule and the causal shift sort once per unit and
+    test containment by binary search.
+  - Frame rendering keeps compressed bytes and encodes each display once.
+    Frame files are byte-identical.
+  - Grid-to-interval projection groups the interval index once.
+  - `space release write --attached` walks each root once.
+- **Bench:**
+  - The triplet noise ceiling counts answers in long form.
+  - Bootstrap intervals draw in bounded blocks from the same generator.
+  - Congruence and event-boundary bootstraps rank and correlate a block of
+    draws at a time.
+  - RDM scoring ranks once per draw, and the RDM comparison skips noise
+    ceilings it does not report.
+  - A concatenated arm reads each table once.
+  - Results are unchanged.
+- **Viz:**
+  - `viz movies` picks each film's rows in one grouping pass.
+  - The movies viewer reads theme colours once per redraw (pixel-identical).
+- **Operator scripts** (`scripts/fitcorpus/`):
+  - A GigaSpeech `--max-groups` pilot reads only its own groups' audio.
+  - `extract.py carry` parses a packed unit's tables once and stream-copies
+    unchanged files.
+  - AVCaps staging probes clips up to 8 at a time, keeping their order and
+    the first error.
+  - `extract.py aggregate` lists only the requested corpus's units.
+
+### Fixed
+- `matched_subspaces` raises SpaceError unless `n` is an integer ≥ 1.
+  Before, `n=0` reported a misleading "0-th nearest" error, and a negative
+  `n` indexed the pool from its end.
+- `check_member` with a `knn_cache` refuses invalid arguments in the same
+  order as without one.
+- Composed-run frame rendering closes multi-frame source images (animated
+  GIF/PNG) after reading them.
+- `space release write --attached` skips a sidecar whose `models` is not an
+  object when it re-reads it, rather than raising AttributeError.
+- `viz movies` no longer fails when one projection family's
+  transcript-chunk table sorts before another family's frame table.
+
 ## 0.82.0 — 2026-11-29
 
 Minor: a review pass over the whole package, with method corrections that
