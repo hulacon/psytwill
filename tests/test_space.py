@@ -1845,3 +1845,68 @@ def test_scores_from_concat_matches_the_unpacked_pattern_dedupe(seed, n, dims, w
         assert got_p.dtype == bool
         np.testing.assert_array_equal(got_p, want_p)
         np.testing.assert_array_equal(got_i, np.asarray(want_i).ravel())
+
+
+def _gated_members(seed, n, dims, gated=(1,)):
+    """Members over one latent; members at ``gated`` positions undefined (masked) on a third of the rows."""
+    rng = np.random.default_rng(seed)
+    Z = rng.normal(size=(n, 5))
+    sp, nulls = {}, {}
+    for i, d in enumerate(dims):
+        m = f"m{i}"
+        X = Z @ rng.normal(size=(5, d)) + 0.2 * rng.normal(size=(n, d))
+        feats = [f"{m}_{j:03d}" for j in range(d)]
+        nulls[m] = {}
+        if i in gated:
+            X[np.arange(n) % 3 == i % 3] = np.nan
+            nulls[m] = {f: {"means": "undefined", "when": "gate off"} for f in feats}
+        sp[m] = SpaceMatrix(name=m, labels=[f"s{j:04d}" for j in range(n)], X=X, features=feats)
+    return sp, nulls
+
+
+def _same_rows(a, b):
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
+
+
+@pytest.mark.parametrize("extra", [
+    dict(),
+    dict(eval_n=120, block_size=None),
+    dict(eval_n=120, block_size=6),
+    dict(per_corpus=True),
+    dict(corpus_weights="equal"),
+    dict(targets=("m2",)),
+])
+def test_ridge_criterion_with_cached_member_graphs_equals_rebuilding_them(monkeypatch, extra):
+    """The member side's neighbour graph is cached across the k schedule; every curve row is unchanged."""
+    import psytwill.compare as compare
+    import psytwill.space as space
+
+    sp, nulls = _gated_members(4, 360, (6, 5, 4))
+    corpora = np.where(np.arange(360) < 180, "c1", "c2")
+    kw = dict(n_splits=3, n_perm=120, eval_n=None, k_nn=8, k_schedule=(1, 2, 3, 4, 6, 8), criterion="ridge",
+              r2_min=1.01, nulls=nulls, corpora=corpora, member_gates={"m0": (), "m1": (), "m2": ()})
+    kw.update(extra)
+    members = [m for m in sp if m not in kw.get("targets", ())]
+    real_knn, n_knn = compare.knn_indices, [0]
+
+    def counted(*a, **k):
+        n_knn[0] += 1
+        return real_knn(*a, **k)
+
+    monkeypatch.setattr(compare, "knn_indices", counted)
+    monkeypatch.setattr(space, "knn_indices", counted)
+    got = fit_block(sp, members, block="T", **kw)
+    n_cached = n_knn[0]
+    real_check = space.check_member
+
+    def uncached(*a, knn_cache=None, **k):
+        return real_check(*a, **k)
+
+    monkeypatch.setattr(space, "check_member", uncached)
+    n_knn[0] = 0
+    want = fit_block(sp, members, block="T", **kw)
+    assert n_cached < n_knn[0]  # the cache was used
+    assert len(got.curve) == len(want.curve) > 0
+    assert _same_rows(got.curve, want.curve)
+    assert _same_rows(got.manifest, {**want.manifest, "fitted_at": got.manifest["fitted_at"]})
+    assert got.k == want.k
