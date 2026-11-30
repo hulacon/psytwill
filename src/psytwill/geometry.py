@@ -44,6 +44,15 @@ from psytwill.compare import (
     DEFAULT_ALPHAS,
     DEFAULT_K,
     MEASURE_REGISTRY,
+    _column_center,
+    _linear_cka_feature_form,
+    _linear_cka_gram_form,
+    _linear_self_term,
+    _overlap_from_knn,
+    _rbf_cka_from_sides,
+    _rbf_side,
+    _rsa_from_sides,
+    _rsa_side,
     applicability,
     cka,
     get_measure,
@@ -136,6 +145,20 @@ def _nan_rows(X: np.ndarray) -> int:
     return int(np.isnan(X).any(axis=1).sum())
 
 
+# Bytes of per-space measure state (RSA ranks, RBF Grams) held across a whole
+# measure. Past it, only the current source space's state is held, which still
+# halves the per-pair work and adds one space's state to the peak.
+_SIDE_CACHE_BYTES = 2 << 30
+
+
+def _side_bytes(measure: str, n: int) -> int:
+    if measure == "rsa":
+        return 8 * n * (n - 1) // 2
+    if measure == "cka_rbf":
+        return 8 * n * n
+    return 8  # cka_linear: one scalar
+
+
 def compare_spaces(
     spaces: Mapping[str, SpaceMatrix],
     *,
@@ -219,12 +242,36 @@ def compare_spaces(
     total = n_asym * len(ordered) + n_sym * len(unordered)
     done = 0
 
+    # Per-space halves of the symmetric measures, built once per space rather
+    # than once per pairing; same NaN rule as the kNN graphs. Each value is
+    # computed by the same code as the per-pair function, so it is identical.
+    sides: dict[tuple[str, str], object] = {}
+
+    def side(measure: str, name: str):
+        key = (measure, name)
+        if key not in sides:
+            A = np.asarray(spaces[name].X, dtype=float)
+            if measure == "rsa":
+                sides[key] = _rsa_side(A, rsa_metric)
+            elif measure == "cka_rbf":
+                sides[key] = _rbf_side(A, None)
+            else:
+                sides[key] = _linear_self_term(_column_center(A))
+        return sides[key]
+
+    n_clean = sum(1 for n in names if nan_counts[n] == 0)
     rows: list[dict] = []
     for measure in wanted:
         cfg = get_measure(measure)
         pairs = unordered if cfg.symmetric else ordered
+        sides.clear()
+        hold_all = n_clean * _side_bytes(measure, n_rows) <= _SIDE_CACHE_BYTES
         for a, b in pairs:
             X, Y = spaces[a], spaces[b]
+            if not hold_all:  # keep the source space's state only, while its pairings run
+                for key in [key for key in sides if key[1] != a]:
+                    del sides[key]
+            clean = not (nan_counts[a] or nan_counts[b])
             row = _blank_row()
             row.update(
                 source=a,
@@ -253,9 +300,16 @@ def compare_spaces(
                     alpha_min=min(res.alphas_selected) if res.alphas_selected else None,
                     alpha_max=max(res.alphas_selected) if res.alphas_selected else None,
                 )
+            elif measure == "cka_linear" and clean and not _linear_cka_gram_form(n_rows, X.dim, Y.dim):
+                A, B = _column_center(np.asarray(X.X, dtype=float)), _column_center(np.asarray(Y.X, dtype=float))
+                row.update(value=_linear_cka_feature_form(A, B, side(measure, a), side(measure, b)))
+            elif measure == "cka_rbf" and clean:
+                row.update(value=_rbf_cka_from_sides(side(measure, a), side(measure, b)))
             elif measure in ("cka_linear", "cka_rbf"):
                 kernel = "linear" if measure == "cka_linear" else "rbf"
                 row.update(value=cka(X.X, Y.X, kernel=kernel))
+            elif measure == "rsa" and clean and n_rows >= 3:
+                row.update(value=_rsa_from_sides(side(measure, a), side(measure, b)))
             elif measure == "rsa":
                 row.update(value=second_order_rsa(X.X, Y.X, metric=rsa_metric))
             elif measure == "neighbor_overlap":
@@ -282,6 +336,8 @@ def compare_spaces(
                         block_size=res.block_size,
                         k=k,
                     )
+                elif cached(a, b) is not None and cached(b, a) is not None:
+                    row.update(value=_overlap_from_knn(cached(a, b), cached(b, a)), k=k)
                 else:
                     row.update(
                         value=neighbor_overlap(X.X, Y.X, k=k, metric=knn_metric), k=k

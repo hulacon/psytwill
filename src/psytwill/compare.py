@@ -472,16 +472,30 @@ def linear_cka(X, Y) -> float:
     """
     A, B, _, _ = _align(X, Y)
     A, B = _column_center(A), _column_center(B)
-    n, da, db = A.shape[0], A.shape[1], B.shape[1]
-    if n * (da + db) < da * db + da * da + db * db:
+    if _linear_cka_gram_form(A.shape[0], A.shape[1], B.shape[1]):
         # fewer rows than columns: the same three Frobenius terms from the n x n
         # Grams, since ||B'A||^2 = tr(AA' BB') and ||A'A|| = ||AA'||
         Ka, Kb = A @ A.T, B @ B.T
         cross = (Ka * Kb).sum()
         denom = np.linalg.norm(Ka, ord="fro") * np.linalg.norm(Kb, ord="fro")
-    else:
-        cross = np.linalg.norm(B.T @ A, ord="fro") ** 2
-        denom = np.linalg.norm(A.T @ A, ord="fro") * np.linalg.norm(B.T @ B, ord="fro")
+        return 0.0 if denom == 0 else float(cross / denom)
+    return _linear_cka_feature_form(A, B, _linear_self_term(A), _linear_self_term(B))
+
+
+def _linear_cka_gram_form(n: int, da: int, db: int) -> bool:
+    """Whether the n x n Gram form of linear CKA is cheaper than the d x d one."""
+    return n * (da + db) < da * db + da * da + db * db
+
+
+def _linear_self_term(A: np.ndarray) -> float:
+    """``||A'A||_F`` of a column-centred space: its side of the feature-space denominator."""
+    return np.linalg.norm(A.T @ A, ord="fro")
+
+
+def _linear_cka_feature_form(A: np.ndarray, B: np.ndarray, self_a: float, self_b: float) -> float:
+    """Feature-space linear CKA of centred ``A``, ``B`` from their self terms."""
+    cross = np.linalg.norm(B.T @ A, ord="fro") ** 2
+    denom = self_a * self_b
     return 0.0 if denom == 0 else float(cross / denom)
 
 
@@ -506,9 +520,18 @@ def _center_gram(K: np.ndarray) -> np.ndarray:
 def rbf_cka(X, Y, *, gamma: float | None = None) -> float:
     """RBF-kernel CKA with a median-distance bandwidth by default."""
     A, B, _, _ = _align(X, Y)
-    Kc, Lc = _center_gram(_rbf_gram(A, gamma)), _center_gram(_rbf_gram(B, gamma))
-    denom = np.linalg.norm(Kc, ord="fro") * np.linalg.norm(Lc, ord="fro")
-    return 0.0 if denom == 0 else float((Kc * Lc).sum() / denom)
+    return _rbf_cka_from_sides(_rbf_side(A, gamma), _rbf_side(B, gamma))
+
+
+def _rbf_side(A: np.ndarray, gamma: float | None) -> tuple[np.ndarray, float]:
+    """One space's half of :func:`rbf_cka`: its centred Gram and that Gram's norm."""
+    Kc = _center_gram(_rbf_gram(A, gamma))
+    return Kc, np.linalg.norm(Kc, ord="fro")
+
+
+def _rbf_cka_from_sides(a: tuple[np.ndarray, float], b: tuple[np.ndarray, float]) -> float:
+    denom = a[1] * b[1]
+    return 0.0 if denom == 0 else float((a[0] * b[0]).sum() / denom)
 
 
 def cka(X, Y, *, kernel: Literal["linear", "rbf"] = "linear", gamma=None) -> float:
@@ -533,8 +556,20 @@ def second_order_rsa(X, Y, *, metric: str = "correlation") -> float:
     A, B, _, _ = _align(X, Y)
     if A.shape[0] < 3:
         raise SpaceError("Second-order RSA needs at least 3 rows.")
-    func = get_metric(metric).func
-    return _spearman(_offdiag(func(A, A)), _offdiag(func(B, B)))
+    return _rsa_from_sides(_rsa_side(A, metric), _rsa_side(B, metric))
+
+
+def _rsa_side(A: np.ndarray, metric: str) -> tuple[np.ndarray, float]:
+    """One space's half of :func:`second_order_rsa`: centred off-diagonal RDM ranks and their norm."""
+    r = _rank(_offdiag(get_metric(metric).func(A, A)))
+    r = r - r.mean()
+    return r, np.linalg.norm(r)
+
+
+def _rsa_from_sides(a: tuple[np.ndarray, float], b: tuple[np.ndarray, float]) -> float:
+    """:func:`_pearson` of two sides already centred by :func:`_rsa_side`."""
+    denom = a[1] * b[1]
+    return 0.0 if denom == 0 else float(a[0] @ b[0] / denom)
 
 
 # --------------------------------------------------------------------------
