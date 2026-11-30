@@ -1056,3 +1056,36 @@ def test_per_film_tables_give_the_same_payload_as_the_full_tables(
         full = M.film_payload(slug, tables, films_dir, media=media)
         split = M.film_payload(slug, film(slug), films_dir, media=media)
         assert M.payload_js(split) == M.payload_js(full)
+
+
+def test_words_lane_reads_theme_tokens_once_and_colours_as_before(tmp_path):
+    # 300 words, a cursor inside word 123: every visible word is filled with
+    # the word token and the word under the cursor with the hot token, as a
+    # linear scan of the words says, with getComputedStyle read a fixed
+    # number of times per draw however many words there are
+    words = [[i * 0.5, i * 0.5 + 0.4, i // 10, i % 10, f"w{i}"] for i in range(300)]
+    out = _run_page(tmp_path, """
+        let n = 0;
+        window.getComputedStyle = () => { n++; return {getPropertyValue: k => k}; };
+        onFilm('film-a');
+        const fills = [];
+        ctx.fill = () => fills.push(ctx.fillStyle);
+        const runs = [];
+        for (const [v0, v1, cur] of [[0, 150, 61.7], [10, 20, 61.7], [0, 150, 0.45], [0, 150, -1]]) {
+          state.view = [v0, v1]; state.cursor = cur; fills.length = 0; n = 0;
+          draw();
+          const w = state.payload.media.words;
+          let ref = -1;
+          for (let i = 0; i < w.length; i++) if (cur >= w[i][0] && cur < w[i][1]) { ref = i; break; }
+          const want = [];
+          w.forEach((x, i) => { const a = xOf(x[0]), b = xOf(x[1]);
+            if (!(b < PAD_L || a > cv._W - PAD_R)) want.push(i === ref ? '--word-hot' : '--word-fill'); });
+          runs.push({got: fills.slice(0, want.length), want, n, hot: ref});
+        }
+        return runs;
+    """, films={"film-a": _js_payload(duration=150.0, words=words)})
+    for run in out:
+        assert run["got"] == run["want"]
+        assert run["n"] < 30
+    assert [r["hot"] for r in out] == [123, 123, -1, -1]
+    assert out[0]["want"].count("--word-hot") == 1
