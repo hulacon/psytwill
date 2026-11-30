@@ -738,3 +738,124 @@ def test_declared_extra_prefixes_still_attribute(tmp_path):
     build_features([path], tmp_path / "features.csv")
     table = pd.read_csv(tmp_path / "features.csv")
     assert set(table.loc[table["feature"] == "sunattr_open", "model"]) == {"resmem"}
+
+
+# -- the per-input checks, made incremental: same refusals, same messages, same consolidated maps -----------
+
+
+def _reference_input_checks(entries):
+    """The checks as build_features ran them before: every entry so far, after each new input."""
+    from psytwill.sidecar import describe_framing, framing_rule_key
+    from psytwill.features import _describe_nulls
+
+    def checkpoints(es):
+        seen = {}
+        for entry in es:
+            for model, info in entry["models"].items():
+                checkpoint = info.get("checkpoint")
+                if not checkpoint:
+                    continue
+                if model in seen and seen[model][0] != checkpoint:
+                    raise SpaceError(
+                        f"Checkpoint mismatch for model {model!r}: "
+                        f"{seen[model][1]} used {seen[model][0]!r}, "
+                        f"{entry['path']} used {checkpoint!r}. One features "
+                        "table cannot mix them; re-extract with matching "
+                        "checkpoints or build separate tables.")
+                seen.setdefault(model, (checkpoint, entry["path"]))
+
+    def nulls(es):
+        seen = {}
+        for entry in es:
+            for model, info in entry["models"].items():
+                got = info.get("nulls")
+                if model in seen and seen[model][0] != got:
+                    first, path = seen[model]
+                    raise SpaceError(
+                        f"`nulls` mismatch for model {model!r}: {path} declares "
+                        f"{_describe_nulls(first)}, {entry['path']} declares {_describe_nulls(got)}. "
+                        "One features table cannot mix them; run `<extractor> sidecar refresh` "
+                        "on every input so they all carry the current declaration.")
+                seen.setdefault(model, (got, entry["path"]))
+        return {model: n for model, (n, _) in sorted(seen.items())}
+
+    def framing(es):
+        first = None
+        for entry in es:
+            rule = entry.get("framing")
+            if framing_rule_key(rule) is None:
+                continue
+            if first is None:
+                first = (rule, entry["path"])
+            elif framing_rule_key(rule) != framing_rule_key(first[0]):
+                raise SpaceError(
+                    f"framing mismatch: {first[1]} was extracted with {describe_framing(first[0])}, "
+                    f"{entry['path']} with {describe_framing(rule)}. One features table cannot mix "
+                    "video inputs framed differently; re-extract them all with the same "
+                    "`viz2psy --framing-table`.")
+        return None if first is None else dict(first[0])
+
+    held = []
+    for entry in entries:
+        held.append(entry)
+        checkpoints(held)
+        nulls(held)
+        framing(held)
+    return nulls(held), framing(held)
+
+
+def _new_input_checks(entries):
+    from psytwill.features import _assert_framing, _assert_nulls, _check_checkpoints, _check_framing, _check_nulls
+
+    ck, nu, fr = {}, {}, None
+    for entry in entries:
+        _check_checkpoints(ck, entry)
+        _check_nulls(nu, entry)
+        fr = _check_framing(fr, entry)
+    return _assert_nulls(entries), _assert_framing(entries)
+
+
+def _outcome(fn, entries):
+    try:
+        return "ok", fn(entries)
+    except SpaceError as exc:
+        return "refused", str(exc)
+
+
+def _random_entries(rng, n):
+    video = [None, {"frame_source": "still image", "stage0": "x"},
+             {"stage0": "undeclared", "stage0_version": None, "framing_table_sha256": None},
+             {"stage0": "letterbox", "stage0_version": 1, "framing_table_sha256": "a" * 64},
+             {"stage0": "letterbox", "stage0_version": 2, "framing_table_sha256": "a" * 64}]
+    out = []
+    for i in range(n):
+        models = {}
+        for m in rng.choice(["clip", "resmem", "ebind", "w2v"], size=rng.integers(0, 4), replace=False):
+            models[str(m)] = {"checkpoint": [None, "", "ck1", "ck2"][rng.integers(4)] if rng.random() < 0.3 else "ck1",
+                              "nulls": None if rng.random() < 0.1 else {f"{m}_0": "gate"}}
+        entry = {"path": f"/in/{i:03d}.csv", "models": models}
+        v = video[rng.integers(len(video))] if rng.random() < 0.5 else video[3]
+        if v is not None:
+            entry["framing"] = dict(v)
+        out.append(entry)
+    return out
+
+
+def test_incremental_input_checks_match_the_quadratic_ones():
+    rng = np.random.default_rng(0)
+    seen = set()
+    cases = [[], [{"path": "/in/0.csv", "models": {}}]]
+    cases += [_random_entries(rng, int(n)) for n in rng.integers(1, 12, size=400)]
+    for entries in cases:
+        want = _outcome(_reference_input_checks, entries)
+        got = _outcome(_new_input_checks, entries)
+        assert got == want
+        seen.add(want[0] if want[0] == "ok" else want[1].split(" ")[0])
+    assert seen == {"ok", "Checkpoint", "`nulls`", "framing"}  # every refusal was exercised
+
+
+def test_build_features_refuses_at_the_input_that_introduces_a_clash(tmp_path):
+    inputs = [image_fixture(tmp_path, name=f"img{i}.csv") for i in range(3)]
+    inputs.append(image_fixture(tmp_path, checkpoint="ViT-L-14/openai", name="img_late.csv"))
+    with pytest.raises(SpaceError, match=r"img0.csv used 'ViT-B-32/laion2b_s34b_b79k', .*img_late.csv used"):
+        build_features(inputs, tmp_path / "f.csv")

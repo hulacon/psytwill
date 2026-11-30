@@ -311,19 +311,24 @@ def _assert_checkpoints(entries: list[dict[str, Any]]) -> None:
     """Refuse one table mixing two checkpoints under one model name."""
     seen: dict[str, tuple[str, str]] = {}  # model -> (checkpoint, path)
     for entry in entries:
-        for model, info in entry["models"].items():
-            checkpoint = info.get("checkpoint")
-            if not checkpoint:
-                continue
-            if model in seen and seen[model][0] != checkpoint:
-                raise SpaceError(
-                    f"Checkpoint mismatch for model {model!r}: "
-                    f"{seen[model][1]} used {seen[model][0]!r}, "
-                    f"{entry['path']} used {checkpoint!r}. One features "
-                    "table cannot mix them; re-extract with matching "
-                    "checkpoints or build separate tables."
-                )
-            seen.setdefault(model, (checkpoint, entry["path"]))
+        _check_checkpoints(seen, entry)
+
+
+def _check_checkpoints(seen: dict[str, tuple[str, str]], entry: dict[str, Any]) -> None:
+    """:func:`_assert_checkpoints` for one more input, against the inputs before it."""
+    for model, info in entry["models"].items():
+        checkpoint = info.get("checkpoint")
+        if not checkpoint:
+            continue
+        if model in seen and seen[model][0] != checkpoint:
+            raise SpaceError(
+                f"Checkpoint mismatch for model {model!r}: "
+                f"{seen[model][1]} used {seen[model][0]!r}, "
+                f"{entry['path']} used {checkpoint!r}. One features "
+                "table cannot mix them; re-extract with matching "
+                "checkpoints or build separate tables."
+            )
+        seen.setdefault(model, (checkpoint, entry["path"]))
 
 
 def _assert_framing(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -337,18 +342,26 @@ def _assert_framing(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     """
     first: tuple[dict[str, Any], str] | None = None
     for entry in entries:
-        rule = entry.get("framing")
-        if framing_rule_key(rule) is None:
-            continue
-        if first is None:
-            first = (rule, entry["path"])
-        elif framing_rule_key(rule) != framing_rule_key(first[0]):
-            raise SpaceError(
-                f"framing mismatch: {first[1]} was extracted with {describe_framing(first[0])}, "
-                f"{entry['path']} with {describe_framing(rule)}. One features table cannot mix "
-                "video inputs framed differently; re-extract them all with the same "
-                "`viz2psy --framing-table`.")
+        first = _check_framing(first, entry)
     return None if first is None else dict(first[0])
+
+
+def _check_framing(first: tuple[dict[str, Any], str] | None,
+                   entry: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """:func:`_assert_framing` for one more input: the (rule, path) of the
+    first video input so far, refusing ``entry`` if it is framed otherwise."""
+    rule = entry.get("framing")
+    if framing_rule_key(rule) is None:
+        return first
+    if first is None:
+        return (rule, entry["path"])
+    if framing_rule_key(rule) != framing_rule_key(first[0]):
+        raise SpaceError(
+            f"framing mismatch: {first[1]} was extracted with {describe_framing(first[0])}, "
+            f"{entry['path']} with {describe_framing(rule)}. One features table cannot mix "
+            "video inputs framed differently; re-extract them all with the same "
+            "`viz2psy --framing-table`.")
+    return first
 
 
 def _table_meta(meta_path: Path) -> dict[str, Any]:
@@ -391,18 +404,23 @@ def _assert_nulls(entries: list[dict[str, Any]]) -> dict[str, Any]:
     """
     seen: dict[str, tuple[Any, str]] = {}  # model -> (nulls, path)
     for entry in entries:
-        for model, info in entry["models"].items():
-            got = info.get("nulls")
-            if model in seen and seen[model][0] != got:
-                first, path = seen[model]
-                raise SpaceError(
-                    f"`nulls` mismatch for model {model!r}: {path} declares "
-                    f"{_describe_nulls(first)}, {entry['path']} declares {_describe_nulls(got)}. "
-                    "One features table cannot mix them; run `<extractor> sidecar refresh` "
-                    "on every input so they all carry the current declaration."
-                )
-            seen.setdefault(model, (got, entry["path"]))
+        _check_nulls(seen, entry)
     return {model: nulls for model, (nulls, _) in sorted(seen.items())}
+
+
+def _check_nulls(seen: dict[str, tuple[Any, str]], entry: dict[str, Any]) -> None:
+    """:func:`_assert_nulls` for one more input, against the inputs before it."""
+    for model, info in entry["models"].items():
+        got = info.get("nulls")
+        if model in seen and seen[model][0] != got:
+            first, path = seen[model]
+            raise SpaceError(
+                f"`nulls` mismatch for model {model!r}: {path} declares "
+                f"{_describe_nulls(first)}, {entry['path']} declares {_describe_nulls(got)}. "
+                "One features table cannot mix them; run `<extractor> sidecar refresh` "
+                "on every input so they all carry the current declaration."
+            )
+        seen.setdefault(model, (got, entry["path"]))
 
 
 def _describe_nulls(nulls: Any) -> str:
@@ -775,6 +793,9 @@ def build_features(
     held_labels: dict[str, LabelSource] = {}
     skipped_empty: list[str] = []
     per_input_hashes: list[np.ndarray] = []
+    seen_checkpoints: dict[str, tuple[str, str]] = {}
+    seen_nulls: dict[str, tuple[Any, str]] = {}
+    first_framing: tuple[dict[str, Any], str] | None = None
     stimulus_ids: set[str] = set()
     models_seen: set[str] = set()
     n_rows = 0
@@ -801,10 +822,11 @@ def build_features(
             entry.pop("_labels", None)
             entries.append(entry)
             # Incremental, so a checkpoint clash is refused at the input that
-            # introduces it rather than after every input has been melted.
-            _assert_checkpoints(entries)
-            _assert_nulls(entries)
-            _assert_framing(entries)
+            # introduces it rather than after every input has been melted;
+            # each input is checked against the state of the ones before it.
+            _check_checkpoints(seen_checkpoints, entry)
+            _check_nulls(seen_nulls, entry)
+            first_framing = _check_framing(first_framing, entry)
 
             table = _coerce(long)
             del long
