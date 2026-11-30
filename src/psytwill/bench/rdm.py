@@ -86,13 +86,33 @@ def _model_square(p: pd.DataFrame, items: list[str], col: str) -> np.ndarray:
 
 
 def _rank_corr(x: np.ndarray, y: np.ndarray) -> float:
-    from scipy.stats import rankdata
+    return _rank_corr_of(_Ranked(x), _Ranked(y))
 
-    ok = ~(np.isnan(x) | np.isnan(y))
-    x, y = x[ok], y[ok]
-    if len(x) < 3 or np.all(x == x[0]) or np.all(y == y[0]):
+
+class _Ranked:
+    """One vector and its ranks over the last mask asked for, so a vector correlated with several others on
+    the same pairs is ranked once. The ranks are rankdata's on the masked values, recomputed whenever
+    the mask changes, so they are exactly the ranks a fresh call would give."""
+
+    def __init__(self, v: np.ndarray):
+        self.v, self.nan = v, np.isnan(v)
+        self._mask = self._r = None
+
+    def ranks(self, ok: np.ndarray) -> np.ndarray:
+        from scipy.stats import rankdata
+
+        if self._mask is None or not np.array_equal(ok, self._mask):
+            self._mask, self._r = ok, rankdata(self.v[ok])
+        return self._r
+
+
+def _rank_corr_of(x: _Ranked, y: _Ranked) -> float:
+    """:func:`_rank_corr` of two ranked vectors."""
+    ok = ~(x.nan | y.nan)
+    xv, yv = x.v[ok], y.v[ok]
+    if len(xv) < 3 or np.all(xv == xv[0]) or np.all(yv == yv[0]):
         return float("nan")
-    return float(np.corrcoef(rankdata(x), rankdata(y))[0, 1])
+    return float(np.corrcoef(x.ranks(ok), y.ranks(ok))[0, 1])
 
 
 def item_draws(n_items: int, n_boot: int, seed: int) -> np.ndarray:
@@ -165,19 +185,28 @@ def _rank_means(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return mean_all, others
 
 
-def _scores(models: list[np.ndarray], H: np.ndarray, a: np.ndarray, b: np.ndarray) -> dict:
+def _scores(models: list[np.ndarray], H: np.ndarray, a: np.ndarray, b: np.ndarray, *,
+            ceilings: bool = True) -> dict:
     """Per-participant Spearman of each model, and both ceiling bounds, on one set of pairs.
 
     The bounds average each participant's ranks scaled to (0, 1), ranked on these pairs (:func:`_rank_means`).
+    ``ceilings=False`` leaves the bounds out, for a caller that reads only the models.
     """
     n_p = H.shape[0]
     h = H[:, a, b]  # (participants, pairs)
+    hk = [_Ranked(h[k]) for k in range(n_p)]  # each participant's ranks serve every correlation with them
+    out = {"model": []}
+    for M in models:
+        m = _Ranked(M[a, b])
+        out["model"].append(np.array([_rank_corr_of(m, hk[k]) for k in range(n_p)]))
+    if not ceilings:
+        return out
     mean_all, others = _rank_means(h)
-    out = {"model": [np.array([_rank_corr(M[a, b], h[k]) for k in range(n_p)]) for M in models]}
+    up = _Ranked(mean_all)
     lower, upper = np.empty(n_p), np.empty(n_p)
     for k in range(n_p):
-        lower[k] = _rank_corr(others[k], h[k])
-        upper[k] = _rank_corr(mean_all, h[k])
+        lower[k] = _rank_corr_of(_Ranked(others[k]), hk[k])
+        upper[k] = _rank_corr_of(up, hk[k])
     out["lower"], out["upper"] = lower, upper
     return out
 
@@ -272,9 +301,9 @@ def compare_rdm(a: pd.DataFrame, b: pd.DataFrame, *, n_boot: int = 2000, seed: i
     Mb = _model_square(m, item_ids, "model_dissimilarity_b")
     n = len(item_ids)
     fa, fb = np.triu_indices(n, k=1)
-    pt = _scores([Ma, Mb], H, fa, fb)
+    pt = _scores([Ma, Mb], H, fa, fb, ceilings=False)
     ra, rb = float(np.nanmean(pt["model"][0])), float(np.nanmean(pt["model"][1]))
-    boot = [_scores([Ma, Mb], H, *_pair_index(idx)) for idx in item_draws(n, n_boot, seed)]
+    boot = [_scores([Ma, Mb], H, *_pair_index(idx), ceilings=False) for idx in item_draws(n, n_boot, seed)]
     ba = np.array([np.nanmean(s["model"][0]) for s in boot])
     bb = np.array([np.nanmean(s["model"][1]) for s in boot])
     b_int = _interval(rb, bb, n)

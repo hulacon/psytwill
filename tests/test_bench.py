@@ -1919,3 +1919,93 @@ def test_similarity_rows_is_the_diagonal_of_similarity(metric):
     for f in (similarity, similarity_rows):
         with pytest.raises(BenchError, match="unknown metric 'euclid'; use cosine or correlation"):
             f(A, B, "euclid")
+
+
+def _rdm_scores_reference(models, H, a, b, **_):
+    """The previous _scores: every correlation ranks both its vectors afresh; ceilings always computed."""
+    from scipy.stats import rankdata
+
+    from psytwill.bench.rdm import _rank_means
+
+    def rank_corr(x, y):
+        ok = ~(np.isnan(x) | np.isnan(y))
+        x, y = x[ok], y[ok]
+        if len(x) < 3 or np.all(x == x[0]) or np.all(y == y[0]):
+            return float("nan")
+        return float(np.corrcoef(rankdata(x), rankdata(y))[0, 1])
+
+    n_p = H.shape[0]
+    h = H[:, a, b]
+    mean_all, others = _rank_means(h)
+    out = {"model": [np.array([rank_corr(M[a, b], h[k]) for k in range(n_p)]) for M in models]}
+    lower, upper = np.empty(n_p), np.empty(n_p)
+    for k in range(n_p):
+        lower[k] = rank_corr(others[k], h[k])
+        upper[k] = rank_corr(mean_all, h[k])
+    out["lower"], out["upper"] = lower, upper
+    return out
+
+
+def _rdm_items(rng, n_items=9, n_part=4, frac=1.0, coarse=False):
+    ids = [f"it{i:02d}" for i in range(n_items)]
+    ii, jj = np.triu_indices(n_items, k=1)
+    model = rng.random(len(ii))
+    model_b = model + 0.3 * rng.random(len(ii))
+    rows = []
+    for p in range(n_part):
+        keep = rng.random(len(ii)) < frac
+        keep[:3] = True
+        d = rng.integers(1, 4, len(ii)).astype(float) if coarse else rng.random(len(ii))
+        rows += [(f"p{p}", ids[ii[q]], ids[jj[q]], d[q], model[q], model_b[q]) for q in np.flatnonzero(keep)]
+    df = pd.DataFrame(rows, columns=["participant", "image_a", "image_b", "dissimilarity", "model_dissimilarity",
+                                     "model_b"])
+    return df
+
+
+def _rdm_cases():
+    rng = np.random.default_rng(75)
+    complete = _rdm_items(rng)
+    partial = _rdm_items(rng, n_items=10, n_part=5, frac=0.6)
+    coarse = _rdm_items(rng, n_items=8, n_part=4, coarse=True)  # tied dissimilarities everywhere
+    flat = _rdm_items(rng, n_items=8, n_part=3)
+    flat.loc[flat["participant"] == "p1", "dissimilarity"] = 2.0  # a participant with one answer: NaN rho
+    nan_model = _rdm_items(rng, n_items=9, n_part=3)
+    first = (nan_model["image_a"] == "it00") & (nan_model["image_b"] == "it01")
+    nan_model.loc[first, ["model_dissimilarity", "model_b"]] = np.nan  # a pair the model gives no value
+    single = _rdm_items(rng, n_items=8, n_part=1)  # one participant: no leave-one-out mean
+    numeric = _rdm_items(rng, n_items=8, n_part=3)
+    numeric["participant"] = numeric["participant"].str.removeprefix("p").astype(int) * 10  # sorted as text
+    return {"complete": complete, "partial": partial, "coarse": coarse, "flat": flat, "nan_model": nan_model,
+            "single_participant": single, "numeric_participants": numeric}
+
+
+@pytest.mark.parametrize("case", list(_rdm_cases()))
+def test_rdm_ranked_once_and_compare_without_ceilings_equal_the_previous_scores(monkeypatch, case):
+    from psytwill.bench import rdm as R
+
+    items = _rdm_cases()[case]
+    a = items.drop(columns="model_b")
+    b = items.drop(columns="model_dissimilarity").rename(columns={"model_b": "model_dissimilarity"})
+    with np.errstate(all="ignore"):
+        new_s = R.summarize(a, n_boot=60, seed=2)
+        new_m, new_c = R.compare_rdm(a, b, n_boot=60, seed=2)
+        monkeypatch.setattr(R, "_scores", _rdm_scores_reference)
+        old_s = R.summarize(a, n_boot=60, seed=2)
+        old_m, old_c = R.compare_rdm(a, b, n_boot=60, seed=2)
+    _same(new_s, old_s)
+    _same(new_c, old_c)
+    pd.testing.assert_frame_equal(new_m, old_m)
+
+
+def test_rdm_ranked_vector_reranks_when_the_mask_changes():
+    from scipy.stats import rankdata
+
+    from psytwill.bench.rdm import _Ranked
+
+    v = np.array([3.0, 1.0, np.nan, 2.0, 2.0])
+    r = _Ranked(v)
+    m1 = np.array([True, True, False, True, True])
+    m2 = np.array([True, False, False, True, True])
+    np.testing.assert_array_equal(r.ranks(m1), rankdata(v[m1]))
+    np.testing.assert_array_equal(r.ranks(m2), rankdata(v[m2]))
+    np.testing.assert_array_equal(r.ranks(m1.copy()), rankdata(v[m1]))
