@@ -614,8 +614,7 @@ class BlockMap:
             return Wc @ self.block_components[:k].T
         V = self.block_components[:k].T  # (sum rank, k)
         S = np.full((Wc.shape[0], k), np.nan)
-        pats, inv = np.unique(present, axis=0, return_inverse=True)
-        inv = np.asarray(inv).ravel()
+        pats, inv = _unique_patterns(present)
         for p, pat in enumerate(pats):
             rows = np.flatnonzero(inv == p)
             if pat.all():
@@ -637,6 +636,19 @@ class BlockMap:
             S = (W - self.block_mean) @ self.block_components.T
             return S if k is None else S[:, :k]
         return self.scores_from_concat(W, k)
+
+
+def _unique_patterns(present: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``np.unique(present, axis=0, return_inverse=True)`` for a 2-D bool matrix, on packed rows.
+
+    Packing each row's bits (big-endian, zero-padded) keeps the rows' order, so
+    the patterns come back identical and in the same order; sorting the packed
+    rows is ~8x cheaper than sorting one byte per column.
+    """
+    packed = np.packbits(present, axis=1)
+    pats, inv = np.unique(packed, axis=0, return_inverse=True)
+    pats = np.unpackbits(pats, axis=1, count=present.shape[1]).astype(bool)
+    return pats, np.asarray(inv).ravel()
 
 
 def member_present(space: SpaceMatrix) -> np.ndarray:

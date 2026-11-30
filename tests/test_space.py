@@ -1759,3 +1759,89 @@ def test_legacy_structural_fill_places_the_row_but_is_not_presence(members):
                                     features=sp["b"].features))
     np.testing.assert_allclose(S, fit.project(filled)[0], atol=1e-12)  # placed through the sentinel
     assert not present["b"][:20].any() and present["b"][20:].all() and present["a"].all()
+
+
+# --------------------------------------------------------------------------
+# efficiency rewrites: each is pinned bit for bit to the implementation it replaced
+# --------------------------------------------------------------------------
+
+def _ref_scores_from_concat(bm, W, k=None):
+    """BlockMap.scores_from_concat as it was before patterns were deduplicated on packed rows."""
+    from psytwill.placement import EXISTS_TOL
+
+    k = bm.k_max if k is None else min(int(k), bm.k_max)
+    if k == 0:
+        return np.zeros((np.asarray(W).shape[0], 0))
+    Wc = np.asarray(W, dtype=float) - bm.block_mean
+    present = ~np.isnan(Wc)
+    if present.all():
+        return Wc @ bm.block_components[:k].T
+    V = bm.block_components[:k].T
+    S = np.full((Wc.shape[0], k), np.nan)
+    pats, inv = np.unique(present, axis=0, return_inverse=True)
+    inv = np.asarray(inv).ravel()
+    for p, pat in enumerate(pats):
+        rows = np.flatnonzero(inv == p)
+        if pat.all():
+            S[rows] = Wc[rows] @ V
+            continue
+        Vp = V[pat]
+        sv = np.linalg.svd(Vp, compute_uv=False) if Vp.size else np.zeros(0)
+        if sv.size < k or sv[-1] <= EXISTS_TOL:
+            continue
+        S[rows] = np.linalg.lstsq(Vp, Wc[np.ix_(rows, pat)].T, rcond=None)[0].T
+    return S
+
+
+def _gated_block(seed, n, dims, weighted=False, pairwise=False):
+    """A block map on synthetic members, and its concatenation with gated members masked."""
+    rng = np.random.default_rng(seed)
+    Z = rng.normal(size=(n, 8))
+    sp = {}
+    for i, d in enumerate(dims):
+        m = f"m{i}"
+        X = Z @ rng.normal(size=(8, d)) + 0.3 * rng.normal(size=(n, d))
+        sp[m] = SpaceMatrix(name=m, labels=[f"s{j:04d}" for j in range(n)], X=X,
+                            features=[f"{m}_{j:03d}" for j in range(d)])
+    gates = [rng.random(n) < 0.7 for _ in dims]
+    gates[0][:] = True
+    if pairwise:  # absent members on the fit rows too: the pairwise-covariance path
+        for i, m in enumerate(sp):
+            sp[m].X[~gates[i]] = np.nan
+    w = rng.uniform(0.2, 3.0, size=n) if weighted else None
+    bm = fit_block_map(sp, list(sp), np.arange(n), weights=w)
+    W = bm.concat(sp)
+    off = np.cumsum([0] + [bm.whiteners[m].rank for m in bm.members])
+    for i in range(1, len(dims)):
+        W[~gates[i], off[i]:off[i + 1]] = np.nan
+    return bm, W
+
+
+@pytest.mark.parametrize("seed,n,dims,weighted,pairwise", [
+    (0, 300, (6, 5, 4), False, False),
+    (1, 400, (10, 3, 2, 1), True, False),
+    (2, 250, (5, 5, 5), False, True),
+    (3, 350, (7, 4, 3), True, True),
+])
+def test_scores_from_concat_matches_the_unpacked_pattern_dedupe(seed, n, dims, weighted, pairwise):
+    bm, W = _gated_block(seed, n, dims, weighted, pairwise)
+    rng = np.random.default_rng(seed + 10)
+    W2 = W.copy()
+    W2[rng.random(W.shape) < 0.02] = np.nan  # a NaN inside a member's slice: its own pattern
+    W2[5] = np.nan  # an all-absent row
+    for X in (W, W2, W2[:1], W2[5:6], W2[:0]):
+        for k in (None, 1, 2, 3, bm.k_max - 1, bm.k_max + 5):
+            got, want = bm.scores_from_concat(X, k), _ref_scores_from_concat(bm, X, k)
+            assert got.shape == want.shape and got.dtype == want.dtype
+            np.testing.assert_array_equal(got, want)
+    # more columns than one byte holds, and widths that do and do not fill the last byte
+    from psytwill.space import _unique_patterns
+
+    for cols in (1, 7, 8, 9, 64, 203):
+        P = rng.random((500, cols)) < 0.5
+        P[::3] = P[0]  # duplicate rows
+        want_p, want_i = np.unique(P, axis=0, return_inverse=True)
+        got_p, got_i = _unique_patterns(P)
+        assert got_p.dtype == bool
+        np.testing.assert_array_equal(got_p, want_p)
+        np.testing.assert_array_equal(got_i, np.asarray(want_i).ravel())
