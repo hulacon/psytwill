@@ -141,7 +141,11 @@ def test_k_must_lie_below_x_rank(X_deficient):
 
 def _ref_matched_subspaces(X, k, target_share, *, n=1000, n_pool=20000, tol=0.01, gamma_grid=None,
                            sweep_reps=10, random_state=0):
-    """matched_subspaces as it was when the whole pool of draws was kept and sorted."""
+    """matched_subspaces as it was when the whole pool was kept and sorted, each share read as ||Xc Q||^2.
+
+    The result also carries ``pool_dist``, every draw's distance from the target, sorted, so a
+    test can check that its fixture has no near-tie at or above the cut.
+    """
     from psytwill.subspace import NULL_REL_TOL, MatchedSubspaces, _rng
 
     if not 0 < k < X.shape[1]:
@@ -187,8 +191,10 @@ def _ref_matched_subspaces(X, k, target_share, *, n=1000, n_pool=20000, tol=0.01
             f"target share {target_share:.4f} (tol {tol}); enlarge n_pool or lower n")
     bases = [Q for _, Q in cand[:n]]
     shares = np.array([float(((Xc @ Q) ** 2).sum() / tot) for Q in bases])
-    return MatchedSubspaces(bases=bases, shares=shares, target_share=float(target_share),
-                            gamma_bracket=(float(lo), float(hi)))
+    out = MatchedSubspaces(bases=bases, shares=shares, target_share=float(target_share),
+                           gamma_bracket=(float(lo), float(hi)))
+    out.pool_dist = np.array([c[0] for c in cand])
+    return out
 
 
 def _outcome(fn, X, k, share, **kw):
@@ -207,21 +213,32 @@ def _isotropic():
     return np.array(list(itertools.product((-1.0, 1.0), repeat=4)))
 
 
+def _assert_orthonormal(B):
+    np.testing.assert_allclose(B.T @ B, np.eye(B.shape[1]), atol=1e-12)
+
+
+def _min_principal_cos(A, B):
+    return float(np.linalg.svd(A.T @ B, compute_uv=False).min())
+
+
 @pytest.mark.parametrize("case", [
     dict(k=K, share=0.35, n=40, n_pool=400),
     dict(k=K, share=0.35, n=1, n_pool=50),
     dict(k=K, share=0.35, n=50, n_pool=50),  # the whole pool
     dict(k=1, share=0.02, n=30, n_pool=300, sweep_reps=3),
+    dict(k=K, share=0.1, n=30, n_pool=300, deficient=True),  # null directions; low-variance eigenvalues
     dict(k=K, share=0.35, n=40, n_pool=400, tol=1e-6),  # refused: the n-th nearest is too far
     dict(k=K, share=0.99, n=10, n_pool=50),  # refused: no gamma brackets the share
     dict(k=K, share=0.35, n=60, n_pool=50),  # refused: n > pool
     dict(k=D, share=0.35, n=10, n_pool=50),  # refused: k not below the columns
-    dict(k=2, share=0.5, n=25, n_pool=300, gamma_grid=np.linspace(-1, 1, 5), iso=True),  # ties
 ])
-def test_matched_subspaces_keeping_the_nearest_equals_sorting_the_whole_pool(X, case):
+def test_matched_subspaces_keeps_the_draws_the_full_sort_on_the_data_share_kept(X, X_deficient, case):
+    # the share is read in X's eigenbasis and bases are formed for the kept draws only: on fixtures
+    # with no near-tie at or above the cut, the same draws are kept in the same order, their shares
+    # agree with ||Xc Q||^2 to rounding, and each basis spans the same subspace (rotated within it)
     case = dict(case)
     k, share = case.pop("k"), case.pop("share")
-    Xi = _isotropic() if case.pop("iso", False) else X
+    Xi = X_deficient if case.pop("deficient", False) else X
     got = _outcome(matched_subspaces, Xi, k, share, **case)
     want = _outcome(_ref_matched_subspaces, Xi, k, share, **case)
     assert got[0] == want[0]
@@ -229,11 +246,34 @@ def test_matched_subspaces_keeping_the_nearest_equals_sorting_the_whole_pool(X, 
         assert got[1:] == want[1:]
         return
     g, w = got[1], want[1]
-    assert len(g.bases) == len(w.bases) == max(case["n"], 0)
+    n = case["n"]
+    gaps = np.diff(w.pool_dist[:n + 1])
+    assert gaps.size == 0 or gaps.min() > 1e-9  # no near-tie: the order is determined
+    assert len(g.bases) == len(w.bases) == n
     for a, b in zip(g.bases, w.bases):
-        np.testing.assert_array_equal(a, b)
-    np.testing.assert_array_equal(g.shares, w.shares)
+        assert a.shape == b.shape
+        _assert_orthonormal(a)
+        assert _min_principal_cos(a, b) >= 1 - 1e-10
+    np.testing.assert_allclose(g.shares, w.shares, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(g.shares, [captured_share(Xi, B) for B in g.bases], rtol=1e-12, atol=0)
     assert g.gamma_bracket == w.gamma_bracket and g.target_share == w.target_share
+    assert got[2] == want[2]  # the draw after: the stream was consumed identically
+
+
+def test_matched_subspaces_on_exact_ties_keeps_valid_draws_from_the_same_stream():
+    # an isotropic X ties every draw's share to the ulp, so which tied draw is kept may differ
+    # from the full sort; what is kept is still a valid match from the same stream of draws
+    Xi = _isotropic()
+    kw = dict(n=25, n_pool=300, gamma_grid=np.linspace(-1, 1, 5))
+    got = _outcome(matched_subspaces, Xi, 2, 0.5, **kw)
+    want = _outcome(_ref_matched_subspaces, Xi, 2, 0.5, **kw)
+    assert got[0] == want[0] == "ok"
+    g, w = got[1], want[1]
+    assert len(g.bases) == 25 and g.gamma_bracket == w.gamma_bracket
+    for B in g.bases:
+        _assert_orthonormal(B)
+    np.testing.assert_allclose(g.shares, 0.5, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(g.shares, [captured_share(Xi, B) for B in g.bases], rtol=1e-12, atol=0)
     assert got[2] == want[2]
 
 
