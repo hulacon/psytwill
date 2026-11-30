@@ -3,7 +3,9 @@
 import argparse
 import csv
 import importlib.util
+import io
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -724,3 +726,368 @@ def test_clips_that_yield_no_frames_are_listed_at_the_end_of_the_run(tmp_path, m
     stage.stage_avcaps_frames(_args(tmp_path, force=False, frame_units=None))
     out = capsys.readouterr().out
     assert "1 clip(s) yielded no frames" in out and "222" in out and "--force" in out
+
+
+# ---- gigaspeech pilot: only the kept groups' audio is read ---------------------------------
+
+def _adapt_gigaspeech_reference(args):
+    """The adapter as it was before a pilot read only its own groups' audio (every budgeted segment)."""
+    import pyarrow.parquet as pq
+
+    shards = sorted((args.scratch_root / "gigaspeech" / "parquet-data" / "s").glob("train-*.parquet"))
+    if not shards:
+        sys.exit("ERROR: no GigaSpeech S parquet shards under the scratch root — fetch.py gigaspeech first")
+    meta_cols = ["segment_id", "speaker", "text", "begin_time", "end_time",
+                 "audio_id", "title", "source", "category"]
+    PODCAST = 1
+    episodes: dict[str, list] = {}
+    for shard in shards:
+        d = pq.read_table(shard, columns=meta_cols).to_pydict()
+        for i in range(len(d["segment_id"])):
+            if d["source"][i] != PODCAST:
+                continue
+            episodes.setdefault(d["audio_id"][i], []).append(
+                (d["begin_time"][i], d["segment_id"][i], d["end_time"][i], d["text"][i],
+                 d["speaker"][i], d["title"][i], d["category"][i]))
+    budget = args.budget_hours * 3600.0
+    total = 0.0
+    groups = []
+    wanted: set[str] = set()
+    for aid in sorted(episodes):
+        rows = sorted(episodes[aid])
+        dur = sum(e - b for b, _, e, *_ in rows)
+        if total + dur > budget:
+            continue
+        total += dur
+        segs = [stage.Segment(segment=stage.slug(sid), group=aid, duration=float(e - b),
+                              text=stage.normalize_gigaspeech_text(t),
+                              extra={"segment_id": sid, "episode": aid, "speaker": spk,
+                                     "title": title, "category": cat,
+                                     "source_begin": b, "source_end": e})
+                for b, sid, e, t, spk, title, cat in rows]
+        groups.append((aid, segs))
+        wanted.update(s.extra["segment_id"] for s in segs)
+    audio: dict[str, bytes] = {}
+    if not args.dry_run:
+        for shard in shards:
+            t = pq.read_table(shard, columns=["segment_id", "audio"],
+                              filters=[("segment_id", "in", list(wanted))])
+            for sid, a in zip(t.column("segment_id").to_pylist(), t.column("audio").to_pylist()):
+                audio[sid] = a["bytes"]
+        missing = wanted - set(audio)
+        if missing:
+            sys.exit(f"ERROR: {len(missing)} selected segments have no audio rows (e.g. {sorted(missing)[:3]})")
+    return stage.RATES["gigaspeech"], [("pod-", groups)], \
+        lambda seg, sr: stage.sf_decode(audio[seg.extra["segment_id"]], sr)
+
+
+def _gigaspeech_shards(root: Path, n_episodes=6, n_segments=3):
+    """Synthetic GigaSpeech S shards: podcast and non-podcast episodes, rows shuffled across shards."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    sf = pytest.importorskip("soundfile")
+    out = root / "gigaspeech" / "parquet-data" / "s"
+    out.mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    rows = []
+    for e in range(n_episodes):
+        for s in range(n_segments):
+            buf = io.BytesIO()
+            sf.write(buf, (rng.standard_normal(1600 + 160 * s) * 0.1).astype("float32"), 16000,
+                     format="WAV", subtype="PCM_16")
+            rows.append(dict(segment_id=f"POD{e:010d}_S{s:07d}", speaker="N/A", text=f"WORD {e} {s} <COMMA>",
+                             begin_time=0.5 * s, end_time=0.5 * s + 0.1 + 0.01 * s, audio_id=f"POD{e:010d}",
+                             title="t", source=2 if e == 1 else 1, category=0,
+                             audio={"bytes": buf.getvalue(), "path": None}))
+    order = rng.permutation(len(rows))
+    rows = [rows[i] for i in order]
+    for k in range(3):
+        pq.write_table(pa.Table.from_pylist(rows[k::3]), out / f"train-{k:05d}-of-00003.parquet")
+
+
+def _audio_of(decode) -> dict:
+    (cell,) = [c for c in decode.__closure__ if isinstance(c.cell_contents, dict)]
+    return cell.cell_contents
+
+
+@pytest.mark.parametrize("max_groups", [None, 1, 2, 50])
+@pytest.mark.parametrize("budget", [1000.0, 0.7 / 3600])
+def test_gigaspeech_pilot_reads_only_its_groups_and_matches_the_full_read(tmp_path, max_groups, budget):
+    _gigaspeech_shards(tmp_path)
+    args = argparse.Namespace(scratch_root=tmp_path, budget_hours=budget, dry_run=False, max_groups=max_groups)
+    sr, plans, decode = stage.adapt_gigaspeech(args)
+    sr0, plans0, decode0 = _adapt_gigaspeech_reference(args)
+    assert sr == sr0 and plans == plans0  # same groups, segments, order and columns
+    kept = [s for _, segs in (stage.pilot_groups(plans[0][1], max_groups) if max_groups else plans[0][1])
+            for s in segs]
+    assert set(_audio_of(decode)) == {s.extra["segment_id"] for s in kept}
+    for s in kept:
+        a, b = decode(s, sr), decode0(s, sr)
+        assert a.dtype == b.dtype and np.array_equal(a, b)
+
+
+def test_gigaspeech_dry_run_reads_no_audio(tmp_path):
+    _gigaspeech_shards(tmp_path)
+    args = argparse.Namespace(scratch_root=tmp_path, budget_hours=1000.0, dry_run=True, max_groups=2)
+    _, plans, decode = stage.adapt_gigaspeech(args)
+    assert _audio_of(decode) == {} and plans == _adapt_gigaspeech_reference(args)[1]
+
+
+def test_pilot_groups_skips_empty_groups_as_staging_did():
+    groups = [("a", []), ("b", ["x"]), ("c", ["y"]), ("d", ["z"])]
+    assert stage.pilot_groups(groups, 2) == [g for g in groups if g[1]][:2] == [("b", ["x"]), ("c", ["y"])]
+    assert stage.pilot_groups([], 3) == []
+
+
+# ---- carry: a packed unit's tables are parsed once for all its recordings --------------------
+
+def _carry_unit_reference(m, *, old, new_in, new_wav, force, dry_run, tally, rows_cache=None):
+    """``extract._carry_unit`` as it was before the per-unit row cache and the streamed copy."""
+    import hashlib
+
+    from psytwill import carry as cr
+
+    piece = cr.Piece(m["old_stimulus_id"], m["new_stimulus_id"], float(m["shift_sec"]),
+                     float(m["duration_sec"]))
+    unchanged = m["unchanged"] == "true"
+    old_dir = old / "features" / m["old_unit"]
+    new_dir = new_in.parent / "features" / m["new_unit"]
+    metas = sorted(old_dir.glob("*.meta.json"))
+    if not metas:
+        tally["units without features"] += 1
+        return
+    for meta in metas:
+        raw = meta.read_bytes()
+        sc = json.loads(raw)
+        model = ",".join(sc.get("models") or {}) or meta.name
+        ok, why = (True, "unchanged unit") if unchanged else cr.verdict(sc)
+        if not ok:
+            tally[f"not carried: {model} ({why})"] += 1
+            continue
+        target = new_dir / meta.name
+        if target.exists() and not force:
+            tally["already carried"] += 1
+            continue
+        outputs = sc.get("output") or {}
+        recorded = {k: Path(o["path"]) for k, o in outputs.items()}
+        paths = {str(p.parent): str(new_dir) for p in recorded.values()}
+        inp = (sc.get("input") or {}).get("path")
+        if inp and sc.get("extractor") == "aud2psy":
+            paths[inp] = new_wav
+        elif inp and sc.get("extractor") == "word2psy":
+            paths[inp] = str(new_in / f"{m['new_unit']}_transcript.csv")
+        tables, fields, notes = {}, {}, {}
+        if not unchanged:
+            read = {k: extract._csv_rows(old_dir / p.name) for k, p in recorded.items()}
+            fields = {k: f for k, (f, _) in read.items()}
+            try:
+                tables, notes = cr.slice_family(sc, {k: r for k, (_, r) in read.items()}, piece)
+            except ValueError as exc:
+                sys.exit(f"ERROR: {meta}: {exc}")
+            for k, v in notes.items():
+                tally[k.replace("_", " ")] += v
+            if sc.get("extractor") == "word2psy":
+                tr = new_in / f"{m['new_unit']}_transcript.csv"
+                want = extract._csv_rows(tr)[1] if tr.exists() else []
+                if [round(float(r["onset"]), 3) for r in want] != \
+                        [round(float(c["onset"]), 3) for c in tables["chunks"]]:
+                    sys.exit(f"ERROR: {meta}: carried chunks do not match {tr} row for row")
+        new = cr.carried_sidecar(sc, piece=piece, paths=paths, tables=tables, old_unit=m["old_unit"],
+                                 old_root=str(old), old_sha256=hashlib.sha256(raw).hexdigest(),
+                                 unchanged=unchanged, notes=notes)
+        problems = extract.check_sidecar(new, source=str(target))
+        if problems:
+            sys.exit("ERROR: carried sidecar fails the battery check:\n  " + "\n  ".join(problems))
+        tally[f"carried: {model}"] += 1
+        if dry_run:
+            continue
+        new_dir.mkdir(parents=True, exist_ok=True)
+        for k, p in recorded.items():
+            dst = new_dir / p.name
+            if unchanged:
+                tmp = dst.with_name(dst.name + ".part")
+                tmp.write_bytes((old_dir / p.name).read_bytes())
+                tmp.rename(dst)
+            else:
+                extract._write_rows(dst, fields[k], tables[k])
+        tmp = target.with_name(target.name + ".part")
+        tmp.write_text(json.dumps(new, indent=2) + "\n")
+        tmp.rename(target)
+
+
+def _tree(d: Path) -> dict:
+    return {str(p.relative_to(d)): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("n_items", [3, 6])
+@pytest.mark.parametrize("map_order", ["staged", "interleaved"])
+def test_carry_matches_the_uncached_carry_byte_for_byte(tmp_path, monkeypatch, capsys, n_items, map_order):
+    freqs = [220.0, 330.0, 440.0, 550.0, 660.0, 770.0]
+    items = [(chr(ord("a") + i), _tone([freqs[i]], 1.6 + 0.4 * i)) for i in range(n_items)]
+    old = _packed_root(tmp_path, monkeypatch, items)
+    _packed_features(old)
+    args = _restage_args(tmp_path, old)
+    stage.write_manifest("fma", stage.restage("fma", args), args)
+    new = tmp_path / "new" / "durable" / "fma"
+    rmap = new / "inputs" / stage.RECORDING_MAP
+    if map_order == "interleaved":  # a packed unit's rows not adjacent: the cache is rebuilt, never reused wrong
+        rows = list(csv.DictReader(open(rmap)))
+        rows = rows[-1:] + rows[:-1]
+        rows = rows[::2] + rows[1::2]
+        _write_csv(rmap, rows)
+    monkeypatch.setattr(extract, "ROOTS", argparse.Namespace(durable=new.parent), raising=False)
+    carry_args = argparse.Namespace(corpus="fma", unit_slice=None, force=False, dry_run=False, unkeyed="report")
+    runs = {}
+    for name, fn in (("reference", _carry_unit_reference), ("current", extract._carry_unit)):
+        shutil.rmtree(new / "features", ignore_errors=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(extract, "_carry_unit", fn)
+            capsys.readouterr()
+            assert extract.cmd_carry(carry_args) == 0
+            out1 = capsys.readouterr().out
+            extract.cmd_carry(argparse.Namespace(**{**vars(carry_args), "force": True}))  # a forced rerun
+            out2 = capsys.readouterr().out
+        runs[name] = (_tree(new / "features"), out1, out2)
+    ref, cur = runs["reference"], runs["current"]
+    assert ref[0] and sorted(ref[0]) == sorted(cur[0])
+    assert ref == cur
+    assert any(k.endswith("diarize_speakers.csv") for k in cur[0])  # a sliced family was carried
+    assert any(k.startswith("x-001/") and k.endswith("clap_frames.csv") for k in cur[0])  # a copied one
+
+
+def test_carry_parses_each_packed_table_once(tmp_path, monkeypatch):
+    items = [(c, _tone([220.0 + 110 * i], 1.6)) for i, c in enumerate("abcd")]
+    old = _packed_root(tmp_path, monkeypatch, items)
+    _packed_features(old)
+    args = _restage_args(tmp_path, old)
+    stage.write_manifest("fma", stage.restage("fma", args), args)
+    new = tmp_path / "new" / "durable"
+    monkeypatch.setattr(extract, "ROOTS", argparse.Namespace(durable=new), raising=False)
+    seen: list[Path] = []
+    real = extract._csv_rows
+    monkeypatch.setattr(extract, "_csv_rows", lambda p: seen.append(Path(p)) or real(p))
+    extract.cmd_carry(argparse.Namespace(corpus="fma", unit_slice=None, force=False, dry_run=False,
+                                         unkeyed="report"))
+    packed = [p for p in seen if p.parent.name == "x-000"]
+    assert packed and len(packed) == len(set(packed))  # three recordings, each table parsed once
+
+
+# ---- avcaps probes run a few at a time, in order ---------------------------------------------
+
+def _jittered(fn, seed=0):
+    """``fn`` with a random short delay, so parallel calls finish out of order."""
+    import random
+    import time
+
+    rng = random.Random(seed)
+    delays = {}
+
+    def wrapped(p):
+        time.sleep(delays.setdefault(str(p), rng.uniform(0, 0.01)))
+        return fn(p)
+    return wrapped
+
+
+class _ProbeFail(RuntimeError):
+    pass
+
+
+def _fake_duration(fail=()):
+    def duration(p):
+        name = Path(p).stem
+        if name in fail:
+            raise _ProbeFail(f"ffprobe failed on {name}")
+        return 1.0 + int(name[1:]) / 7
+    return duration
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 9, 40])
+def test_probe_map_keeps_the_serial_order_and_values(n):
+    paths = [Path(f"/x/v{i:03d}.mp4") for i in range(n)]
+    fn = _fake_duration()
+    assert stage.probe_map(_jittered(fn), paths) == [fn(p) for p in paths]
+    assert stage.probe_map(_jittered(fn), (p for p in paths)) == [fn(p) for p in paths]  # a generator
+
+
+@pytest.mark.parametrize("fail", [("v005",), ("v003", "v017"), ("v000",), ("v039",)])
+def test_probe_map_raises_the_first_failure_in_path_order(fail):
+    paths = [Path(f"/x/v{i:03d}.mp4") for i in range(40)]
+    fn = _fake_duration(fail)
+    with pytest.raises(_ProbeFail) as serial:
+        [fn(p) for p in paths]
+    with pytest.raises(_ProbeFail) as parallel:
+        stage.probe_map(_jittered(fn), paths)
+    assert str(parallel.value) == str(serial.value) == f"ffprobe failed on {min(fail)}"
+
+
+def _adapt_avcaps_reference(args):
+    root = args.scratch_root / "avcaps"
+    plans = []
+    for split in stage.AVCAPS_SPLITS:
+        groups = []
+        for native, path in stage._avcaps_videos(root, split).items():
+            groups.append((native, [stage.Segment(segment=native, group=native,
+                                                  duration=stage.media_duration(path),
+                                                  extra={"path": str(path), "split": split})]))
+        plans.append((f"{split}-", groups))
+    return stage.RATES["avcaps"], plans
+
+
+def _fake_avcaps(monkeypatch, n=12, fail=()):
+    vids = {s: {f"v{k:03d}": Path(f"/x/{s}/v{k:03d}.mp4") for k in range(i, n, 3)}
+            for i, s in enumerate(stage.AVCAPS_SPLITS)}
+    monkeypatch.setattr(stage, "_avcaps_videos", lambda root, split: dict(sorted(vids[split].items())))
+    monkeypatch.setattr(stage, "media_duration", _jittered(_fake_duration(fail)))
+    return vids
+
+
+def test_avcaps_audio_plan_matches_the_serial_probe(tmp_path, monkeypatch):
+    _fake_avcaps(monkeypatch)
+    args = _args(tmp_path)
+    sr, plans, _ = stage.adapt_avcaps(args)
+    assert (sr, plans) == _adapt_avcaps_reference(args)
+    _fake_avcaps(monkeypatch, fail=("v004", "v007"))
+    with pytest.raises(_ProbeFail, match="v004"):
+        stage.adapt_avcaps(args)
+
+
+def test_avcaps_frames_plan_matches_the_serial_probe(tmp_path, monkeypatch, capsys):
+    import types
+
+    sizes = {k: (64 + 16 * (k % 2), 48) for k in range(12)}
+    fake = types.ModuleType("viz2psy.video")
+    fake.get_video_info = _jittered(lambda p: {"width": sizes[int(Path(p).stem[1:])][0],
+                                               "height": sizes[int(Path(p).stem[1:])][1]}, seed=1)
+    monkeypatch.setitem(sys.modules, "viz2psy.video", fake)
+    vids = _fake_avcaps(monkeypatch)
+    want = [(n, "{}x{}".format(*sizes[int(n[1:])]), _fake_duration()(p))
+            for s in stage.AVCAPS_SPLITS for n, p in sorted(vids[s].items())]
+    seen = []
+    monkeypatch.setattr(stage, "plan_frame_units", lambda plan_in: seen.append(plan_in) or [])
+    dry = argparse.Namespace(scratch_root=tmp_path / "scratch", durable_root=tmp_path / "durable",
+                             dry_run=True, force=False, frame_units=None)
+    stage.stage_avcaps_frames(dry)
+    assert seen == [want]
+    # a clip whose header read fails stops the plan at the first such clip in order, as before
+    bad = {"v002", "v010"}
+    fake.get_video_info = _jittered(lambda p: (_ for _ in ()).throw(_ProbeFail(f"no header {Path(p).stem}"))
+                                    if Path(p).stem in bad else {"width": 4, "height": 4}, seed=2)
+    with pytest.raises(_ProbeFail, match="no header v010"):  # val (.., v010) is probed before test (v002, ..)
+        stage.stage_avcaps_frames(dry)
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg") or not __import__("shutil").which("ffprobe"),
+                    reason="ffmpeg/ffprobe not on PATH")
+def test_media_durations_of_real_mp4s_match_serially_and_in_parallel(tmp_path):
+    import subprocess
+
+    paths = []
+    for k in range(5):
+        p = tmp_path / f"v{k}.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"testsrc=size=32x24:rate=10:duration={1 + 0.3 * k}", "-c:v", "mpeg4", str(p)], check=True)
+        paths.append(p)
+    serial = [stage.media_duration(p) for p in paths]
+    assert stage.probe_map(stage.media_duration, paths) == serial
+    with pytest.raises(subprocess.CalledProcessError):
+        stage.probe_map(stage.media_duration, paths + [tmp_path / "missing.mp4"])

@@ -78,6 +78,7 @@ import csv
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1249,18 +1250,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
 def _dir_stems(directory: Path) -> list[str]:
     """Every cell stem any source writes into `directory`, longest first.
 
-    Built once for the whole tree (one pass over every source's units), not
-    per directory — each `units()` call globs a media directory on GPFS.
+    Built once per corpus (one pass over that corpus's sources' units), not
+    per directory — each `units()` call globs a media directory on GPFS. A
+    unit's directory is always under `<durable>/<its source's corpus>/`, so
+    the other corpora's sources cannot write into it and are not scanned.
     """
     cache = _dir_stems.cache  # type: ignore[attr-defined]
-    if not cache:
+    parts = directory.relative_to(ROOTS.durable).parts if directory.is_relative_to(ROOTS.durable) else ()
+    if not parts:
+        return []
+    corpus = parts[0]
+    if corpus not in cache:
         by_dir: dict[Path, set[str]] = {}
         for s_ in build_sources():
+            if s_.corpus != corpus:
+                continue
             for u in s_.units():
                 by_dir.setdefault(u.out_dir, set()).update(stem_for(s_, u, m).stem for m in s_.models)
-        for d, stems in by_dir.items():
-            cache[d] = sorted(stems, key=len, reverse=True)
-    return cache.get(directory, [])
+        cache[corpus] = {d: sorted(stems, key=len, reverse=True) for d, stems in by_dir.items()}
+    return cache[corpus].get(directory, [])
 
 
 _dir_stems.cache = {}  # type: ignore[attr-defined]
@@ -1343,10 +1351,13 @@ def cmd_aggregate(args: argparse.Namespace) -> int:
     # a group holds every unit of its (corpus, source) for every model of its
     # table; incomplete ones are reported and left unbuilt unless --allow-partial
     complete: dict[tuple[str, str, str], list[Path]] = {}
+    n_units_of: dict[tuple[str, str], int] = {}  # a source's units, listed once for all its tables
     for key, paths in groups.items():
         corpus, source, table = key
-        src = next(s_ for s_ in build_sources() if s_.corpus == corpus and s_.source == source)
-        n_units = len(src.units())
+        if (corpus, source) not in n_units_of:
+            src = next(s_ for s_ in build_sources() if s_.corpus == corpus and s_.source == source)
+            n_units_of[corpus, source] = len(src.units())
+        n_units = n_units_of[corpus, source]
         short = {m: len(u) for m, u in sorted(units_of[key].items()) if len(u) < n_units}
         if short and not args.allow_partial:
             done = ", ".join(f"{m} {n}/{n_units}" for m, n in short.items())
@@ -1674,9 +1685,23 @@ def _write_rows(path: Path, fields: list[str], rows: list[dict]) -> None:
 
 
 def _carry_unit(m: dict, *, old: Path, new_in: Path, new_wav: str, force: bool,
-                dry_run: bool, tally: dict) -> None:
-    """Carry one recording-map row's families (see psytwill.carry)."""
+                dry_run: bool, tally: dict, rows_cache: dict | None = None) -> None:
+    """Carry one recording-map row's families (see psytwill.carry).
+
+    ``rows_cache`` ({path: (fields, rows)}) holds the packed unit's parsed tables
+    across its recordings; the caller clears it when the packed unit changes.
+    The slicers copy every row they change, so the cached rows are never altered.
+    It holds every carried family's tables of the packed unit at once, so the
+    peak is their sum rather than the largest one table.
+    """
     from psytwill import carry as cr
+
+    def rows_of(path: Path) -> tuple[list[str], list[dict]]:
+        if rows_cache is None:
+            return _csv_rows(path)
+        if path not in rows_cache:
+            rows_cache[path] = _csv_rows(path)
+        return rows_cache[path]
 
     piece = cr.Piece(m["old_stimulus_id"], m["new_stimulus_id"], float(m["shift_sec"]),
                      float(m["duration_sec"]))
@@ -1711,7 +1736,7 @@ def _carry_unit(m: dict, *, old: Path, new_in: Path, new_wav: str, force: bool,
         fields: dict[str, list[str]] = {}
         notes: dict = {}
         if not unchanged:
-            read = {k: _csv_rows(old_dir / p.name) for k, p in recorded.items()}
+            read = {k: rows_of(old_dir / p.name) for k, p in recorded.items()}
             fields = {k: f for k, (f, _) in read.items()}
             try:
                 tables, notes = cr.slice_family(sc, {k: r for k, (_, r) in read.items()}, piece)
@@ -1739,7 +1764,7 @@ def _carry_unit(m: dict, *, old: Path, new_in: Path, new_wav: str, force: bool,
             dst = new_dir / p.name
             if unchanged:
                 tmp = dst.with_name(dst.name + ".part")
-                tmp.write_bytes((old_dir / p.name).read_bytes())
+                shutil.copyfile(old_dir / p.name, tmp)  # streamed, never held in memory
                 tmp.rename(dst)
             else:
                 _write_rows(dst, fields[k], tables[k])
@@ -1805,11 +1830,15 @@ def cmd_carry(args: argparse.Namespace) -> int:
     wavs = {u.id: u.inputs[0] for u in _staged_units(corpus)}
     mrows = _unit_slice(mrows, args.unit_slice)
     tally: Counter = Counter()
+    cache: dict = {}
+    cached_unit = None
     for m in mrows:
         if m["new_unit"] not in wavs:
             sys.exit(f"ERROR: {m['new_unit']} is in the recording map but not in {new / 'inputs' / 'units.csv'}")
+        if m["old_unit"] != cached_unit:  # a packed unit's tables are parsed once for all its recordings
+            cache, cached_unit = {}, m["old_unit"]
         _carry_unit(m, old=old, new_in=new / "inputs", new_wav=wavs[m["new_unit"]],
-                    force=args.force, dry_run=args.dry_run, tally=tally)
+                    force=args.force, dry_run=args.dry_run, tally=tally, rows_cache=cache)
     print(f"{corpus}: {len(mrows)} recording(s) from {old}" + (" (dry run: nothing written)" if args.dry_run else ""))
     for k in sorted(tally):
         print(f"  {k}: {tally[k]}")

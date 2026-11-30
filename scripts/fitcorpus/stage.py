@@ -240,6 +240,26 @@ def media_duration(path: Path) -> float:
         return float(r.stdout.strip())
 
 
+#: Probes (ffprobe runs, video header reads) in flight at once. Each is mostly process
+#: start-up and file-system wait, so a few overlap well even on one CPU.
+PROBE_WORKERS = 8
+
+
+def probe_map(fn, paths) -> list:
+    """``[fn(p) for p in paths]`` with up to PROBE_WORKERS calls in flight.
+
+    Results keep the order of ``paths``, and a failure raises as the serial loop
+    would: the first failing path in order, with its own exception.
+    """
+    paths = list(paths)
+    if len(paths) < 2:
+        return [fn(p) for p in paths]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(paths))) as ex:
+        return list(ex.map(fn, paths))
+
+
 # ---------------------------------------------------------------------------
 # Corpus adapters: each returns (sample_rate, [(unit_prefix, groups)], decode)
 #   groups = [(group_key, [Segment])] in packing order; Segment.extra carries
@@ -267,6 +287,11 @@ def check_heldout_root(corpus: str, split: str, durable_root: Path) -> None:
 def _numbered_dirs(d: Path) -> list[Path]:
     """LibriSpeech speaker / chapter directories in numeric order; strays (.DS_Store) skipped."""
     return sorted((p for p in d.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: int(p.name))
+
+
+def pilot_groups(groups: list, max_groups: int) -> list:
+    """A pilot's groups (``--max-groups N``): the first N groups of a plan that hold a segment."""
+    return [g for g in groups if g[1]][:max_groups]
 
 
 def adapt_librispeech(args) -> tuple[int, list[tuple[str, list]], object]:
@@ -333,6 +358,10 @@ def adapt_gigaspeech(args) -> tuple[int, list[tuple[str, list]], object]:
         wanted.update(s.extra["segment_id"] for s in segs)
     print(f"gigaspeech: {len(episodes)} podcast episodes in S, {len(groups)} taken, "
           f"{total / 3600:.1f} h of {args.budget_hours} h budget, {len(wanted)} segments")
+    max_groups = getattr(args, "max_groups", None)
+    if max_groups:  # a pilot decodes only the groups stage_recordings keeps: read only their audio
+        # (so a pilot checks the audio of its own groups only, not of the whole budget)
+        wanted = {s.extra["segment_id"] for _, segs in pilot_groups(groups, max_groups) for s in segs}
     audio: dict[str, bytes] = {}
     if not args.dry_run:
         for shard in shards:
@@ -514,9 +543,10 @@ def adapt_avcaps(args) -> tuple[int, list[tuple[str, list]], object]:
     root = args.scratch_root / "avcaps"
     plans = []
     for split in AVCAPS_SPLITS:
+        videos = _avcaps_videos(root, split)
         groups = []
-        for native, path in _avcaps_videos(root, split).items():
-            groups.append((native, [Segment(segment=native, group=native, duration=media_duration(path),
+        for (native, path), dur in zip(videos.items(), probe_map(media_duration, videos.values())):
+            groups.append((native, [Segment(segment=native, group=native, duration=dur,
                                             extra={"path": str(path), "split": split})]))
         print(f"avcaps {split}: {len(groups)} clips")
         plans.append((f"{split}-", groups))
@@ -614,12 +644,16 @@ def stage_avcaps_frames(args) -> None:
 
     root = args.scratch_root / "avcaps"
     inputs = args.durable_root / "avcaps" / "inputs" / "frames"
+    def probe(path: Path) -> tuple[str, float]:
+        info = get_video_info(path)
+        return f"{info['width']}x{info['height']}", media_duration(path)
+
     paths, plan_in = {}, []
     for split in AVCAPS_SPLITS:
-        for native, path in _avcaps_videos(root, split).items():
-            info = get_video_info(path)
+        videos = _avcaps_videos(root, split)
+        for (native, path), (size, dur) in zip(videos.items(), probe_map(probe, videos.values())):
             paths[native] = path
-            plan_in.append((native, f"{info['width']}x{info['height']}", media_duration(path)))
+            plan_in.append((native, size, dur))
     units = plan_frame_units(plan_in)
     print(f"avcaps frames: {len(paths)} clips, {len({s for _, s, _ in plan_in})} frame sizes "
           f"-> {len(units)} units of <= ~{FRAME_UNIT} frames")
@@ -784,7 +818,7 @@ def stage_recordings(corpus: str, args) -> list[dict]:
     max_groups = getattr(args, "max_groups", None)
     for prefix, groups in plans:
         if max_groups:  # a pilot: the first N groups of each plan (per voice / genre / ...)
-            groups = [g for g in groups if g[1]][:max_groups]
+            groups = pilot_groups(groups, max_groups)
         if layout == "per-item":
             units.extend(item_units(groups, hop=HOP, gap=GAPS.get(corpus, GAP), unit_prefix=prefix))
         else:

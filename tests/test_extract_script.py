@@ -923,3 +923,124 @@ def test_an_interrupted_ava_ids_table_is_rewritten_by_the_next_run(tmp_path, mon
     assert extract._ensure_ava_ids() == 3
     with open(durable / "ava" / "inputs" / "ids.csv", newline="") as f:
         assert len(list(csv.DictReader(f))) == 3
+
+
+# ---- _dir_stems scans only the corpus whose directory is asked for ------------------------------
+
+def _dir_stems_reference(directory):
+    """``_dir_stems`` as it was: one pass over every source of every corpus."""
+    by_dir: dict = {}
+    for s_ in extract.build_sources():
+        for u in s_.units():
+            by_dir.setdefault(u.out_dir, set()).update(extract.stem_for(s_, u, m).stem for m in s_.models)
+    return {d: sorted(stems, key=len, reverse=True) for d, stems in by_dir.items()}
+
+
+def _every_source_tree(tmp_path):
+    """A durable + media tree in which every source of build_sources() has units."""
+    import os
+
+    durable, media = tmp_path / "durable", tmp_path / "media"
+    staged = [*extract.STAGED_CURATED, *extract.STAGED_WHISPER, *extract.STAGED_MUSIC, *extract.STAGED_CLIPS]
+    for c in staged:
+        d = durable / c / "inputs"
+        (d / "captions").mkdir(parents=True)
+        (d / "units.csv").write_text("unit,stimulus_id,path\n" + "".join(
+            f"u{k:03d},ext-{c}-u{k:03d},/nowhere/{c}/u{k:03d}.wav\n" for k in range(3)))
+        for ctype in extract.CAPTION_TYPES.get(c, ()):
+            (d / "captions" / f"{ctype}-000.csv").write_text("stimulus_id,caption\n")
+    fr = durable / "avcaps" / "inputs" / "frames"
+    fr.mkdir(parents=True)
+    (durable / "avcaps" / "inputs" / "frames_units.csv").write_text("unit\n64x48-000\n")
+    (fr / "64x48-000.csv").write_text("stimulus_id,clip_stimulus_id,time,path\nf,c,0.000,/nowhere/f.png\n")
+    for split in extract.AVCAPS_SPLITS:
+        d = media / "avcaps" / f"{split}_videos" / f"{split}_videos"
+        d.mkdir(parents=True)
+        (d / f"{split}0001.mp4").touch()
+    annex = tmp_path / "annex"
+    annex.mkdir()
+    for corpus in ("movie10", "friends"):
+        d = media / "cneuromod" / "algonauts_2025.competitors" / "stimuli" / "movies" / corpus / "s1"
+        d.mkdir(parents=True)
+        (annex / corpus).touch()
+        os.symlink(annex / corpus, d / f"{corpus}_s01e01a.mkv")
+    (media / "blender").mkdir(parents=True)
+    (media / "blender" / "big-buck-bunny.mkv").touch()
+    for kind, suffix in (("video", ".mkv"), ("audio", ".flac")):
+        (durable / "ava" / "inputs" / kind).mkdir(parents=True)
+        (durable / "ava" / "inputs" / kind / f"-AbC_dEf01{suffix}").touch()
+    return types.SimpleNamespace(durable=durable, media=media, scratch=None, nsd_hdf5=tmp_path / "nsd.hdf5")
+
+
+def test_every_unit_directory_sits_under_its_sources_corpus(tmp_path, monkeypatch):
+    roots = _every_source_tree(tmp_path)
+    monkeypatch.setattr(extract, "ROOTS", roots, raising=False)
+    seen = set()
+    for s_ in extract.build_sources():
+        units = s_.units()
+        assert units, f"{s_.key}: the fixture gives every source units"
+        for u in units:
+            assert u.out_dir.relative_to(roots.durable).parts[0] == s_.corpus, (s_.key, u.out_dir)
+        seen.add(s_.corpus)
+    assert seen == {s_.corpus for s_ in extract.build_sources()}
+
+
+def test_dir_stems_per_corpus_matches_the_whole_tree_scan(tmp_path, monkeypatch):
+    roots = _every_source_tree(tmp_path)
+    monkeypatch.setattr(extract, "ROOTS", roots, raising=False)
+    monkeypatch.setattr(extract._dir_stems, "cache", {}, raising=False)
+    ref = _dir_stems_reference(None)
+    assert len({d.relative_to(roots.durable).parts[0] for d in ref}) > 5
+    for d, stems in ref.items():
+        got = extract._dir_stems(d)
+        assert sorted(got) == sorted(stems)
+        assert [len(n) for n in got] == sorted((len(n) for n in got), reverse=True)  # longest first
+    assert extract._dir_stems(roots.durable / "librispeech" / "features" / "nope") == []
+    assert extract._dir_stems(tmp_path / "elsewhere" / "librispeech") == []
+    assert extract._dir_stems(roots.durable) == []
+
+
+def test_dir_stems_lists_only_the_asked_corpus(tmp_path, monkeypatch):
+    roots = _every_source_tree(tmp_path)
+    monkeypatch.setattr(extract, "ROOTS", roots, raising=False)
+    monkeypatch.setattr(extract._dir_stems, "cache", {}, raising=False)
+    listed = []
+    real = extract.build_sources
+
+    def counting():
+        out = real()
+        for s_ in out:
+            s_.units_fn = (lambda f, k: lambda: listed.append(k) or f())(s_.units_fn, s_.key)
+        return out
+    monkeypatch.setattr(extract, "build_sources", counting)
+    extract._dir_stems(roots.durable / "fma" / "features" / "u000")
+    extract._dir_stems(roots.durable / "fma" / "features" / "u001")
+    assert listed == ["fma/audio"]
+
+
+def test_aggregate_lists_a_sources_units_once_for_all_its_tables(tmp_path, monkeypatch, capsys):
+    durable = tmp_path / "durable"
+    units = [extract.Unit(id=f"u{i}", out_dir=durable / "c" / "features" / f"u{i}") for i in range(2)]
+    calls = []
+    src = extract.Source("c", "audio", "aud2psy", "", ["clip", "gist"], "synthetic",
+                         lambda: calls.append(1) or units)
+    done = {("u0", "clip"), ("u1", "clip"), ("u0", "gist")}
+    for u in units:
+        u.out_dir.mkdir(parents=True)
+        for m in src.models:
+            if (u.id, m) in done:
+                for t in ("", "_frames", "_events"):
+                    (u.out_dir / f"{m}{t}.csv").write_text(f"stimulus_id,{m}_000\nx,1\n")
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable, scratch=None, nsd_hdf5=None),
+                        raising=False)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "is_done", lambda stem, *_: (stem.parent.name, stem.stem) in done)
+    monkeypatch.setattr(extract._dir_stems, "cache", {}, raising=False)
+    args = argparse.Namespace(model=None, skip_model=None, unit=None, unit_index=None, corpus=None, source=None,
+                              allow_partial=False, dry_run=True, redo=False, fail_fast=False)
+    n_before = len(calls)
+    assert extract.cmd_aggregate(args) == 1
+    out = capsys.readouterr().out
+    for table in ("main", "frames", "events"):
+        assert f"INCOMPLETE c/audio/{table}: units done per model gist 1/2" in out
+    assert len(calls) - n_before == 3  # _filtered, _dir_stems, and the check once (was once per table)
