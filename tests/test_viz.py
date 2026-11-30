@@ -1089,3 +1089,17 @@ def test_words_lane_reads_theme_tokens_once_and_colours_as_before(tmp_path):
         assert run["n"] < 30
     assert [r["hot"] for r in out] == [123, 123, -1, -1]
     assert out[0]["want"].count("--word-hot") == 1
+
+
+def test_a_chunk_family_before_a_time_family_keeps_the_stamp_reference(
+        features_dir, films_three_chunks):
+    # families are read in file-name order: family "aaa"'s chunk table comes
+    # before family "zzz"'s frames table, whose stamp needs the battery
+    pd.DataFrame(_family_rows("film-a", "aaa_l", 3, 3, chunk0=100, modality="text"),
+                 columns=COLUMNS).to_parquet(
+        features_dir / "movies_aaa_transcript_chunks_features.parquet")
+    pd.DataFrame(_family_rows("film-a", "zzz_v", 3, 6), columns=COLUMNS).to_parquet(
+        features_dir / "movies_zzz_frames_features.parquet")
+    media = {"film-a": M.film_media(films_three_chunks / "film-a")}
+    out = M.compute_family_projections(features_dir, media)["film-a"]
+    assert sorted(e["family"] for e in out) == ["aaa", "zzz"]

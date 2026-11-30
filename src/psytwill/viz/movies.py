@@ -464,9 +464,9 @@ def compute_family_projections(features_dir: Path,
             # the film's first chunk comes from the battery table's rows (the
             # lanes' reference), else from every model of the family — never
             # one model's rows, which may lack it
-            battery = features_dir / f"movies_{stream}_features.parquet"
-            ref = (_film_keys(battery, slug_media, ["chunk_idx"])
-                   if battery.exists() else {})
+            battery_path = features_dir / f"movies_{stream}_features.parquet"
+            ref = (_film_keys(battery_path, slug_media, ["chunk_idx"])
+                   if battery_path.exists() else {})
             chunk0 = {slug: int((ref[slug] if slug in ref else grp)["chunk_idx"].min())
                       for slug, grp in df.groupby("stimulus_id", sort=False)}
         for model, mdf in df.groupby("model", sort=True):
