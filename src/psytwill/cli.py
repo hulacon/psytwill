@@ -1676,16 +1676,19 @@ def _write_view_table(out: Path, df, keys: list[str], Z, model: str) -> None:
 
     Built and written one row group at a time, so memory holds ``Z`` and one
     block rather than the whole long frame (several hundred bytes a long row).
+    The Arrow schema is worked out once, from every score row's keys, so a
+    block whose object-dtype key holds only None still takes the column's type.
+    Without pyarrow (pandas on another parquet engine) the whole frame is
+    written in one to_parquet, as before streaming.
     """
     import numpy as np
     import pandas as pd
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     n, r = Z.shape
     w = max(3, len(str(r - 1)))
     # `space project` writes keys as split label strings; the store's sub-stimulus keys (time, chunk_idx...)
     # are numeric, and bench bins `time` arithmetically. stimulus_id stays a string even when it looks numeric.
+    total = n * r
     kcols = {}
     for kc in keys:
         col = df[kc]
@@ -1694,30 +1697,43 @@ def _write_view_table(out: Path, df, keys: list[str], Z, model: str) -> None:
                 col = pd.to_numeric(col)
             except (TypeError, ValueError):
                 pass
-        # the dtype the whole repeated column would infer (repeating a value changes no inference)
-        kcols[kc] = pd.Series(col.to_numpy()).array
+        # the dtype the whole repeated column would infer (repeating a value changes no inference;
+        # with no long rows, the column repeated zero times is empty and infers from nothing)
+        values = col.to_numpy()
+        kcols[kc] = pd.Series(values if total else values[:0]).array
     names = np.array([f"{model}_{j:0{w}d}" for j in range(r)])
     flat = Z.reshape(-1)
-    total = n * r
-    writer = None
+
+    def block(row, j, value):
+        long = pd.DataFrame({kc: v.take(row) for kc, v in kcols.items()})
+        long["model"] = model
+        long["feature"] = names[j]
+        long["value"] = value
+        long["value_str"] = pd.Series([None] * len(long), dtype="string")
+        long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
+        return long
+
+    def rows_of(start, stop):
+        return np.divmod(np.arange(start, stop), r) if r else (np.arange(0), np.arange(0))
+
     try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        block(*rows_of(0, total), flat).to_parquet(out, index=False)
+        return
+    # every score row once holds every key value the long frame repeats, so it infers the same
+    # Arrow types and pandas metadata; with no long rows (r = 0) the one empty block is the frame
+    srow = np.arange(n) if total else np.arange(0)
+    schema = pa.Table.from_pandas(block(srow, np.zeros(len(srow), dtype=np.intp),
+                                        np.zeros(len(srow), dtype=flat.dtype)), preserve_index=False).schema
+    with pq.ParquetWriter(out, schema, compression="snappy") as writer:
         for start in range(0, max(total, 1), _VIEW_ROW_GROUP):
             stop = min(start + _VIEW_ROW_GROUP, total)
-            row, j = np.divmod(np.arange(start, stop), r) if r else (np.arange(0), np.arange(0))
-            long = pd.DataFrame({kc: v.take(row) for kc, v in kcols.items()})
-            long["model"] = model
-            long["feature"] = names[j]
-            long["value"] = flat[start:stop]
-            long["value_str"] = pd.Series([None] * len(long), dtype="string")
-            long["modality"], long["extractor"], long["extractor_version"] = "space", "psytwill", __version__
-            table = pa.Table.from_pandas(long, preserve_index=False)
-            if writer is None:
-                writer = pq.ParquetWriter(out, table.schema, compression="snappy")
+            table = pa.Table.from_pandas(block(*rows_of(start, stop), flat[start:stop]), schema=schema,
+                                         preserve_index=False)
             writer.write_table(table, row_group_size=_VIEW_ROW_GROUP)
-            del long, table
-    finally:
-        if writer is not None:
-            writer.close()
+            del table
 
 
 def _run_space_view_apply(args: argparse.Namespace) -> None:

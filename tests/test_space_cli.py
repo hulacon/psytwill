@@ -824,15 +824,17 @@ def _view_keys(n, rng):
     })
 
 
-@pytest.mark.parametrize("n,r", [(0, 3), (1, 1), (5, 1), (13, 7), (40, 12)])
+@pytest.mark.parametrize("n,r", [(0, 3), (1, 1), (5, 1), (5, 0), (13, 7), (40, 12)])
 @pytest.mark.parametrize("block", [None, 1, 5, 7, 1000])
-def test_view_table_streamed_is_the_whole_frame_file(tmp_path, monkeypatch, n, r, block):
+@pytest.mark.parametrize("infer_string", [True, False])  # False: pandas < 3's object-dtype strings
+def test_view_table_streamed_is_the_whole_frame_file(tmp_path, monkeypatch, n, r, block, infer_string):
     import psytwill.cli as cli
 
+    monkeypatch.setattr(pd.options.future, "infer_string", infer_string)
     rng = np.random.default_rng(n * 100 + r)
     df = _view_keys(n, rng)
     Z = rng.normal(size=(n, r))
-    if n > 2:
+    if n > 2 and r:
         Z[1] = np.nan
         Z[2, 0] = np.inf
     keys = ["stimulus_id", "time", "voice", "chunk_idx"]
@@ -851,7 +853,9 @@ def test_view_table_streamed_is_the_whole_frame_file(tmp_path, monkeypatch, n, r
 
 
 def test_view_table_streamed_matches_across_default_row_groups(tmp_path):
-    # more long rows than one default row group: same row groups, same bytes
+    # more long rows than one default row group: same row groups, same bytes. This also guards
+    # the assumption that _VIEW_ROW_GROUP is pyarrow's default row-group length (what a one-shot
+    # to_parquet uses); if a pyarrow release changes that default, this fails with no code change.
     import pyarrow.parquet as pq
 
     from psytwill.cli import _VIEW_ROW_GROUP, _write_view_table
@@ -864,3 +868,55 @@ def test_view_table_streamed_matches_across_default_row_groups(tmp_path):
     _write_view_table(tmp_path / "new.parquet", df, ["stimulus_id"], Z, "big")
     assert pq.ParquetFile(tmp_path / "new.parquet").metadata.num_row_groups == -(-n * r // _VIEW_ROW_GROUP) == 2
     assert (tmp_path / "new.parquet").read_bytes() == (tmp_path / "ref.parquet").read_bytes()
+
+
+@pytest.mark.parametrize("infer_string", [False, True])
+@pytest.mark.parametrize("block", [1, 4, 9, 1000])
+def test_view_table_object_key_with_an_all_none_block_is_the_whole_frame_file(tmp_path, monkeypatch,
+                                                                                infer_string, block):
+    # pandas < 3 (or future.infer_string off) holds string keys as object: a block whose
+    # voice / stimulus_id values are all None must still take the whole column's Arrow type
+    import pyarrow.parquet as pq
+
+    import psytwill.cli as cli
+
+    n, r = 12, 3
+    rng = np.random.default_rng(7)
+    with pd.option_context("future.infer_string", infer_string):
+        df = pd.DataFrame({
+            "stimulus_id": [None if 3 <= i < 9 else f"ext-x-{i:03d}" for i in range(n)],
+            "voice": [None if 2 <= i < 10 else "spk-a" for i in range(n)],
+            "time": [f"{0.5 * (i % 3)}" for i in range(n)],
+        })
+        keys = ["stimulus_id", "voice", "time"]
+        Z = rng.normal(size=(n, r))
+        monkeypatch.setattr(cli, "_VIEW_ROW_GROUP", block)
+        _ref_view_table(tmp_path / "ref.parquet", df, keys, Z, "t_view_sim", row_group_size=block)
+        cli._write_view_table(tmp_path / "new.parquet", df, keys, Z, "t_view_sim")
+        got, want = pq.ParquetFile(tmp_path / "new.parquet"), pq.ParquetFile(tmp_path / "ref.parquet")
+        assert got.schema_arrow.equals(want.schema_arrow, check_metadata=True)
+        assert got.metadata.num_row_groups == want.metadata.num_row_groups == -(-n * r // block)
+        assert (tmp_path / "new.parquet").read_bytes() == (tmp_path / "ref.parquet").read_bytes()
+        pd.testing.assert_frame_equal(pd.read_parquet(tmp_path / "new.parquet"),
+                                      pd.read_parquet(tmp_path / "ref.parquet"))
+
+
+def test_view_table_without_pyarrow_writes_the_whole_frame_through_pandas(tmp_path, monkeypatch):
+    # pyarrow is not a runtime dependency: with another pandas parquet engine the table is the
+    # whole long frame handed to to_parquet, as before streaming
+    import sys
+
+    import psytwill.cli as cli
+
+    n, r = 13, 7
+    rng = np.random.default_rng(1)
+    df, Z = _view_keys(n, rng), rng.normal(size=(n, r))
+    keys = ["stimulus_id", "time", "voice", "chunk_idx"]
+    seen = []
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", lambda self, out, **kw: seen.append((self, out, kw)))
+    _ref_view_table(tmp_path / "ref.parquet", df, keys, Z, "t_view_sim")
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)  # `import pyarrow.parquet` raises
+    cli._write_view_table(tmp_path / "new.parquet", df, keys, Z, "t_view_sim")
+    (want, _, want_kw), (got, out, got_kw) = seen
+    assert out == tmp_path / "new.parquet" and got_kw == want_kw == {"index": False}
+    pd.testing.assert_frame_equal(got, want, check_exact=True)
