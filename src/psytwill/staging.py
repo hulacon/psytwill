@@ -146,6 +146,13 @@ def pack_groups(groups: list[tuple[str, list[Segment]]], *, target: float,
                                      hop=hop, gap=gap))
             current.clear()
 
+    def advance(t: float, segs: list[Segment]) -> float:
+        # layout_unit's running position, continued over `segs` (same float steps)
+        for seg in segs:
+            t = _grid_ceil(t, hop) + seg.duration + gap
+        return t
+
+    t_current = 0.0  # where layout_unit(current) stands after its last segment
     for key, segs in groups:
         if not segs:
             continue
@@ -153,9 +160,14 @@ def pack_groups(groups: list[tuple[str, list[Segment]]], *, target: float,
             if s.group != key:
                 raise ValueError(f"segment {s.segment!r} carries group {s.group!r}, "
                                  f"listed under {key!r}")
-        trial = layout_unit("trial", current + list(segs), hop=hop, gap=gap)
-        if current and trial.duration > target:
+        if gap < 0 or hop <= 0:
+            layout_unit("trial", [], hop=hop, gap=gap)  # raises layout_unit's own error
+        # the duration layout_unit(current + segs) would give, without re-laying out current
+        t_trial = advance(t_current, segs)
+        if current and _grid_ceil(t_trial - gap + gap, hop) > target:
             flush()
+            t_trial = advance(0.0, segs)
+        t_current = t_trial
         current.extend(segs)
     flush()
     return units
@@ -232,14 +244,16 @@ def split_recordings(old_unit: str, rows: Sequence[dict], *, unit_id: Callable[[
     """
     ordered = sorted(rows, key=lambda r: float(r["onset"]))
     groups: list[tuple[str, list[dict]]] = []
+    listed: set[str] = set()
     for r in ordered:
         g = str(r["group"])
         if groups and groups[-1][0] == g:
             groups[-1][1].append(r)
-        elif any(k == g for k, _ in groups):
+        elif g in listed:
             raise ValueError(f"{old_unit}: group {g!r} is not contiguous in onset order")
         else:
             groups.append((g, [r]))
+            listed.add(g)
     if not groups:
         raise ValueError(f"{old_unit}: no segments")
     if len(groups) == 1 and keep_single:
