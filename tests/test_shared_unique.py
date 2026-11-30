@@ -489,17 +489,45 @@ def _span_cases():
         "tiny_scale": (1e-8 * rng.normal(size=(400, 30)), 10, 10, 0),
         "int_dtype": (rng.integers(-5, 5, size=(150, 20)), 6, 10, 0),
         "single_draw": (low, 20, 1, 7),
+        # several scales, or offsets large against a column's own spread: the QR route
+        # is kept while the smallest direction and the offset stay inside the guard ...
+        "two_scale_1e-3": (_two_scale(rng, 1e-3), 20, 20, 0),
+        "column_offset_10sd": (_two_scale(rng, 1e-3, offset=10), 20, 20, 0),
+        # ... and refused past it, where the two reads would differ by more than rounding
+        "two_scale_1e-6": (_two_scale(rng, 1e-6), 20, 20, 0),
+        "two_scale_3e-8": (_two_scale(rng, 3e-8), 20, 20, 0),
+        "two_scale_9e-9": (_two_scale(rng, 9e-9), 20, 20, 0),  # below the 1e-8 rank rule, kept by some draws
+        "column_offset_300_at_1e-4": (_two_scale(rng, 1e-4, shift=300.0), 20, 20, 0),
+        "column_offset_500_at_1e-7": (_two_scale(rng, 1e-7, shift=500.0), 20, 20, 0),
+        # every column's mean within 1e3 of its own sd, but large against the small direction
+        "cross_column_offset": (_two_scale(rng, 1 / 3000, offset=1000), 20, 20, 0),
     }
+
+
+def _two_scale(rng, lo, offset=0.0, shift=0.0, rows=400):
+    """10 unit columns and 20 at scale ``lo``; every column offset by ``offset`` of its own sd, the small ones also by ``shift``."""
+    X = np.hstack([rng.normal(size=(rows, 10)), lo * rng.normal(size=(rows, 20))])
+    X[:, 10:] += shift
+    return X + offset * X.std(axis=0)
+
+
+#: _span_cases where the QR route must be refused (the direct read runs, bit-identical)
+_SPAN_REFUSED = {"two_scale_1e-6", "two_scale_3e-8", "two_scale_9e-9", "column_offset_300_at_1e-4",
+                 "column_offset_500_at_1e-7", "cross_column_offset"}
 
 
 @pytest.mark.parametrize("case", list(_span_cases()))
 def test_random_span_msc_matches_the_direct_read(case):
     X, d, n, seed = _span_cases()[case]
-    assert su._compressed_overlap(np.asarray(X, dtype=float), d, n) is not None  # the QR route is taken
+    qr = su._compressed_overlap(np.asarray(X, dtype=float), d, n) is not None
+    assert qr == (case not in _SPAN_REFUSED)  # which route runs
     ref = _ref_random_span_msc(X, d, n, seed)
     got = su.random_span_msc(X, d, n, seed)
     assert ref is not None and got is not None
-    assert got == pytest.approx(ref, rel=1e-12, abs=0)
+    if qr:
+        assert got == pytest.approx(ref, rel=1e-12, abs=0)
+    else:
+        assert got == ref
 
 
 @pytest.mark.parametrize("case", ["offset_1e8", "constant", "one_row", "zero_rows", "narrow_draws"])
