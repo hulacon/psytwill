@@ -1250,18 +1250,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
 def _dir_stems(directory: Path) -> list[str]:
     """Every cell stem any source writes into `directory`, longest first.
 
-    Built once for the whole tree (one pass over every source's units), not
-    per directory — each `units()` call globs a media directory on GPFS.
+    Built once per corpus (one pass over that corpus's sources' units), not
+    per directory — each `units()` call globs a media directory on GPFS. A
+    unit's directory is always under `<durable>/<its source's corpus>/`, so
+    the other corpora's sources cannot write into it and are not scanned.
     """
     cache = _dir_stems.cache  # type: ignore[attr-defined]
-    if not cache:
+    parts = directory.relative_to(ROOTS.durable).parts if directory.is_relative_to(ROOTS.durable) else ()
+    if not parts:
+        return []
+    corpus = parts[0]
+    if corpus not in cache:
         by_dir: dict[Path, set[str]] = {}
         for s_ in build_sources():
+            if s_.corpus != corpus:
+                continue
             for u in s_.units():
                 by_dir.setdefault(u.out_dir, set()).update(stem_for(s_, u, m).stem for m in s_.models)
-        for d, stems in by_dir.items():
-            cache[d] = sorted(stems, key=len, reverse=True)
-    return cache.get(directory, [])
+        cache[corpus] = {d: sorted(stems, key=len, reverse=True) for d, stems in by_dir.items()}
+    return cache[corpus].get(directory, [])
 
 
 _dir_stems.cache = {}  # type: ignore[attr-defined]
@@ -1344,10 +1351,13 @@ def cmd_aggregate(args: argparse.Namespace) -> int:
     # a group holds every unit of its (corpus, source) for every model of its
     # table; incomplete ones are reported and left unbuilt unless --allow-partial
     complete: dict[tuple[str, str, str], list[Path]] = {}
+    n_units_of: dict[tuple[str, str], int] = {}  # a source's units, listed once for all its tables
     for key, paths in groups.items():
         corpus, source, table = key
-        src = next(s_ for s_ in build_sources() if s_.corpus == corpus and s_.source == source)
-        n_units = len(src.units())
+        if (corpus, source) not in n_units_of:
+            src = next(s_ for s_ in build_sources() if s_.corpus == corpus and s_.source == source)
+            n_units_of[corpus, source] = len(src.units())
+        n_units = n_units_of[corpus, source]
         short = {m: len(u) for m, u in sorted(units_of[key].items()) if len(u) < n_units}
         if short and not args.allow_partial:
             done = ", ".join(f"{m} {n}/{n_units}" for m, n in short.items())
