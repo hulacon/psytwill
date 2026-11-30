@@ -970,3 +970,124 @@ def test_carry_parses_each_packed_table_once(tmp_path, monkeypatch):
                                          unkeyed="report"))
     packed = [p for p in seen if p.parent.name == "x-000"]
     assert packed and len(packed) == len(set(packed))  # three recordings, each table parsed once
+
+
+# ---- avcaps probes run a few at a time, in order ---------------------------------------------
+
+def _jittered(fn, seed=0):
+    """``fn`` with a random short delay, so parallel calls finish out of order."""
+    import random
+    import time
+
+    rng = random.Random(seed)
+    delays = {}
+
+    def wrapped(p):
+        time.sleep(delays.setdefault(str(p), rng.uniform(0, 0.01)))
+        return fn(p)
+    return wrapped
+
+
+class _ProbeFail(RuntimeError):
+    pass
+
+
+def _fake_duration(fail=()):
+    def duration(p):
+        name = Path(p).stem
+        if name in fail:
+            raise _ProbeFail(f"ffprobe failed on {name}")
+        return 1.0 + int(name[1:]) / 7
+    return duration
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 9, 40])
+def test_probe_map_keeps_the_serial_order_and_values(n):
+    paths = [Path(f"/x/v{i:03d}.mp4") for i in range(n)]
+    fn = _fake_duration()
+    assert stage.probe_map(_jittered(fn), paths) == [fn(p) for p in paths]
+    assert stage.probe_map(_jittered(fn), (p for p in paths)) == [fn(p) for p in paths]  # a generator
+
+
+@pytest.mark.parametrize("fail", [("v005",), ("v003", "v017"), ("v000",), ("v039",)])
+def test_probe_map_raises_the_first_failure_in_path_order(fail):
+    paths = [Path(f"/x/v{i:03d}.mp4") for i in range(40)]
+    fn = _fake_duration(fail)
+    with pytest.raises(_ProbeFail) as serial:
+        [fn(p) for p in paths]
+    with pytest.raises(_ProbeFail) as parallel:
+        stage.probe_map(_jittered(fn), paths)
+    assert str(parallel.value) == str(serial.value) == f"ffprobe failed on {min(fail)}"
+
+
+def _adapt_avcaps_reference(args):
+    root = args.scratch_root / "avcaps"
+    plans = []
+    for split in stage.AVCAPS_SPLITS:
+        groups = []
+        for native, path in stage._avcaps_videos(root, split).items():
+            groups.append((native, [stage.Segment(segment=native, group=native,
+                                                  duration=stage.media_duration(path),
+                                                  extra={"path": str(path), "split": split})]))
+        plans.append((f"{split}-", groups))
+    return stage.RATES["avcaps"], plans
+
+
+def _fake_avcaps(monkeypatch, n=12, fail=()):
+    vids = {s: {f"v{k:03d}": Path(f"/x/{s}/v{k:03d}.mp4") for k in range(i, n, 3)}
+            for i, s in enumerate(stage.AVCAPS_SPLITS)}
+    monkeypatch.setattr(stage, "_avcaps_videos", lambda root, split: dict(sorted(vids[split].items())))
+    monkeypatch.setattr(stage, "media_duration", _jittered(_fake_duration(fail)))
+    return vids
+
+
+def test_avcaps_audio_plan_matches_the_serial_probe(tmp_path, monkeypatch):
+    _fake_avcaps(monkeypatch)
+    args = _args(tmp_path)
+    sr, plans, _ = stage.adapt_avcaps(args)
+    assert (sr, plans) == _adapt_avcaps_reference(args)
+    _fake_avcaps(monkeypatch, fail=("v004", "v007"))
+    with pytest.raises(_ProbeFail, match="v004"):
+        stage.adapt_avcaps(args)
+
+
+def test_avcaps_frames_plan_matches_the_serial_probe(tmp_path, monkeypatch, capsys):
+    import types
+
+    sizes = {k: (64 + 16 * (k % 2), 48) for k in range(12)}
+    fake = types.ModuleType("viz2psy.video")
+    fake.get_video_info = _jittered(lambda p: {"width": sizes[int(Path(p).stem[1:])][0],
+                                               "height": sizes[int(Path(p).stem[1:])][1]}, seed=1)
+    monkeypatch.setitem(sys.modules, "viz2psy.video", fake)
+    vids = _fake_avcaps(monkeypatch)
+    want = [(n, "{}x{}".format(*sizes[int(n[1:])]), _fake_duration()(p))
+            for s in stage.AVCAPS_SPLITS for n, p in sorted(vids[s].items())]
+    seen = []
+    monkeypatch.setattr(stage, "plan_frame_units", lambda plan_in: seen.append(plan_in) or [])
+    dry = argparse.Namespace(scratch_root=tmp_path / "scratch", durable_root=tmp_path / "durable",
+                             dry_run=True, force=False, frame_units=None)
+    stage.stage_avcaps_frames(dry)
+    assert seen == [want]
+    # a clip whose header read fails stops the plan at the first such clip in order, as before
+    bad = {"v002", "v010"}
+    fake.get_video_info = _jittered(lambda p: (_ for _ in ()).throw(_ProbeFail(f"no header {Path(p).stem}"))
+                                    if Path(p).stem in bad else {"width": 4, "height": 4}, seed=2)
+    with pytest.raises(_ProbeFail, match="no header v010"):  # val (.., v010) is probed before test (v002, ..)
+        stage.stage_avcaps_frames(dry)
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg") or not __import__("shutil").which("ffprobe"),
+                    reason="ffmpeg/ffprobe not on PATH")
+def test_media_durations_of_real_mp4s_match_serially_and_in_parallel(tmp_path):
+    import subprocess
+
+    paths = []
+    for k in range(5):
+        p = tmp_path / f"v{k}.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"testsrc=size=32x24:rate=10:duration={1 + 0.3 * k}", "-c:v", "mpeg4", str(p)], check=True)
+        paths.append(p)
+    serial = [stage.media_duration(p) for p in paths]
+    assert stage.probe_map(stage.media_duration, paths) == serial
+    with pytest.raises(subprocess.CalledProcessError):
+        stage.probe_map(stage.media_duration, paths + [tmp_path / "missing.mp4"])
