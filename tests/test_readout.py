@@ -214,3 +214,52 @@ def test_knn_without_permutations_reports_the_overlap_alone():
     r = rec.read("nameable")
     assert r.knn_overlap is not None and np.isfinite(r.knn_overlap)
     assert r.knn_p is None and r.knn_null_mean is None
+
+
+# --- a read whose span is the whole battery is refused before any read runs ----------
+
+
+def _spans_all(label, d=25):
+    return (f"{label}: its span has rank {d} of the battery's {d} columns, so no random subspace "
+            f"of the battery differs from it; add the remaining members to the battery")
+
+
+@pytest.mark.parametrize("strict, label", [(None, "nameable"), (["named_a"], "nameable"),
+                                           (["named_a", "named_b", "embed"], "strict")])
+def test_a_read_spanning_the_battery_is_refused_with_its_own_label(strict, label):
+    bat = _battery()
+    T = _target(bat["named_a"])
+    with pytest.raises(SpaceError) as e:
+        readout(bat, T, groups=_groups(), nameable=["named_a", "named_b", "embed"], strict=strict, knn=False,
+                n_control=5, n_pool=100)
+    assert str(e.value) == _spans_all(label)
+    # without a control there is nothing to match, so nothing is refused
+    readout(bat, T, groups=_groups(), nameable=["named_a", "named_b", "embed"], strict=strict, knn=False,
+            n_control=0, per_member=False)
+
+
+def test_a_read_spanning_the_battery_is_refused_before_the_strict_read(monkeypatch):
+    import psytwill.readout as ro
+
+    def no_read(*a, **k):
+        raise AssertionError("a read ran before the refusal")
+
+    for name in ("_ridge_fit", "matched_subspaces", "neighbor_overlap_null", "ridge_predictivity"):
+        monkeypatch.setattr(ro, name, no_read)
+    bat = _battery()
+    with pytest.raises(SpaceError) as e:
+        readout(bat, _target(bat["named_a"]), groups=_groups(), nameable=["named_a", "named_b", "embed"],
+                strict=["named_a"], n_control=5, n_pool=100, n_perm=50, k_nn=10)
+    assert str(e.value) == _spans_all("nameable")
+
+
+def test_spanning_the_battery_is_named_before_a_defect_the_strict_read_would_find():
+    bat = _battery()
+    bat["flat"] = np.ones((N, 2))  # constant on every row: the strict read alone refuses it
+    T = _target(bat["named_a"])
+    with pytest.raises(SpaceError, match="strict: members flat are constant on the read rows"):
+        readout(bat, T, groups=_groups(), nameable=["named_a", "flat"], strict=["flat"], knn=False,
+                n_control=5, n_pool=100)
+    with pytest.raises(SpaceError) as e:
+        readout(bat, T, groups=_groups(), nameable=list(bat), strict=["flat"], knn=False, n_control=5, n_pool=100)
+    assert str(e.value) == _spans_all("nameable", d=27)

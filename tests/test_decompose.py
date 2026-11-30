@@ -310,3 +310,138 @@ def test_cli_help_describes_the_p_gate_and_the_permutation_floor():
     assert "permutation floor" in opts["--prefix-alpha"]
     assert "ceil(1/alpha) - 1" in opts["--permutations"]
     assert "refused" in opts["--permutations"]
+
+
+# --- equivalence with the re-centring null and the per-target source refit -----------
+
+
+def _ref_cv_cca(X, Y, *, groups=None, n_splits=5, rank_cap=128, n_perm=250, block_size=None,
+                prefix_alpha=0.01, random_state=0):
+    """The pre-cache cv_cca: every fold refits both whiteners, every permutation re-centres both sides."""
+    from psytwill.compare import _align, block_permutation
+    from psytwill.decompose import _colwise_corr, check_perm_floor, cv_splits, fit_cca
+
+    if n_perm:
+        check_perm_floor(n_perm, prefix_alpha)
+    A, B, g, n_dropped = _align(X, Y, groups)
+    n = A.shape[0]
+    if n < 6:
+        raise SpaceError(f"Need at least 6 usable rows; {n} survived NaN removal.")
+    splits = cv_splits(n, g, n_splits, random_state)
+    per_fold, fits = [], []
+    for train, test in splits:
+        cm = fit_cca(A[train], B[train], rank_cap)
+        fits.append(cm)
+        per_fold.append((np.clip(cm.r, 0.0, 1.0), cm.transform_a(A[test]), cm.transform_b(B[test])))
+    C = min(min(len(s), Pa.shape[1], Pb.shape[1]) for s, Pa, Pb in per_fold)
+    r_train = np.mean([s[:C] for s, _, _ in per_fold], axis=0)
+    r_cv = np.mean([_colwise_corr(Pa[:, :C], Pb[:, :C]) for _, Pa, Pb in per_fold], axis=0)
+    null = np.empty((n_perm, C))
+    if n_perm:
+        rng = np.random.RandomState(random_state)
+        for p in range(n_perm):
+            draws = []
+            for _, Pa, Pb in per_fold:
+                perm = block_permutation(Pa.shape[0], rng, block_size)
+                draws.append(_colwise_corr(Pa[:, :C], Pb[perm, :C]))
+            null[p] = np.mean(draws, axis=0)
+        null_q = np.quantile(null, 1.0 - prefix_alpha, axis=0)
+        p_values = (1 + (null >= r_cv[None, :]).sum(axis=0)) / (n_perm + 1)
+        shared = int(np.argmin(np.append(p_values <= prefix_alpha, False)))
+    else:
+        null_q, p_values, shared = np.full(C, np.nan), np.full(C, np.nan), -1
+    return dict(r_train=r_train, r_cv=r_cv, null_q=null_q, p_values=p_values, shared_dims=shared,
+                n_components=C, n_used=n, n_dropped=n_dropped, n_splits=len(splits)), null, fits
+
+
+def _assert_matches_ref(res, ref):
+    # the fold fits and held-out r are computed exactly as before: bit-identical
+    np.testing.assert_array_equal(res.r_train, ref["r_train"])
+    np.testing.assert_array_equal(res.r_cv, ref["r_cv"])
+    # the null differs only in the order a permuted column's mean is summed: rounding
+    np.testing.assert_allclose(res.null_q, ref["null_q"], rtol=1e-12, atol=0)
+    np.testing.assert_array_equal(res.p_values, ref["p_values"])
+    for f in ("shared_dims", "n_components", "n_used", "n_dropped", "n_splits"):
+        assert getattr(res, f) == ref[f], f
+
+
+def _equivalence_cases():
+    rng = np.random.RandomState(7)
+    Xa, Xb = planted_pair(rng, n=240, k=2, d_a=9, d_b=7)
+    groups = np.repeat(np.arange(12), 20)
+    nan_a = Xa.copy()
+    nan_a[[3, 50, 51]] = np.nan
+    nan_b = Xb.copy()
+    nan_b[100, 2] = np.nan
+    const = Xb.copy()
+    const[:, 0] = 0.1  # a constant column: whitened away, never a NaN r
+    one = rng.randn(240, 1)
+    return {
+        "ungrouped": (Xa, Xb, {}),
+        "grouped": (Xa, Xb, {"groups": groups}),
+        "grouped_blocks": (Xa, Xb, {"groups": groups, "block_size": 5}),
+        "nan_rows": (nan_a, nan_b, {"groups": groups}),
+        "constant_column": (Xa, const, {}),
+        "single_column": (one, one + 0.5 * rng.randn(240, 1), {}),
+        "rank_cap_1": (Xa, Xb, {"rank_cap": 1}),
+        "alpha_05": (Xa, Xb, {"n_perm": 19, "prefix_alpha": 0.05, "random_state": 3}),
+        "no_null": (Xa, Xb, {"n_perm": 0}),
+        "string_groups": (Xa, Xb, {"groups": np.array([f"g{i % 7}" for i in range(240)], dtype=object)}),
+    }
+
+
+@pytest.mark.parametrize("case", list(_equivalence_cases()))
+def test_cv_cca_matches_the_recentring_reference(case):
+    X, Y, kw = _equivalence_cases()[case]
+    kw = {"n_perm": 199, **kw}
+    ref, _, _ = _ref_cv_cca(X, Y, **kw)
+    _assert_matches_ref(cv_cca(X, Y, **kw), ref)
+
+
+def test_cv_cca_null_ties_with_an_identity_permutation_are_kept():
+    """Six rows, two per fold: a permutation that leaves Pb as it is scores exactly r_cv, as before."""
+    rng = np.random.RandomState(1)
+    a = rng.randn(6, 1)
+    b = a + 0.3 * rng.randn(6, 1)
+    ref, null, _ = _ref_cv_cca(a, b, n_splits=3, n_perm=99)
+    assert (null[:, 0] == ref["r_cv"][0]).any()  # the fixture does hold exact ties
+    _assert_matches_ref(cv_cca(a, b, n_splits=3, n_perm=99), ref)
+
+
+def test_cv_cca_refusals_are_unchanged(rng):
+    Xa, Xb = planted_pair(rng, n=60, k=1)
+    with pytest.raises(SpaceError, match="minimum permutation p"):
+        cv_cca(Xa, Xb, n_perm=50)
+    with pytest.raises(SpaceError, match="at least 6 usable rows"):
+        cv_cca(Xa[:5], Xb[:5], n_perm=0)
+    with pytest.raises(SpaceError, match="single group"):
+        cv_cca(Xa, Xb, groups=np.zeros(60), n_perm=0)
+
+
+def test_decompose_spaces_matches_per_target_reference():
+    """One source against targets with their own NaN rows: the cached source whiteners change nothing."""
+    rng = np.random.RandomState(11)
+    n = 200
+    z = rng.randn(n, 2)
+    labels = [f"row_{i}" for i in range(n)]
+
+    def space(name, d, nan_rows=()):
+        X = np.hstack([z, rng.randn(n, d - 2)]) @ rng.randn(d, d) + 0.3 * rng.randn(n, d)
+        X[list(nan_rows)] = np.nan
+        return SpaceMatrix(name=name, labels=labels, X=X, features=[f"{name}_{j:03d}" for j in range(d)])
+
+    spaces = {"src": space("src", 8, nan_rows=[0]), "t1": space("t1", 6), "t2": space("t2", 5),
+              "t3": space("t3", 7, nan_rows=[10, 11]), "t4": space("t4", 4)}
+    groups = np.repeat(np.arange(10), 20)
+    out = decompose_spaces(spaces, "src", groups=groups, n_perm=99, rank_cap=6)
+    for tgt in ("t1", "t2", "t3", "t4"):
+        ref, _, _ = _ref_cv_cca(spaces["src"].X, spaces[tgt].X, groups=groups, n_perm=99, rank_cap=6)
+        comp = out.components[out.components["target"] == tgt]
+        np.testing.assert_array_equal(comp["r_train"], ref["r_train"])
+        np.testing.assert_array_equal(comp["r_cv"], ref["r_cv"])
+        np.testing.assert_allclose(comp["null_q"], ref["null_q"], rtol=1e-12, atol=0)
+        np.testing.assert_array_equal(comp["p_value"], ref["p_values"])
+        summ = out.summary[out.summary["target"] == tgt].iloc[0]
+        assert summ["shared_dims"] == ref["shared_dims"]
+        assert summ["n_used"] == ref["n_used"] and summ["n_dropped"] == ref["n_dropped"]
+    assert list(out.summary["target"]) == ["t1", "t2", "t3", "t4"]

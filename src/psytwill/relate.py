@@ -61,9 +61,11 @@ from psytwill.compare import block_permutation
 from psytwill.decompose import (
     DEFAULT_PREFIX_ALPHA,
     CcaMap,
+    _centred,
     _colwise_corr,
+    _cv_cca,
+    _permuted_corr,
     _Whitener,
-    cv_cca,
     cv_splits,
     fit_cca,
 )
@@ -309,8 +311,8 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
     g = None if groups is None else np.asarray(groups)[keep]
     reg = None if registers is None else np.asarray(registers).astype(str)[keep]
     rc = rank_cap or max(X.shape[1], Y.shape[1]) + 16
-    res = cv_cca(X, Y, groups=g, n_splits=n_splits, rank_cap=rc, n_perm=n_perm,
-                 block_size=block_size, prefix_alpha=prefix_alpha, random_state=random_state)
+    res, fold_maps = _cv_cca(X, Y, groups=g, n_splits=n_splits, rank_cap=rc, n_perm=n_perm,
+                             block_size=block_size, prefix_alpha=prefix_alpha, random_state=random_state)
     r_cv = np.asarray(res.r_cv)
     ok = r_cv >= r_min
     if n_perm:
@@ -341,9 +343,12 @@ def fit_relation(X: np.ndarray, Y: np.ndarray, *, name: str, groups: Sequence | 
     Pa, Pb = top.transform_a(X), top.transform_b(Y)
     top.r = _colwise_corr(Pa, Pb)  # the exact in-sample r, not the (n - 1) / n singular value
 
+    # cv_cca's own fold fits: the rows here are all finite, so its folds are these rows'. It fitted
+    # float64 copies, so other input dtypes refit each fold in the caller's dtype instead.
+    if not (np.asarray(X).dtype == np.float64 and np.asarray(Y).dtype == np.float64):
+        fold_maps = (fit_cca(X[train], Y[train], rc) for train, _ in cv_splits(len(X), g, n_splits, random_state))
     stab = {"a": [], "b": []}
-    for train, _ in cv_splits(len(X), g, n_splits, random_state):
-        fm = fit_cca(X[train], Y[train], rc)
+    for fm in fold_maps:
         stab["a"].append(_subspace_overlap(fm.transform_a(X, k), Pa))
         stab["b"].append(_subspace_overlap(fm.transform_b(Y, k), Pb))
 
@@ -516,7 +521,8 @@ def check_relation(fit: RelationFit, X: np.ndarray, Y: np.ndarray, *, n_perm: in
     Pa, Pb = fit.project(X[keep], "a"), fit.project(Y[keep], "b")
     r = _colwise_corr(Pa, Pb)
     rng = np.random.RandomState(random_state)
-    null = np.array([_colwise_corr(Pa, Pb[block_permutation(len(Pb), rng, block_size)]) for _ in range(n_perm)])
+    ca, cb = _centred(Pa), _centred(Pb)
+    null = np.array([_permuted_corr(ca, cb, block_permutation(len(Pb), rng, block_size)) for _ in range(n_perm)])
     q = np.quantile(null, 1 - alpha, axis=0) if n_perm else np.full(len(r), np.nan)
     rm = fit.manifest["r_min"]
     ok = r >= rm

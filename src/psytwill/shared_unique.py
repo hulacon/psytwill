@@ -480,14 +480,80 @@ def random_span_msc(X: np.ndarray, d: int, n: int = DEFAULT_N_RANDOM, seed: int 
     if n < 1:
         raise SpaceError(f"n_random must be >= 1; got {n}")
     rng = np.random.default_rng(seed)
+    pair = _compressed_overlap(X, d, n)
     vals = []
     for _ in range(n):
         Ra, Rb = rng.normal(size=(X.shape[1], d)), rng.normal(size=(X.shape[1], d))
-        msc = span_overlap(X @ Ra, X @ Rb)["msc"]
+        msc = span_overlap(X @ Ra, X @ Rb)["msc"] if pair is None else pair(Ra, Rb)
         if msc is None:
             return None
         vals.append(msc)
     return float(np.mean(vals))
+
+
+#: :func:`random_span_msc` reads the draws through X's R factor only while every
+#: direction X spans holds at least this share of its largest singular value.
+#: The two reads round differently along a direction of singular value s_j by
+#: about eps * s_0 / s_j; past this share that would exceed rounding of the msc.
+_COMPRESS_MIN_SPREAD = 1e-4
+
+#: R's singular values below this share of the largest are the rounding of
+#: exactly dependent columns, not directions: both reads drop them. The margin
+#: to :func:`_orth`'s 1e-8 rank rule covers a draw that magnifies a small
+#: direction against the largest.
+_COMPRESS_NOISE = 1e-12
+
+#: ... and while X's column means, scaled by sqrt(rows), are within this factor
+#: of its smallest such singular value (the spread of its least-spread
+#: direction; this bounds every column's mean / sd). Projecting before
+#: centring (the direct read) rounds the projected offset into each direction,
+#: so a larger offset makes the two reads differ by more than rounding.
+_COMPRESS_MAX_OFFSET = 1e5
+
+
+def _compressed_overlap(X: np.ndarray, d: int, n: int):
+    """``(Ra, Rb) -> msc`` of ``X @ Ra`` and ``X @ Rb`` read through one QR of the centred X, or None.
+
+    With centred X = Q R, the span of ``X @ Ra`` is Q times the span of
+    ``R @ Ra``, so canonical correlations between two such spans are those of
+    their coordinates in R: the (rows x d) SVDs and the (rows x columns x d)
+    products per draw become (columns x d) ones after one QR. None (read each
+    draw directly) when the QR costs more than the 2n products it replaces, X
+    is not finite, or X's spectrum or offset would let the two reads differ by
+    more than rounding (:data:`_COMPRESS_MIN_SPREAD`, :data:`_COMPRESS_MAX_OFFSET`).
+    The span test is :func:`_orth`'s, on the same singular values.
+    """
+    rows, cols = X.shape
+    if rows < 2 or cols == 0 or cols > 4 * n * d:
+        return None
+    mean = X.mean(axis=0)
+    if not np.isfinite(mean).all():  # a non-finite entry: the direct read refuses it as before
+        return None
+    Xc = X - mean
+    Xc -= Xc.mean(axis=0)
+    R = np.linalg.qr(Xc, mode="r")
+    del Xc
+    sv = np.linalg.svd(R, compute_uv=False)
+    spread = sv[sv > _COMPRESS_NOISE * sv[0]]
+    if not spread.size or spread[-1] < _COMPRESS_MIN_SPREAD * sv[0]:
+        return None
+    if not np.linalg.norm(mean) * np.sqrt(rows) <= _COMPRESS_MAX_OFFSET * spread[-1]:
+        return None
+    floor_scale = 1e2 * np.finfo(float).eps * np.sqrt(rows)
+
+    def orth(P):
+        U, s, _ = np.linalg.svd(R @ P, full_matrices=False)
+        floor = floor_scale * np.linalg.norm(mean @ P)  # _orth's floor: the projected rows' mean
+        return U[:, s > s[0] * 1e-8] if s.size and s[0] > floor else U[:, :0]
+
+    def pair(Ra, Rb):
+        Qa, Qb = orth(Ra), orth(Rb)
+        if Qa.shape[1] == 0 or Qb.shape[1] == 0:
+            return None
+        cc = np.clip(np.linalg.svd(Qa.T @ Qb, compute_uv=False), 0, 1)
+        return float((cc ** 2).mean())
+
+    return pair
 
 
 def unit_of(label: str) -> str:

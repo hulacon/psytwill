@@ -651,3 +651,79 @@ def test_fit_refuses_a_full_map_with_fewer_directions_than_k():
     Y = np.c_[z0 + 0.3 * rng.randn(200), z1 + 0.3 * rng.randn(200)]
     with pytest.raises(SpaceError, match="whitener rank"):
         fit_relation(X, Y, name="PQ", groups=g, n_splits=2, n_perm=0)
+
+
+# --- equivalence: fold fits reused, null without per-permutation re-centring ----------
+
+
+def _ref_stability(X, Y, fit, *, groups=None, n_splits=5, random_state=0, rank_cap=None):
+    """The pre-reuse stability loop: refit every training fold after cv_cca has fitted it."""
+    from psytwill.decompose import cv_splits
+    from psytwill.relate import _subspace_overlap
+
+    keep = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
+    X, Y = X[keep], Y[keep]
+    g = None if groups is None else np.asarray(groups)[keep]
+    rc = rank_cap or max(X.shape[1], Y.shape[1]) + 16
+    Pa, Pb = fit.map.transform_a(X), fit.map.transform_b(Y)
+    out = {"a": [], "b": []}
+    for train, _ in cv_splits(len(X), g, n_splits, random_state):
+        fm = fit_cca(X[train], Y[train], rc)
+        out["a"].append(_subspace_overlap(fm.transform_a(X, fit.k), Pa))
+        out["b"].append(_subspace_overlap(fm.transform_b(Y, fit.k), Pb))
+    return out
+
+
+@pytest.mark.parametrize("case", ["plain", "grouped_nan", "rank_cap", "fixed_k", "float32"])
+def test_fit_relation_stability_matches_a_fresh_refit_of_each_fold(case):
+    A, B, rng = _latents(seed=3)
+    kw = {}
+    if case == "float32":  # the CV fits float64 copies; the stability read keeps the caller's dtype
+        A, B = A.astype(np.float32), B.astype(np.float32)
+    if case == "grouped_nan":
+        A = A.copy()
+        A[[5, 6]] = np.nan
+        B = B.copy()
+        B[40, 0] = np.inf
+        kw["groups"] = np.repeat(np.arange(20), N_ITEMS // 20)
+    elif case == "rank_cap":
+        kw["rank_cap"] = 8
+    elif case == "fixed_k":
+        kw["fixed_k"] = 1
+    fit = fit_relation(A, B, name="PQ", n_perm=99, **kw)
+    ref = _ref_stability(A, B, fit, groups=kw.get("groups"), rank_cap=kw.get("rank_cap"))
+    st = fit.manifest["subspace_stability"]
+    for side in "ab":
+        assert st[side]["per_fold"] == [round(v, 6) for v in ref[side]]  # bit-identical before rounding
+        assert st[side]["mean"] == float(np.mean(ref[side]))
+        assert st[side]["min"] == float(np.min(ref[side]))
+    res = cv_cca(*(M[np.isfinite(A).all(1) & np.isfinite(B).all(1)] for M in (A, B)), n_perm=99,
+                 groups=None if "groups" not in kw else kw["groups"][np.isfinite(A).all(1) & np.isfinite(B).all(1)],
+                 rank_cap=kw.get("rank_cap") or max(D_A, D_B) + 16)
+    assert fit.manifest["r_cv"] == res.r_cv and fit.manifest["null_q"] == res.null_q
+
+
+def _ref_check_null(fit, X, Y, n_perm, block_size, random_state):
+    from psytwill.compare import block_permutation
+    from psytwill.decompose import _colwise_corr
+
+    keep = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
+    Pa, Pb = fit.project(X[keep], "a"), fit.project(Y[keep], "b")
+    rng = np.random.RandomState(random_state)
+    return np.array([_colwise_corr(Pa, Pb[block_permutation(len(Pb), rng, block_size)]) for _ in range(n_perm)])
+
+
+@pytest.mark.parametrize("n_perm,block_size,seed", [(200, None, 0), (150, 7, 4), (0, None, 0), (50, None, 9)])
+def test_check_relation_matches_the_recentring_null(n_perm, block_size, seed):
+    A, B, _ = _latents()
+    fit = fit_relation(A, B, name="PQ", n_perm=0)
+    Ah, Bh = A[300:].copy(), B[300:].copy()
+    Ah[2] = np.nan  # a dropped row
+    res = check_relation(fit, Ah, Bh, n_perm=n_perm, block_size=block_size, random_state=seed, alpha=0.05)
+    null = _ref_check_null(fit, Ah, Bh, n_perm, block_size, seed)
+    alpha = 0.05
+    q = np.quantile(null, 1 - alpha, axis=0) if n_perm else np.full(fit.k, np.nan)
+    np.testing.assert_allclose(res.null_q, q, rtol=1e-12, atol=0)
+    rm = fit.manifest["r_min"]
+    ok = (res.r >= rm) & (res.r > q) if n_perm else res.r >= rm
+    assert res.count == int(ok.sum()) and res.n == 99
