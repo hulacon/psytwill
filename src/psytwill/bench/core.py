@@ -316,6 +316,18 @@ def identify(S: np.ndarray, correct: np.ndarray, allowed: np.ndarray | None = No
 # Bootstrap
 # ---------------------------------------------------------------------------
 
+#: index cells drawn per block of bootstrap draws. The draws are taken block by
+#: block from the one generator, in order, so they are the draws a single
+#: (n_boot, n) call would give; only the memory held at once changes.
+BOOT_BLOCK_CELLS = 1 << 22
+
+
+def _boot_blocks(n_boot: int, n: int):
+    """(start, stop) row ranges covering ``n_boot`` draws of ``n`` indices each."""
+    step = max(1, BOOT_BLOCK_CELLS // max(n, 1))
+    for s in range(0, n_boot, step):
+        yield s, min(s + step, n_boot)
+
 
 def bootstrap_mean(values, groups=None, *, n_boot: int = 2000, seed: int = 0, level: float = 0.95) -> dict:
     """Mean with a percentile bootstrap CI; resamples whole groups when given.
@@ -330,17 +342,19 @@ def bootstrap_mean(values, groups=None, *, n_boot: int = 2000, seed: int = 0, le
     if v.size == 0:
         return {"mean": float("nan"), "lo": float("nan"), "hi": float("nan"), "n": 0, "n_units": 0}
     rng = np.random.default_rng(seed)
+    boots = np.empty(n_boot)
     if groups is None:
-        idx = rng.integers(0, v.size, size=(n_boot, v.size))
-        boots = v[idx].mean(1)
+        for s, e in _boot_blocks(n_boot, v.size):
+            boots[s:e] = v[rng.integers(0, v.size, size=(e - s, v.size))].mean(1)
         n_units = v.size
     else:
         g = np.asarray(groups)[ok]
         uniq, inv = np.unique(g, return_inverse=True)
         sums = np.bincount(inv, weights=v)
         cnts = np.bincount(inv).astype(float)
-        pick = rng.integers(0, len(uniq), size=(n_boot, len(uniq)))
-        boots = sums[pick].sum(1) / cnts[pick].sum(1)
+        for s, e in _boot_blocks(n_boot, len(uniq)):
+            pick = rng.integers(0, len(uniq), size=(e - s, len(uniq)))
+            boots[s:e] = sums[pick].sum(1) / cnts[pick].sum(1)
         n_units = len(uniq)
     a = (1 - level) / 2
     return {"mean": float(v.mean()), "lo": float(np.quantile(boots, a)), "hi": float(np.quantile(boots, 1 - a)),
@@ -364,18 +378,21 @@ def paired_bootstrap(a, b, groups=None, *, chance: float | None = None, n_boot: 
     if va.size == 0:
         raise BenchError("no item carries a score in both arms")
     rng = np.random.default_rng(seed)
+    ma, mb = np.empty(n_boot), np.empty(n_boot)
     if groups is None:
-        pick = rng.integers(0, va.size, size=(n_boot, va.size))
-        ma, mb = va[pick].mean(1), vb[pick].mean(1)
+        for s, e in _boot_blocks(n_boot, va.size):
+            pick = rng.integers(0, va.size, size=(e - s, va.size))
+            ma[s:e], mb[s:e] = va[pick].mean(1), vb[pick].mean(1)
         n_units = va.size
     else:
         g = np.asarray(groups)[ok]
         uniq, inv = np.unique(g, return_inverse=True)
         cnt = np.bincount(inv).astype(float)
         sa, sb = np.bincount(inv, weights=va), np.bincount(inv, weights=vb)
-        pick = rng.integers(0, len(uniq), size=(n_boot, len(uniq)))
-        den = cnt[pick].sum(1)
-        ma, mb = sa[pick].sum(1) / den, sb[pick].sum(1) / den
+        for s, e in _boot_blocks(n_boot, len(uniq)):
+            pick = rng.integers(0, len(uniq), size=(e - s, len(uniq)))
+            den = cnt[pick].sum(1)
+            ma[s:e], mb[s:e] = sa[pick].sum(1) / den, sb[pick].sum(1) / den
         n_units = len(uniq)
     q = (1 - level) / 2
 

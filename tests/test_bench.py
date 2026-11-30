@@ -1642,3 +1642,129 @@ def test_noise_ceiling_long_counts_refuse_what_the_dense_table_refused(rows):
     with pytest.raises(BenchError) as old:
         _noise_ceiling_dense_reference(df)
     assert str(new.value) == str(old.value)
+
+
+def _bootstrap_mean_whole_reference(values, groups=None, *, n_boot=2000, seed=0, level=0.95):
+    v = np.asarray(values, dtype=float)
+    ok = ~np.isnan(v)
+    v = v[ok]
+    if v.size == 0:
+        return {"mean": float("nan"), "lo": float("nan"), "hi": float("nan"), "n": 0, "n_units": 0}
+    rng = np.random.default_rng(seed)
+    if groups is None:
+        idx = rng.integers(0, v.size, size=(n_boot, v.size))
+        boots = v[idx].mean(1)
+        n_units = v.size
+    else:
+        g = np.asarray(groups)[ok]
+        uniq, inv = np.unique(g, return_inverse=True)
+        sums = np.bincount(inv, weights=v)
+        cnts = np.bincount(inv).astype(float)
+        pick = rng.integers(0, len(uniq), size=(n_boot, len(uniq)))
+        boots = sums[pick].sum(1) / cnts[pick].sum(1)
+        n_units = len(uniq)
+    a = (1 - level) / 2
+    return {"mean": float(v.mean()), "lo": float(np.quantile(boots, a)), "hi": float(np.quantile(boots, 1 - a)),
+            "n": int(v.size), "n_units": int(n_units)}
+
+
+def _paired_bootstrap_whole_reference(a, b, groups=None, *, chance=None, n_boot=2000, seed=0, level=0.95):
+    va, vb = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    ok = ~(np.isnan(va) | np.isnan(vb))
+    va, vb = va[ok], vb[ok]
+    if va.size == 0:
+        raise BenchError("no item carries a score in both arms")
+    rng = np.random.default_rng(seed)
+    if groups is None:
+        pick = rng.integers(0, va.size, size=(n_boot, va.size))
+        ma, mb = va[pick].mean(1), vb[pick].mean(1)
+        n_units = va.size
+    else:
+        g = np.asarray(groups)[ok]
+        uniq, inv = np.unique(g, return_inverse=True)
+        cnt = np.bincount(inv).astype(float)
+        sa, sb = np.bincount(inv, weights=va), np.bincount(inv, weights=vb)
+        pick = rng.integers(0, len(uniq), size=(n_boot, len(uniq)))
+        den = cnt[pick].sum(1)
+        ma, mb = sa[pick].sum(1) / den, sb[pick].sum(1) / den
+        n_units = len(uniq)
+    q = (1 - level) / 2
+
+    def iv(point, draws):
+        return {"mean": float(point), "lo": float(np.nanquantile(draws, q)),
+                "hi": float(np.nanquantile(draws, 1 - q)), "n": int(va.size), "n_units": int(n_units)}
+
+    out = {"a": iv(va.mean(), ma), "b": iv(vb.mean(), mb), "diff": iv(va.mean() - vb.mean(), ma - mb)}
+    if chance is not None:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out["retention"] = iv((va.mean() - chance) / (vb.mean() - chance), (ma - chance) / (mb - chance))
+        out["retention_chance"] = chance
+        out["retention_defined"] = bool(out["b"]["lo"] > chance)
+    return out
+
+
+def _same(x, y):
+    """Dicts equal bit for bit, NaN equal to NaN."""
+    assert x.keys() == y.keys()
+    for k in x:
+        if isinstance(x[k], dict):
+            _same(x[k], y[k])
+        elif isinstance(x[k], float) and np.isnan(x[k]):
+            assert isinstance(y[k], float) and np.isnan(y[k]), k
+        else:
+            assert x[k] == y[k] and type(x[k]) is type(y[k]), k
+
+
+def _bootstrap_inputs():
+    rng = np.random.default_rng(71)
+    v = rng.normal(size=203)
+    v[[3, 50, 51]] = np.nan
+    w = rng.normal(size=203) + 0.3
+    w[[7, 50]] = np.nan
+    g = np.array([f"g{i % 17:02d}" for i in rng.permutation(203)])
+    return {
+        "nan_rows": (v, w, None),
+        "grouped_str": (v, w, g),
+        "grouped_categorical": (v, w, pd.Categorical(g)),
+        "grouped_int": (v, w, rng.integers(0, 9, 203)),
+        "ties": (np.round(v, 0), np.round(w, 0), None),
+        "single_row": (v[:1], w[:1], None),
+        "single_group": (v, w, np.zeros(203, int)),
+        "int64_values": (pd.array(rng.integers(0, 3, 40), dtype="Int64").astype(float),
+                         pd.Series(rng.integers(0, 2, 40), dtype="Int64").to_numpy(dtype=float), None),
+        "series_input": (pd.Series(v, index=np.arange(203)[::-1]), pd.Series(w), pd.Series(g)),
+    }
+
+
+@pytest.mark.parametrize("block_cells", [1, 7, 203 * 3 + 1, 1 << 22])  # one draw per block ... all draws in one
+@pytest.mark.parametrize("case", list(_bootstrap_inputs()))
+def test_blocked_bootstraps_equal_the_whole_draw_bit_for_bit(monkeypatch, block_cells, case):
+    from psytwill.bench import core
+
+    monkeypatch.setattr(core, "BOOT_BLOCK_CELLS", block_cells)
+    v, w, g = _bootstrap_inputs()[case]
+    for n_boot, seed in [(301, 0), (1, 5), (0, 2)]:
+        if n_boot == 0:  # no draws: the same refusal from the quantile of nothing
+            with pytest.raises(IndexError):
+                _bootstrap_mean_whole_reference(v, g, n_boot=0)
+            with pytest.raises(IndexError):
+                bootstrap_mean(v, g, n_boot=0)
+            continue
+        _same(bootstrap_mean(v, g, n_boot=n_boot, seed=seed),
+              _bootstrap_mean_whole_reference(v, g, n_boot=n_boot, seed=seed))
+        for chance in (None, 0.0):
+            _same(core.paired_bootstrap(v, w, g, chance=chance, n_boot=n_boot, seed=seed),
+                  _paired_bootstrap_whole_reference(v, w, g, chance=chance, n_boot=n_boot, seed=seed))
+
+
+def test_blocked_bootstraps_refuse_what_the_whole_draw_refused():
+    from psytwill.bench.core import paired_bootstrap
+
+    nan = np.full(4, np.nan)
+    _same(bootstrap_mean(nan), _bootstrap_mean_whole_reference(nan))
+    _same(bootstrap_mean([]), _bootstrap_mean_whole_reference([]))
+    with pytest.raises(BenchError, match="no item carries a score in both arms"):
+        paired_bootstrap(nan, np.ones(4))
+    for f in (bootstrap_mean, _bootstrap_mean_whole_reference):
+        with pytest.raises(ValueError, match="negative dimensions are not allowed"):
+            f(np.ones(3), n_boot=-1)
