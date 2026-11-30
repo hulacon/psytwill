@@ -78,6 +78,7 @@ import csv
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1674,9 +1675,21 @@ def _write_rows(path: Path, fields: list[str], rows: list[dict]) -> None:
 
 
 def _carry_unit(m: dict, *, old: Path, new_in: Path, new_wav: str, force: bool,
-                dry_run: bool, tally: dict) -> None:
-    """Carry one recording-map row's families (see psytwill.carry)."""
+                dry_run: bool, tally: dict, rows_cache: dict | None = None) -> None:
+    """Carry one recording-map row's families (see psytwill.carry).
+
+    ``rows_cache`` ({path: (fields, rows)}) holds the packed unit's parsed tables
+    across its recordings; the caller clears it when the packed unit changes.
+    The slicers copy every row they change, so the cached rows are never altered.
+    """
     from psytwill import carry as cr
+
+    def rows_of(path: Path) -> tuple[list[str], list[dict]]:
+        if rows_cache is None:
+            return _csv_rows(path)
+        if path not in rows_cache:
+            rows_cache[path] = _csv_rows(path)
+        return rows_cache[path]
 
     piece = cr.Piece(m["old_stimulus_id"], m["new_stimulus_id"], float(m["shift_sec"]),
                      float(m["duration_sec"]))
@@ -1711,7 +1724,7 @@ def _carry_unit(m: dict, *, old: Path, new_in: Path, new_wav: str, force: bool,
         fields: dict[str, list[str]] = {}
         notes: dict = {}
         if not unchanged:
-            read = {k: _csv_rows(old_dir / p.name) for k, p in recorded.items()}
+            read = {k: rows_of(old_dir / p.name) for k, p in recorded.items()}
             fields = {k: f for k, (f, _) in read.items()}
             try:
                 tables, notes = cr.slice_family(sc, {k: r for k, (_, r) in read.items()}, piece)
@@ -1739,7 +1752,7 @@ def _carry_unit(m: dict, *, old: Path, new_in: Path, new_wav: str, force: bool,
             dst = new_dir / p.name
             if unchanged:
                 tmp = dst.with_name(dst.name + ".part")
-                tmp.write_bytes((old_dir / p.name).read_bytes())
+                shutil.copyfile(old_dir / p.name, tmp)  # streamed, never held in memory
                 tmp.rename(dst)
             else:
                 _write_rows(dst, fields[k], tables[k])
@@ -1805,11 +1818,15 @@ def cmd_carry(args: argparse.Namespace) -> int:
     wavs = {u.id: u.inputs[0] for u in _staged_units(corpus)}
     mrows = _unit_slice(mrows, args.unit_slice)
     tally: Counter = Counter()
+    cache: dict = {}
+    cached_unit = None
     for m in mrows:
         if m["new_unit"] not in wavs:
             sys.exit(f"ERROR: {m['new_unit']} is in the recording map but not in {new / 'inputs' / 'units.csv'}")
+        if m["old_unit"] != cached_unit:  # a packed unit's tables are parsed once for all its recordings
+            cache, cached_unit = {}, m["old_unit"]
         _carry_unit(m, old=old, new_in=new / "inputs", new_wav=wavs[m["new_unit"]],
-                    force=args.force, dry_run=args.dry_run, tally=tally)
+                    force=args.force, dry_run=args.dry_run, tally=tally, rows_cache=cache)
     print(f"{corpus}: {len(mrows)} recording(s) from {old}" + (" (dry run: nothing written)" if args.dry_run else ""))
     for k in sorted(tally):
         print(f"  {k}: {tally[k]}")

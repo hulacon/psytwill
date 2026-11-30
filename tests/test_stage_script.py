@@ -5,6 +5,7 @@ import csv
 import importlib.util
 import io
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -836,3 +837,136 @@ def test_pilot_groups_skips_empty_groups_as_staging_did():
     groups = [("a", []), ("b", ["x"]), ("c", ["y"]), ("d", ["z"])]
     assert stage.pilot_groups(groups, 2) == [g for g in groups if g[1]][:2] == [("b", ["x"]), ("c", ["y"])]
     assert stage.pilot_groups([], 3) == []
+
+
+# ---- carry: a packed unit's tables are parsed once for all its recordings --------------------
+
+def _carry_unit_reference(m, *, old, new_in, new_wav, force, dry_run, tally, rows_cache=None):
+    """``extract._carry_unit`` as it was before the per-unit row cache and the streamed copy."""
+    import hashlib
+
+    from psytwill import carry as cr
+
+    piece = cr.Piece(m["old_stimulus_id"], m["new_stimulus_id"], float(m["shift_sec"]),
+                     float(m["duration_sec"]))
+    unchanged = m["unchanged"] == "true"
+    old_dir = old / "features" / m["old_unit"]
+    new_dir = new_in.parent / "features" / m["new_unit"]
+    metas = sorted(old_dir.glob("*.meta.json"))
+    if not metas:
+        tally["units without features"] += 1
+        return
+    for meta in metas:
+        raw = meta.read_bytes()
+        sc = json.loads(raw)
+        model = ",".join(sc.get("models") or {}) or meta.name
+        ok, why = (True, "unchanged unit") if unchanged else cr.verdict(sc)
+        if not ok:
+            tally[f"not carried: {model} ({why})"] += 1
+            continue
+        target = new_dir / meta.name
+        if target.exists() and not force:
+            tally["already carried"] += 1
+            continue
+        outputs = sc.get("output") or {}
+        recorded = {k: Path(o["path"]) for k, o in outputs.items()}
+        paths = {str(p.parent): str(new_dir) for p in recorded.values()}
+        inp = (sc.get("input") or {}).get("path")
+        if inp and sc.get("extractor") == "aud2psy":
+            paths[inp] = new_wav
+        elif inp and sc.get("extractor") == "word2psy":
+            paths[inp] = str(new_in / f"{m['new_unit']}_transcript.csv")
+        tables, fields, notes = {}, {}, {}
+        if not unchanged:
+            read = {k: extract._csv_rows(old_dir / p.name) for k, p in recorded.items()}
+            fields = {k: f for k, (f, _) in read.items()}
+            try:
+                tables, notes = cr.slice_family(sc, {k: r for k, (_, r) in read.items()}, piece)
+            except ValueError as exc:
+                sys.exit(f"ERROR: {meta}: {exc}")
+            for k, v in notes.items():
+                tally[k.replace("_", " ")] += v
+            if sc.get("extractor") == "word2psy":
+                tr = new_in / f"{m['new_unit']}_transcript.csv"
+                want = extract._csv_rows(tr)[1] if tr.exists() else []
+                if [round(float(r["onset"]), 3) for r in want] != \
+                        [round(float(c["onset"]), 3) for c in tables["chunks"]]:
+                    sys.exit(f"ERROR: {meta}: carried chunks do not match {tr} row for row")
+        new = cr.carried_sidecar(sc, piece=piece, paths=paths, tables=tables, old_unit=m["old_unit"],
+                                 old_root=str(old), old_sha256=hashlib.sha256(raw).hexdigest(),
+                                 unchanged=unchanged, notes=notes)
+        problems = extract.check_sidecar(new, source=str(target))
+        if problems:
+            sys.exit("ERROR: carried sidecar fails the battery check:\n  " + "\n  ".join(problems))
+        tally[f"carried: {model}"] += 1
+        if dry_run:
+            continue
+        new_dir.mkdir(parents=True, exist_ok=True)
+        for k, p in recorded.items():
+            dst = new_dir / p.name
+            if unchanged:
+                tmp = dst.with_name(dst.name + ".part")
+                tmp.write_bytes((old_dir / p.name).read_bytes())
+                tmp.rename(dst)
+            else:
+                extract._write_rows(dst, fields[k], tables[k])
+        tmp = target.with_name(target.name + ".part")
+        tmp.write_text(json.dumps(new, indent=2) + "\n")
+        tmp.rename(target)
+
+
+def _tree(d: Path) -> dict:
+    return {str(p.relative_to(d)): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("n_items", [3, 6])
+@pytest.mark.parametrize("map_order", ["staged", "interleaved"])
+def test_carry_matches_the_uncached_carry_byte_for_byte(tmp_path, monkeypatch, capsys, n_items, map_order):
+    freqs = [220.0, 330.0, 440.0, 550.0, 660.0, 770.0]
+    items = [(chr(ord("a") + i), _tone([freqs[i]], 1.6 + 0.4 * i)) for i in range(n_items)]
+    old = _packed_root(tmp_path, monkeypatch, items)
+    _packed_features(old)
+    args = _restage_args(tmp_path, old)
+    stage.write_manifest("fma", stage.restage("fma", args), args)
+    new = tmp_path / "new" / "durable" / "fma"
+    rmap = new / "inputs" / stage.RECORDING_MAP
+    if map_order == "interleaved":  # a packed unit's rows not adjacent: the cache is rebuilt, never reused wrong
+        rows = list(csv.DictReader(open(rmap)))
+        rows = rows[-1:] + rows[:-1]
+        rows = rows[::2] + rows[1::2]
+        _write_csv(rmap, rows)
+    monkeypatch.setattr(extract, "ROOTS", argparse.Namespace(durable=new.parent), raising=False)
+    carry_args = argparse.Namespace(corpus="fma", unit_slice=None, force=False, dry_run=False, unkeyed="report")
+    runs = {}
+    for name, fn in (("reference", _carry_unit_reference), ("current", extract._carry_unit)):
+        shutil.rmtree(new / "features", ignore_errors=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(extract, "_carry_unit", fn)
+            capsys.readouterr()
+            assert extract.cmd_carry(carry_args) == 0
+            out1 = capsys.readouterr().out
+            extract.cmd_carry(argparse.Namespace(**{**vars(carry_args), "force": True}))  # a forced rerun
+            out2 = capsys.readouterr().out
+        runs[name] = (_tree(new / "features"), out1, out2)
+    ref, cur = runs["reference"], runs["current"]
+    assert ref[0] and sorted(ref[0]) == sorted(cur[0])
+    assert ref == cur
+    assert any(k.endswith("diarize_speakers.csv") for k in cur[0])  # a sliced family was carried
+    assert any(k.startswith("x-001/") and k.endswith("clap_frames.csv") for k in cur[0])  # a copied one
+
+
+def test_carry_parses_each_packed_table_once(tmp_path, monkeypatch):
+    items = [(c, _tone([220.0 + 110 * i], 1.6)) for i, c in enumerate("abcd")]
+    old = _packed_root(tmp_path, monkeypatch, items)
+    _packed_features(old)
+    args = _restage_args(tmp_path, old)
+    stage.write_manifest("fma", stage.restage("fma", args), args)
+    new = tmp_path / "new" / "durable"
+    monkeypatch.setattr(extract, "ROOTS", argparse.Namespace(durable=new), raising=False)
+    seen: list[Path] = []
+    real = extract._csv_rows
+    monkeypatch.setattr(extract, "_csv_rows", lambda p: seen.append(Path(p)) or real(p))
+    extract.cmd_carry(argparse.Namespace(corpus="fma", unit_slice=None, force=False, dry_run=False,
+                                         unkeyed="report"))
+    packed = [p for p in seen if p.parent.name == "x-000"]
+    assert packed and len(packed) == len(set(packed))  # three recordings, each table parsed once
