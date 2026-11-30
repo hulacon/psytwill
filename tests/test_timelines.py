@@ -553,3 +553,97 @@ def test_a_trial_type_of_none_falls_back_to_the_reference_column(tmp_path, regis
     p.write_text("onset\tduration\ttrial_type\tmmmId\n0\t1\tnone\t2\n")
     tl = read_events([p], Registry.from_dir(registry_dir))
     assert tl["stimulus_id"].tolist() == ["shared0002_nsd00002"]
+
+
+# --------------------------------------------------------------------------
+# load_item_features: one row per held (stimulus_id, voice), as the pivot had
+# --------------------------------------------------------------------------
+
+def _load_item_features_pivot_reference(p):
+    """The earlier implementation: every column read, then a pivot without
+    dropna, which reindexes to the stimulus x voice product."""
+    from psytwill.timelines import _NA_VALUES
+
+    if p.suffix == ".parquet":
+        long = pd.read_parquet(p)
+    else:
+        long = pd.read_csv(p, dtype={"stimulus_id": str, "voice": str})
+        ids = [c for c in ("stimulus_id", "voice") if c in long.columns]
+        raw = pd.read_csv(p, usecols=ids, dtype=str, keep_default_na=False, na_values=_NA_VALUES)
+        for c in ids:
+            long[c] = raw[c]
+    untimed = long
+    for col in ("time", "onset", "offset"):
+        if col in untimed.columns:
+            untimed = untimed[untimed[col].isna()]
+    if "voice" not in untimed.columns:
+        untimed = untimed.assign(voice=None)
+    wide = untimed.pivot_table(index=["stimulus_id", "voice"], columns="feature", values="value",
+                               aggfunc="mean", dropna=False).reset_index()
+    wide.columns.name = None
+    return wide
+
+
+def _item_store_rows(categorical=False):
+    """Voiceless images, words in two voices, a voiceless text model on words,
+    replicates, an all-NaN item, an all-NaN feature, a timed row, and ids
+    that look like missing values."""
+    rows = []
+
+    def add(sid, voice, model, feats, vals, time=np.nan):
+        for f, v in zip(feats, vals):
+            rows.append(dict(stimulus_id=sid, voice=voice, time=time, onset=np.nan, offset=np.nan,
+                             chunk_idx=np.nan, modality="visual", extractor="x", extractor_version="1",
+                             model=model, feature=f, value=v, value_str=None))
+
+    img = ["img_000", "img_001", "img_002"]
+    add("img-b", None, "img", img, [1.0, 2.0, np.nan])
+    add("img-a", None, "img", img, [3.0, np.nan, np.nan])
+    add("img-a", None, "img", img, [5.0, 4.0, np.nan])        # replicate: pooled by mean
+    add("img-c", None, "img", img, [np.nan, np.nan, np.nan])  # an item with no value
+    add("img-a", None, "img", img, [99.0, 99.0, 99.0], time=0.5)  # timed: ignored
+    aud = ["aud_000", "aud_001"]
+    add("NA", "v2", "aud", aud, [0.1, 0.2])
+    add("NA", "v1", "aud", aud, [0.3, 0.4])
+    add("none", "v1", "aud", aud, [0.5, np.nan])
+    add("river", "v3", "aud", aud, [0.6, 0.7])
+    add("NA", None, "txt", ["txt_000"], [7.0])
+    add("river", None, "txt", ["txt_000"], [8.0])
+    df = pd.DataFrame(rows)
+    if categorical:
+        df["stimulus_id"] = df["stimulus_id"].astype("category")
+        df["feature"] = df["feature"].astype("category")
+    return df
+
+
+@pytest.mark.parametrize("suffix,categorical", [(".parquet", False), (".parquet", True), (".csv", False)])
+def test_item_features_keep_held_rows_of_the_pivot(tmp_path, suffix, categorical):
+    df = _item_store_rows(categorical)
+    p = tmp_path / f"feat{suffix}"
+    df.to_parquet(p, index=False) if suffix == ".parquet" else df.to_csv(p, index=False)
+    ref = _load_item_features_pivot_reference(p)
+    wide, _ = load_item_features(p)
+    # the reference's extra rows are the all-NaN product cells no row holds
+    held = {(str(s), None if pd.isna(v) else v) for s, v in zip(df["stimulus_id"], df["voice"])}
+    in_data = [(str(s), None if pd.isna(v) else v) in held
+               for s, v in zip(ref["stimulus_id"], ref["voice"])]
+    assert len(ref) > len(wide)
+    assert ref.loc[~np.array(in_data)].drop(columns=["stimulus_id", "voice"]).isna().all().all()
+    pd.testing.assert_frame_equal(wide, ref.loc[in_data].reset_index(drop=True))
+
+    # and the timeline the features attach to is unchanged
+    tl = pd.DataFrame({
+        "row_idx": range(8),
+        "stimulus_id": ["img-a", "NA", "river", None, "NA", "img-c", "none", "absent"],
+        "voice": [None, "v1", "v3", None, "v2", None, "v2", None],
+    })
+    pd.testing.assert_frame_equal(attach_features(tl, wide), attach_features(tl, ref))
+
+
+def test_item_features_single_row_and_no_voice_column(tmp_path):
+    df = pd.DataFrame({"stimulus_id": ["a"], "model": ["m"], "feature": ["m_000"], "value": [1.5]})
+    p = tmp_path / "one.parquet"
+    df.to_parquet(p, index=False)
+    wide, cols = load_item_features(p)
+    pd.testing.assert_frame_equal(wide, _load_item_features_pivot_reference(p))
+    assert cols == {"m": ["m_000"]}

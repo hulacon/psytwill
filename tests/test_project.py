@@ -304,3 +304,68 @@ def test_odd_even_ranks_are_shared_across_models(tmp_path, intervals):
 def test_window_must_be_positive(gridded, intervals, window):
     with pytest.raises(InputError, match="window"):
         project_onto_intervals(gridded, intervals, window=window)
+
+
+def _assign_bins_scan_reference(bins, intervals):
+    """The earlier _assign_bins: a boolean slice of the interval index per stimulus."""
+    import heapq
+
+    out = []
+    n_overlap = 0
+    for sid, grp in bins.groupby("stimulus_id", observed=True):
+        iv = intervals[intervals["stimulus_id"] == sid]
+        if iv.empty:
+            continue
+        onsets = iv["onset"].to_numpy()
+        offsets = iv["offset"].to_numpy()
+        t = grp["t"].to_numpy()
+        pos = np.searchsorted(onsets, t, side="right") - 1
+        reach = np.maximum.accumulate(offsets)
+        ok = (pos >= 0) & (t < reach[np.clip(pos, 0, None)])
+        owner = pos.copy()
+        walk = np.flatnonzero(ok & (t >= offsets[np.clip(pos, 0, None)]))
+        heap: list[int] = []
+        k = 0
+        for i in walk[np.argsort(t[walk], kind="stable")]:
+            while k <= pos[i]:
+                heapq.heappush(heap, -k)
+                k += 1
+            while offsets[-heap[0]] <= t[i]:
+                heapq.heappop(heap)
+            owner[i] = -heap[0]
+        prev = owner - 1
+        overlapped = ok & (prev >= 0) & (t < reach[np.clip(prev, 0, None)])
+        n_overlap += int(overlapped.sum())
+        pos = owner
+        sel = grp.loc[ok].copy()
+        sel["chunk_idx"] = iv["chunk_idx"].to_numpy()[pos[ok]]
+        out.append(sel)
+    if not out:
+        raise SpaceError("No grid bin fell inside any interval.")
+    return pd.concat(out, ignore_index=True), n_overlap
+
+
+@pytest.mark.parametrize("categorical", [False, True])
+def test_assign_bins_matches_the_per_stimulus_scan(categorical):
+    from psytwill.project import _assign_bins
+
+    rng = np.random.default_rng(7)
+    rows = []
+    for s in ("b", "a", "c", "only-intervals"):
+        on = np.sort(rng.uniform(0, 20, 12))
+        for j, o in enumerate(on):  # overlapping and nested spans
+            rows.append(dict(stimulus_id=s, chunk_idx=j, onset=o, offset=o + rng.uniform(0.2, 6.0)))
+    iv = (pd.DataFrame(rows).sort_values(["stimulus_id", "onset", "chunk_idx"]).reset_index(drop=True))
+    t = np.arange(0.0, 24.0, 0.5)
+    bins = pd.DataFrame({"stimulus_id": np.repeat(["c", "a", "b", "no-intervals"], len(t)),
+                         "t": np.tile(t, 4)}).sample(frac=1.0, random_state=1)  # shuffled, non-range index
+    if categorical:
+        bins["stimulus_id"] = bins["stimulus_id"].astype("category")
+    got, n = _assign_bins(bins, iv)
+    ref, n_ref = _assign_bins_scan_reference(bins, iv)
+    assert n == n_ref > 0
+    pd.testing.assert_frame_equal(got, ref)
+    one = bins[bins["stimulus_id"] == "a"].head(1)  # a single bin
+    pd.testing.assert_frame_equal(_assign_bins(one, iv)[0], _assign_bins_scan_reference(one, iv)[0])
+    with pytest.raises(SpaceError, match="No grid bin fell inside any interval"):
+        _assign_bins(bins[bins["stimulus_id"] == "no-intervals"], iv)

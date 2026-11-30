@@ -306,3 +306,146 @@ def test_masked_source_cells_are_nan_after_the_shift():
     out, absent, _ = read_absent(sp, cols, {"u00": SEG}, HOP, causal=True)
     assert np.isnan(out.X[absent, 0]).all()
     assert not np.isnan(out.X[~absent, 0]).any()
+
+
+# ---- the vectorised readers match the earlier per-row implementations ------------------------
+
+def _outside_items_broadcast_reference(labels, segments, hop):
+    from psytwill.windows import _row_times
+
+    sid, t = _row_times(list(labels))
+    c = t + hop / 2
+    out = np.zeros(len(t), dtype=bool)
+    for unit in np.unique(sid):
+        seg = segments.get(unit)
+        if seg is None:
+            continue
+        rows = np.flatnonzero(sid == unit)
+        on, off = seg["onset"].to_numpy(float), seg["offset"].to_numpy(float)
+        inside = ((c[rows, None] >= on[None, :]) & (c[rows, None] < off[None, :])).any(axis=1)
+        out[rows] = ~inside
+    return out
+
+
+def _item_masks_per_column_reference(space, windows, segments, hop):
+    from psytwill.windows import _row_times, _window_bounds
+
+    if not windows or not segments:
+        return {}
+    sid, t = _row_times(space.labels)
+    c = t + hop / 2
+    out = {col: np.zeros(len(t), dtype=bool) for col in windows}
+    for unit in np.unique(sid):
+        seg = segments.get(unit)
+        if seg is None:
+            continue
+        rows = np.flatnonzero(sid == unit)
+        on, off = seg["onset"].to_numpy(float), seg["offset"].to_numpy(float)
+        grp = seg["group"].astype(str).to_numpy()
+        changes = np.concatenate([[0], np.cumsum(grp[1:] != grp[:-1])])
+        duration = float(t[rows].max() + hop)
+        cr = c[rows]
+        for col, (w, align) in windows.items():
+            lo, hi = _window_bounds(cr, w, align, duration)
+            first = np.searchsorted(off, lo, side="right")
+            last = np.searchsorted(on, hi, side="left") - 1
+            hit = np.zeros(len(rows), dtype=bool)
+            span = np.flatnonzero(last > first)
+            hit[span] = changes[last[span]] > changes[first[span]]
+            out[col][rows] = hit
+    return {col: m for col, m in out.items() if m.any()}
+
+
+def _shift_columns_per_column_reference(space, shifts, hop, masks=None):
+    from dataclasses import replace
+
+    from psytwill.windows import _row_times
+
+    masks = {c: m for c, m in (masks or {}).items() if c in set(space.features)}
+    if not shifts:
+        none = np.zeros(space.n, dtype=bool)
+        for m in masks.values():
+            none |= m
+        return space, none
+    sid, t = _row_times(space.labels)
+    step = np.rint(t / hop).astype(np.int64)
+    index = {(s, k): i for i, (s, k) in enumerate(zip(sid, step))}
+    X = np.array(space.X, dtype=float, copy=True)
+    absent = np.zeros(space.n, dtype=bool)
+    col_of = {f: j for j, f in enumerate(space.features)}
+    for col, sh in shifts.items():
+        if col not in col_of:
+            continue
+        j = col_of[col]
+        k = int(round(sh["shift_sec"] / hop))
+        src = np.array([index.get((s, kk - k), -1) for s, kk in zip(sid, step)], dtype=np.int64)
+        have = src >= 0
+        new = np.full(space.n, np.nan)
+        new[have] = space.X[src[have], j]
+        bad = ~have
+        if col in masks:
+            bad[have] |= masks[col][src[have]]
+        new[bad] = np.nan
+        X[:, j] = new
+        absent |= bad
+    for col, m in masks.items():
+        if col not in shifts:
+            absent |= m
+    return replace(space, X=X), absent
+
+
+def _ragged_units():
+    """Units in shuffled row order, with unsorted, nested, overlapping, touching and
+    NaN-bounded segments, an empty segments table, a unit without one, and a
+    duplicated label (the shift's last-row-wins lookup)."""
+    rng = np.random.default_rng(3)
+    labels = [f"u{u}|{b * HOP}" for u in range(6) for b in range(30)] + ["u0|2.0", "nan-unit|nan"]
+    labels = [labels[i] for i in rng.permutation(len(labels))]
+    segs = {
+        "u0": pd.DataFrame({"onset": [0.0, 10.0], "offset": [9.5, 14.5], "group": ["g1", "g2"]}),
+        "u1": pd.DataFrame({"onset": [4.0, 0.0, 1.0, 9.0], "offset": [6.0, 8.0, 2.0, 9.0],  # nested, unsorted, empty span
+                            "group": ["b", "a", "a", "c"]}),
+        "u2": pd.DataFrame({"onset": [0.0, np.nan, 7.0], "offset": [3.0, 12.0, np.nan],
+                            "group": ["a", "b", "c"]}),
+        "u3": pd.DataFrame({"onset": pd.Series([], dtype=float), "offset": pd.Series([], dtype=float),
+                            "group": pd.Series([], dtype=str)}),
+        "u4": pd.DataFrame({"onset": [0.0, 5.0, 5.0], "offset": [5.0, 10.0, 15.0], "group": ["a", "a", "b"]}),
+        "nan-unit": pd.DataFrame({"onset": [0.0], "offset": [1.0], "group": ["a"]}),
+    }  # u5 has none: one item
+    return labels, segs
+
+
+@pytest.mark.parametrize("hop", [HOP, 0.25])
+def test_outside_items_matches_the_row_by_segment_broadcast(hop):
+    from psytwill.windows import outside_items
+
+    labels, segs = _ragged_units()
+    got = outside_items(labels, segs, hop)
+    np.testing.assert_array_equal(got, _outside_items_broadcast_reference(labels, segs, hop))
+    assert got.dtype == bool and got.any() and not got.all()
+    assert outside_items([], segs, hop).shape == (0,)
+    np.testing.assert_array_equal(outside_items(iter(labels), segs, hop), got)  # a generator
+
+
+def test_item_masks_and_shift_match_the_per_column_loops():
+    labels, segs = _ragged_units()
+    segs = {u: s.dropna().sort_values("onset", kind="stable").reset_index(drop=True)
+            for u, s in segs.items()}  # as table_segments reads them
+    feats = ["a", "b", "c", "d", "e"]
+    sp = SpaceMatrix(name="m", labels=labels, X=np.arange(len(labels) * 5, dtype=float).reshape(-1, 5),
+                     features=feats)
+    windows = {"a": (4.0, "centred"), "b": (4.0, "centred"), "c": (2.0, "centred"),
+               "d": (3.0, "trailing"), "gone": (4.0, "centred")}
+    got = item_masks(sp, windows, segs, HOP)
+    ref = _item_masks_per_column_reference(sp, windows, segs, HOP)
+    assert got.keys() == ref.keys() and len(got) >= 3
+    for col in ref:
+        np.testing.assert_array_equal(got[col], ref[col])
+    assert got["a"] is not got["b"]  # one array per column, as before
+    for shifts in ({}, causal_shifts(windows, HOP)):
+        for masks in (None, got):
+            out, absent = shift_columns(sp, shifts, HOP, masks)
+            r_out, r_absent = _shift_columns_per_column_reference(sp, shifts, HOP, masks)
+            np.testing.assert_array_equal(absent, r_absent)
+            np.testing.assert_array_equal(out.X, r_out.X)
+            assert out.labels == r_out.labels and out.features == r_out.features

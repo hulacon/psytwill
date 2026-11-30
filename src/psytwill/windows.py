@@ -154,6 +154,15 @@ def _row_times(labels: list[str]) -> tuple[np.ndarray, np.ndarray]:
     return sid, t
 
 
+def _unit_rows(sid: np.ndarray):
+    """``(unit, row positions)`` per distinct unit, units sorted, rows ascending:
+    one sort instead of one comparison over every row per unit."""
+    units, inv = np.unique(sid, return_inverse=True)
+    order = np.argsort(inv, kind="stable")
+    bounds = np.cumsum(np.bincount(inv, minlength=len(units)))[:-1]
+    return zip(units, np.split(order, bounds))
+
+
 def _window_bounds(c: np.ndarray, w: float, align: str, duration: float) -> tuple[np.ndarray, np.ndarray]:
     if align == "trailing":
         return np.clip(c - w, 0.0, None), np.minimum(c, duration)
@@ -178,11 +187,10 @@ def item_masks(space: SpaceMatrix, windows: Mapping[str, tuple[float, str]],
     sid, t = _row_times(space.labels)
     c = t + hop / 2
     out = {col: np.zeros(len(t), dtype=bool) for col in windows}
-    for unit in np.unique(sid):
+    for unit, rows in _unit_rows(sid):
         seg = segments.get(unit)
         if seg is None:
             continue
-        rows = np.flatnonzero(sid == unit)
         on, off = seg["onset"].to_numpy(float), seg["offset"].to_numpy(float)
         grp = seg["group"].astype(str).to_numpy()
         # changes[j] = number of j' < j with grp[j'] != grp[j' + 1]. A run of
@@ -191,13 +199,17 @@ def item_masks(space: SpaceMatrix, windows: Mapping[str, tuple[float, str]],
         changes = np.concatenate([[0], np.cumsum(grp[1:] != grp[:-1])])
         duration = float(t[rows].max() + hop)
         cr = c[rows]
+        hits: dict[tuple[float, str], np.ndarray] = {}  # columns share a window
         for col, (w, align) in windows.items():
-            lo, hi = _window_bounds(cr, w, align, duration)
-            first = np.searchsorted(off, lo, side="right")  # first segment ending after lo
-            last = np.searchsorted(on, hi, side="left") - 1  # last segment starting before hi
-            hit = np.zeros(len(rows), dtype=bool)
-            span = np.flatnonzero(last > first)  # here 0 <= first < last < len(seg)
-            hit[span] = changes[last[span]] > changes[first[span]]
+            hit = hits.get((w, align))
+            if hit is None:
+                lo, hi = _window_bounds(cr, w, align, duration)
+                first = np.searchsorted(off, lo, side="right")  # first segment ending after lo
+                last = np.searchsorted(on, hi, side="left") - 1  # last segment starting before hi
+                hit = np.zeros(len(rows), dtype=bool)
+                span = np.flatnonzero(last > first)  # here 0 <= first < last < len(seg)
+                hit[span] = changes[last[span]] > changes[first[span]]
+                hits[(w, align)] = hit
             out[col][rows] = hit
     return {col: m for col, m in out.items() if m.any()}
 
@@ -221,13 +233,20 @@ def outside_items(labels: Iterable[str], segments: Mapping[str, pd.DataFrame], h
     sid, t = _row_times(list(labels))
     c = t + hop / 2
     out = np.zeros(len(t), dtype=bool)
-    for unit in np.unique(sid):
+    for unit, rows in _unit_rows(sid):
         seg = segments.get(unit)
         if seg is None:
             continue
-        rows = np.flatnonzero(sid == unit)
         on, off = seg["onset"].to_numpy(float), seg["offset"].to_numpy(float)
-        inside = ((c[rows, None] >= on[None, :]) & (c[rows, None] < off[None, :])).any(axis=1)
+        # Inside iff some segment with onset <= centre ends after it: over the
+        # segments sorted by onset, the running max of offsets up to the last
+        # onset <= centre says so. A segment with a missing bound holds nothing.
+        ok = ~(np.isnan(on) | np.isnan(off))
+        order = np.argsort(on[ok], kind="stable")
+        on, reach = on[ok][order], np.maximum.accumulate(off[ok][order])
+        cr = c[rows]
+        pos = np.searchsorted(on, cr, side="right") - 1
+        inside = (pos >= 0) & (cr < reach[np.clip(pos, 0, None)]) if len(on) else np.zeros(len(rows), bool)
         out[rows] = ~inside
     return out
 
@@ -270,12 +289,15 @@ def shift_columns(space: SpaceMatrix, shifts: Mapping[str, dict], hop: float,
     X = np.array(space.X, dtype=float, copy=True)
     absent = np.zeros(space.n, dtype=bool)
     col_of = {f: j for j, f in enumerate(space.features)}
+    sources: dict[int, np.ndarray] = {}  # columns share a shift
     for col, sh in shifts.items():
         if col not in col_of:
             continue
         j = col_of[col]
         k = int(round(sh["shift_sec"] / hop))
-        src = np.array([index.get((s, kk - k), -1) for s, kk in zip(sid, step)], dtype=np.int64)
+        if k not in sources:
+            sources[k] = np.array([index.get((s, kk - k), -1) for s, kk in zip(sid, step)], dtype=np.int64)
+        src = sources[k]
         have = src >= 0
         new = np.full(space.n, np.nan)
         new[have] = space.X[src[have], j]

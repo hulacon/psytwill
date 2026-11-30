@@ -102,6 +102,8 @@ _CONSUMED = {
 _NA_VALUES = ["", "n/a"]
 #: events columns read as identity strings, with only ``_NA_VALUES`` missing.
 _ID_COLUMNS = ("word", "voice", "movie_name", "stimulus_id", "stim_file")
+#: features-table columns :func:`load_item_features` reads.
+_ITEM_COLUMNS = ("stimulus_id", "voice", "time", "onset", "offset", "model", "feature", "value")
 
 _ENTITY_RE = re.compile(
     r"sub-(?P<subject>[^_]+)_ses-(?P<session>[^_]+)_task-(?P<task>[^_]+)"
@@ -438,15 +440,24 @@ def load_item_features(
     Only untimed rows qualify (``time``, ``onset`` and ``offset`` all null):
     a timeline attaches features *of the item*, not of a moment within it.
     Returns the wide frame keyed by ``(stimulus_id, voice)`` and the
-    model -> feature-columns map.
+    model -> feature-columns map. The frame holds one row per
+    ``(stimulus_id, voice)`` pair the table holds (a missing voice is its own
+    key), not the full stimulus x voice product: a stimulus has no row for a
+    voice the table gives it no values in.
     """
     p = Path(features_path)
+    # only the columns read below: a store's other columns (value_str, the
+    # provenance strings) can outweigh the values
     if p.suffix == ".parquet":
-        long = pd.read_parquet(p)
+        from psytwill.store import _schema_names
+
+        names = _schema_names(p)
+        long = pd.read_parquet(p, columns=[c for c in _ITEM_COLUMNS if c in names])
     else:
         # values and times parse with pandas' defaults ("NaN" is missing);
         # the id columns are re-read so an id such as "NA" stays a key
-        long = pd.read_csv(p, dtype={"stimulus_id": str, "voice": str})
+        long = pd.read_csv(p, dtype={"stimulus_id": str, "voice": str},
+                           usecols=lambda c: c in _ITEM_COLUMNS)
         ids = [c for c in ("stimulus_id", "voice") if c in long.columns]
         if ids:
             raw = pd.read_csv(p, usecols=ids, dtype=str,
@@ -476,11 +487,17 @@ def load_item_features(
     if "voice" not in untimed.columns:
         untimed = untimed.assign(voice=None)
     # Replicates (several captions of one image, the words of a chunk) pool
-    # by mean, as store.load_spaces pools them — never first-row-wins.
-    wide = untimed.pivot_table(
-        index=["stimulus_id", "voice"], columns="feature", values="value",
-        aggfunc="mean", dropna=False,
-    ).reset_index()
+    # by mean, as store.load_spaces pools them — never first-row-wins. One row
+    # per (stimulus_id, voice) the table holds, a missing voice included; not
+    # the stimulus x voice product, which a pivot without dropna would add as
+    # all-NaN rows.
+    key = ["stimulus_id", "voice"]
+    wide = (
+        untimed.groupby(key + ["feature"], observed=True, sort=True, dropna=False)[["value"]]
+        .mean().unstack("feature").sort_index(axis=1)
+    )
+    wide.columns = wide.columns.droplevel(0)
+    wide = wide.reset_index()
     wide.columns.name = None
     model_cols = {
         m: sorted(untimed.loc[untimed["model"] == m, "feature"].unique().tolist())
