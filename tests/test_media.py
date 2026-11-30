@@ -252,3 +252,81 @@ def test_frames_are_the_bytes_a_per_frame_encode_writes(tmp_path):
     assert [p.name for p in got] == sorted(p.name for p in ref.glob("*.jpg"))
     for p in got:
         assert p.read_bytes() == (ref / p.name).read_bytes(), p.name
+
+
+def test_frames_close_every_source_image(tmp_path, monkeypatch):
+    """Each source image is closed once its pixels are read, multi-frame files
+    (animated GIF and PNG) included, which Pillow keeps open after a load: no
+    handle is left to the garbage collector, no ResourceWarning, and the image
+    frames are the bytes the earlier unclosed read wrote."""
+    pytest.importorskip("PIL")
+    import gc
+    import os
+    import warnings
+    from pathlib import Path
+
+    import numpy as np
+    from PIL import Image
+
+    rng = np.random.default_rng(1)
+    files = []
+    for name in ("a.gif", "b.gif", "c.png"):
+        frames = [Image.fromarray(rng.integers(0, 255, (24, 20, 3), dtype=np.uint8))
+                  for _ in range(3)]
+        p = tmp_path / name
+        frames[0].save(p, save_all=True, append_images=frames[1:])
+        files.append(p)
+    rows = [(0.5, 1.5, "a"), (3.0, 1.0, "b"), (4.5, 1.0, "c"), (6.0, 1.0, "a")]
+    pres = pd.DataFrame([{"_sid": s, "_voice": None, "_onset": on, "_dur": d} for on, d, s in rows])
+    media = {(s, None): f for s, f in zip("abc", files)}
+    kw = dict(run_end=8.0, window=0.5, screen=(64, 40), image_frac=0.6, bg_gray=191, scale=1.0)
+
+    def open_sources():
+        fd = Path("/proc/self/fd")
+        if not fd.is_dir():
+            pytest.skip("needs /proc/self/fd")
+        held = set()
+        for link in fd.iterdir():
+            try:
+                held.add(Path(os.readlink(link)))
+            except OSError:
+                pass
+        return sorted(str(f) for f in files if f.resolve() in held)
+
+    real_open = Image.open
+    opened = []
+
+    def tracking_open(*a, **k):
+        im = real_open(*a, **k)
+        opened.append(im)  # held here, so only an explicit close releases the file
+        return im
+
+    monkeypatch.setattr(Image, "open", tracking_open)
+    render_run_media(tmp_path / "run", pres, media, **kw)
+    assert len(opened) == 3
+    assert open_sources() == []
+
+    # and nothing is left for the collector to close, and so to warn about
+    monkeypatch.setattr(Image, "open", real_open)
+    opened.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        render_run_media(tmp_path / "run2", pres, media, **kw)
+        gc.collect()
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+
+    # the earlier implementation's image frames: the same canvas, unclosed read
+    W, H, img_px = 64, 40, int(0.6 * 40)
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    for p in sorted((tmp_path / "run" / "frames").glob("*.jpg")):
+        t = float(p.stem.split("_")[1])
+        shown = next((media[(s, None)] for on, d, s in rows if on <= t < on + d), None)
+        if shown is None:
+            continue
+        c = Image.new("RGB", (W, H), (191,) * 3)
+        c.paste(Image.open(shown).convert("RGB").resize((img_px, img_px), Image.LANCZOS),
+                ((W - img_px) // 2, (H - img_px) // 2))
+        c.save(ref / p.name, quality=85)
+        assert p.read_bytes() == (ref / p.name).read_bytes(), p.name
+    assert len(list(ref.glob("*.jpg"))) == 9

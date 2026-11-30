@@ -196,6 +196,7 @@ def _render_frames(run_dir: Path, images: list[dict], run_end: float, *,
         b, claim = int(round(t0 / window)), (c, onset[i], i)
         if b not in owner or claim > owner[b][0]:
             owner[b] = (claim, images[i]["file"])
+
     def jpeg(canvas: Any) -> bytes:
         buf = io.BytesIO()
         canvas.save(buf, format="JPEG", quality=85)
@@ -214,8 +215,10 @@ def _render_frames(run_dir: Path, images: list[dict], run_end: float, *,
             if shown is None:
                 canvas = fixation
             else:
-                stim = Image.open(shown).convert("RGB").resize(
-                    (img_px, img_px), Image.LANCZOS)
+                # closed once read: Pillow keeps a multi-frame file open
+                # after loading it
+                with Image.open(shown) as src:
+                    stim = src.convert("RGB").resize((img_px, img_px), Image.LANCZOS)
                 canvas = Image.new("RGB", (W, H), (bg_gray,) * 3)
                 canvas.paste(stim, ((W - img_px) // 2, (H - img_px) // 2))
             cache[shown] = jpeg(canvas)
