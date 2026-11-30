@@ -141,10 +141,6 @@ def _blank_row() -> dict:
     return {c: None for c in PAIR_COLUMNS}
 
 
-def _nan_rows(X: np.ndarray) -> int:
-    return int(np.isnan(X).any(axis=1).sum())
-
-
 # Bytes of per-space measure state (RSA ranks, RBF Grams) held across a whole
 # measure. Past it, only the current source space's state is held, which still
 # halves the per-pair work and adds one space's state to the peak.
@@ -223,7 +219,8 @@ def compare_spaces(
     # Per-space kNN graphs, built once and reused across that space's 34
     # pairings. Only valid where no rows are dropped, so a space carrying NaN
     # falls back to the per-pair path rather than indexing rows that moved.
-    nan_counts = {n: _nan_rows(spaces[n].X) for n in names}
+    nan_masks = {n: np.isnan(spaces[n].X).any(axis=1) for n in names}
+    nan_counts = {n: int(nan_masks[n].sum()) for n in names}
     knn_cache: dict[str, np.ndarray] = {}
     if "neighbor_overlap" in wanted:
         for n in names:
@@ -350,9 +347,7 @@ def compare_spaces(
                 )
 
             if row["n_used"] is None:  # every measure but ridge drops jointly
-                dropped = int(
-                    (np.isnan(X.X).any(axis=1) | np.isnan(Y.X).any(axis=1)).sum()
-                )
+                dropped = int((nan_masks[a] | nan_masks[b]).sum())
                 row.update(n_used=n_rows - dropped, n_dropped=dropped)
 
             rows.append(row)
@@ -360,13 +355,14 @@ def compare_spaces(
             if progress is not None:
                 progress(done, total, f"{measure} {a} -> {b}")
 
+    prs = {n: participation_ratio(spaces[n].X) for n in names}
     manifest = pd.DataFrame(
         [
             {
                 "space": n,
                 "dim": spaces[n].dim,
                 "n": spaces[n].n,
-                "participation_ratio": participation_ratio(spaces[n].X),
+                "participation_ratio": prs[n],
                 # Contract B section 4.4: a participation ratio must name its
                 # basis. compare.participation_ratio centers columns without
                 # scaling them, so this manifest is the COVARIANCE basis -- the
@@ -376,7 +372,7 @@ def compare_spaces(
                 # 5.07 here and 90.37 there; without this field a consumer has
                 # no way to know the two were never comparable.
                 "pr_basis": "covariance",
-                "pr_fraction": participation_ratio(spaces[n].X) / spaces[n].dim,
+                "pr_fraction": prs[n] / spaces[n].dim,
                 "modality": spaces[n].modality,
                 "extractor": spaces[n].extractor,
                 "n_replicates": spaces[n].n_replicates,

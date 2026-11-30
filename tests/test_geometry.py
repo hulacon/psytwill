@@ -496,6 +496,21 @@ def test_per_space_reuse_keeps_the_rsa_row_floor():
         compare_spaces(two, measures=["rsa"], n_permutations=0)
 
 
+def test_manifest_participation_ratio_is_read_once_per_space(rng, monkeypatch):
+    from psytwill import compare, geometry
+
+    calls = []
+    real = compare.participation_ratio
+    monkeypatch.setattr(geometry, "participation_ratio", lambda X: calls.append(1) or real(X))
+    inv = {n: space(n, rng.randn(30, 3)) for n in ("a", "b", "c")}
+    res = compare_spaces(inv, measures=["cka_linear"], n_permutations=0)
+    assert len(calls) == 3
+    for n in inv:
+        row = res.manifest.set_index("space").loc[n]
+        assert row["participation_ratio"] == real(inv[n].X)
+        assert row["pr_fraction"] == real(inv[n].X) / 3
+
+
 @pytest.mark.parametrize("budget, expected", [(2 << 30, 6), (0, 5 + 15)])
 def test_per_space_states_are_built_once_per_space_within_budget(budget, expected, monkeypatch):
     """Six NaN-free spaces: six RSA states held whole, else one per source plus one per pairing."""
