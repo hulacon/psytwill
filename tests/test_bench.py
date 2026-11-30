@@ -2177,3 +2177,118 @@ def test_load_concat_reads_each_table_once_on_a_binned_time_grid(tmp_path):
     ref, ref_info = _load_concat_per_member_reference(paths, ["c", "a", "b"], **kw)
     assert info == ref_info and sm.labels == ref.labels and sm.features == ref.features
     np.testing.assert_array_equal(sm.X, ref.X)
+
+
+def _film_test_loop_reference(df, col, *, n_perm=10_000, n_boot=2000, seed=0):
+    """The previous film_test: one rng.choice per annotator per bootstrap draw."""
+    f = df.dropna(subset=[col]).groupby("stimulus_id").agg(d=(col, "mean"), annotator=("annotator", "first"))
+    if len(f) < 2:
+        return {"n_films": int(len(f))}
+    codes, names = pd.factorize(f["annotator"])
+    na = len(names)
+    d = f["d"].to_numpy()
+    M = np.zeros((na, len(d)))
+    M[codes, np.arange(len(d))] = 1
+    M /= M.sum(1, keepdims=True)
+    w = M.T @ np.full(na, 1 / na)
+    t_obs = float(d @ w)
+    rng = np.random.default_rng(seed)
+    flips = rng.choice([-1.0, 1.0], size=(n_perm, len(d)))
+    p = float((1 + np.sum((flips * d) @ w >= t_obs)) / (1 + n_perm))
+    rng = np.random.default_rng(seed)
+    groups = [np.flatnonzero(codes == a) for a in range(na)]
+    boots = np.empty(n_boot)
+    for i in range(n_boot):
+        boots[i] = np.mean([d[rng.choice(g, size=len(g), replace=True)].mean() for g in groups])
+    per_ann = f.groupby("annotator")["d"].mean()
+    return {"mean": t_obs, "lo": float(np.quantile(boots, .025)), "hi": float(np.quantile(boots, .975)),
+            "p_sign_flip": p, "n_films": int(len(f)), "n_boundaries": int(df[col].notna().sum()),
+            "per_annotator": {k: float(v) for k, v in per_ann.items()},
+            "n_annotators_positive": int((per_ann > 0).sum()), "n_annotators": na}
+
+
+def _compare_boundary_loop_reference(a, b, *, col="delta_std", n_boot=2000, seed=0):
+    """The previous compare_boundary: one rng.choice per annotator per draw."""
+    from psytwill.bench.compare import verdict
+
+    key = ["stat", "stimulus_id", "time"]
+    m = a[[*key, "annotator", col]].merge(b[[*key, col]], on=key, suffixes=("_a", "_b"))
+    summary = {"unit": col, "ci_unit": "films within annotator; same draws for both arms", "n_items": int(len(m))}
+    for st, d in m.groupby("stat"):
+        d = d.dropna(subset=[f"{col}_a", f"{col}_b"])
+        f = d.groupby("stimulus_id").agg(a=(f"{col}_a", "mean"), b=(f"{col}_b", "mean"),
+                                         annotator=("annotator", "first"))
+        codes, names = pd.factorize(f["annotator"])
+        groups = [np.flatnonzero(codes == k) for k in range(len(names))]
+        va, vb = f["a"].to_numpy(), f["b"].to_numpy()
+
+        def stat(idx_sets, v):
+            return float(np.mean([v[i].mean() for i in idx_sets]))
+
+        rng = np.random.default_rng(seed)
+        ba, bb = np.empty(n_boot), np.empty(n_boot)
+        for i in range(n_boot):
+            draw = [rng.choice(g, size=len(g), replace=True) for g in groups]
+            ba[i], bb[i] = stat(draw, va), stat(draw, vb)
+        pa, pb = stat(groups, va), stat(groups, vb)
+
+        def iv(point, draws):
+            return {"mean": float(point), "lo": float(np.nanquantile(draws, .025)),
+                    "hi": float(np.nanquantile(draws, .975)), "n": int(len(d)), "n_units": int(len(f))}
+
+        diff = iv(pa - pb, ba - bb)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ratio = iv(pa / pb, ba / bb)
+        b_int = iv(pb, bb)
+        summary[st] = {"a": pa, "b": pb, "a_interval": iv(pa, ba), "b_interval": b_int, "diff": diff,
+                       "verdict": verdict(diff), "ratio": ratio, "ratio_defined": bool(b_int["lo"] > 0),
+                       "n_boundaries_both": int(len(d)), "n_films": int(len(f))}
+    return m, summary
+
+
+def _boundary_items(rng, films_per_annotator=(5, 1, 3, 1), per_film=4):
+    rows = []
+    f = 0
+    for a, n_f in enumerate(films_per_annotator):
+        for _ in range(n_f):
+            for t in np.sort(rng.uniform(1, 60, per_film)):
+                for st in ("change", "pe_sfa"):
+                    rows.append({"stat": st, "stimulus_id": f"film{f:02d}", "annotator": f"ann{(7 * a) % 5}",
+                                 "time": float(t), "delta": rng.normal(), "delta_std": rng.normal() + 0.2})
+            f += 1
+    df = pd.DataFrame(rows)
+    df.loc[rng.random(len(df)) < 0.15, ["delta", "delta_std"]] = np.nan  # dropped boundaries
+    return df
+
+
+@pytest.mark.parametrize("sizes", [(5, 1, 3, 1), (4,), (1, 1), (2, 7, 1, 1, 3, 1)])
+def test_film_test_stratified_draws_equal_the_choice_loop_bit_for_bit(sizes):
+    from psytwill.bench.boundary import film_test
+
+    rng = np.random.default_rng(79)
+    df = _boundary_items(rng, sizes)
+    for col in ("delta", "delta_std"):
+        for n_boot, seed in [(250, 0), (1, 4)]:
+            _same(film_test(df, col, n_perm=300, n_boot=n_boot, seed=seed),
+                  _film_test_loop_reference(df, col, n_perm=300, n_boot=n_boot, seed=seed))
+    one_film = df[df["stimulus_id"] == "film00"]
+    assert film_test(one_film, "delta") == _film_test_loop_reference(one_film, "delta") == {"n_films": 1}
+    with pytest.raises(IndexError):  # no draws: the quantile of nothing, as before
+        film_test(df, "delta", n_boot=0)
+
+
+@pytest.mark.parametrize("sizes", [(5, 1, 3, 1), (1, 1), (3,)])
+def test_compare_boundary_stratified_draws_equal_the_choice_loop_bit_for_bit(sizes):
+    from psytwill.bench.boundary import compare_boundary
+
+    rng = np.random.default_rng(80)
+    a = _boundary_items(rng, sizes)
+    b = a.assign(delta_std=a["delta_std"] + rng.normal(size=len(a)), delta=a["delta"] - 0.1)
+    b.loc[rng.random(len(b)) < 0.1, "delta_std"] = np.nan
+    a.loc[a["stat"] == "pe_sfa", "delta"] = np.nan  # a statistic with no boundary scored in both runs
+    for col in ("delta_std", "delta"):
+        with np.errstate(all="ignore"):
+            new_m, new = compare_boundary(a, b, col=col, n_boot=200, seed=3)
+            old_m, old = _compare_boundary_loop_reference(a, b, col=col, n_boot=200, seed=3)
+        pd.testing.assert_frame_equal(new_m, old_m)
+        _same(new, old)

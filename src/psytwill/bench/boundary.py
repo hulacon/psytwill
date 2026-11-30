@@ -164,6 +164,24 @@ def match(series: dict[str, np.ndarray], bounds: dict[str, np.ndarray], all_boun
     return pd.DataFrame(rows)
 
 
+def _stratified_draws(rng: np.random.Generator, groups: list[np.ndarray], n_boot: int) -> list[np.ndarray]:
+    """Per group, (n_boot, len(g)) positions resampled within it: row i holds what draw i's
+    ``rng.choice(g, size=len(g), replace=True)``, taken group after group, would give.
+
+    One broadcast ``integers`` call with each position's own group size as its bound consumes the
+    generator exactly as that loop of ``choice`` calls does, so the draws are the same.
+    """
+    sizes = np.array([len(g) for g in groups])
+    cols = rng.integers(0, np.repeat(sizes, sizes), size=(n_boot, int(sizes.sum())))
+    edges = np.concatenate([[0], np.cumsum(sizes)])
+    return [g[cols[:, edges[k]:edges[k + 1]]] for k, g in enumerate(groups)]
+
+
+def _mean_of_group_means(v: np.ndarray, draws: list[np.ndarray]) -> np.ndarray:
+    """Per draw, the mean over groups of the mean of ``v`` on the group's drawn positions."""
+    return np.stack([v[k].mean(axis=1) for k in draws], axis=1).mean(axis=1)
+
+
 def film_test(df: pd.DataFrame, col: str, *, n_perm: int = 10_000, n_boot: int = 2000, seed: int = 0) -> dict:
     """Mean of annotator means of film means: sign-flip p (one-sided) and stratified film bootstrap CI."""
     f = df.dropna(subset=[col]).groupby("stimulus_id").agg(d=(col, "mean"), annotator=("annotator", "first"))
@@ -182,9 +200,7 @@ def film_test(df: pd.DataFrame, col: str, *, n_perm: int = 10_000, n_boot: int =
     p = float((1 + np.sum((flips * d) @ w >= t_obs)) / (1 + n_perm))
     rng = np.random.default_rng(seed)
     groups = [np.flatnonzero(codes == a) for a in range(na)]
-    boots = np.empty(n_boot)
-    for i in range(n_boot):
-        boots[i] = np.mean([d[rng.choice(g, size=len(g), replace=True)].mean() for g in groups])
+    boots = _mean_of_group_means(d, _stratified_draws(rng, groups, n_boot))
     per_ann = f.groupby("annotator")["d"].mean()
     return {"mean": t_obs, "lo": float(np.quantile(boots, .025)), "hi": float(np.quantile(boots, .975)),
             "p_sign_flip": p, "n_films": int(len(f)), "n_boundaries": int(df[col].notna().sum()),
@@ -271,10 +287,11 @@ def compare_boundary(a: pd.DataFrame, b: pd.DataFrame, *, col: str = "delta_std"
             return float(np.mean([v[i].mean() for i in idx_sets]))
 
         rng = np.random.default_rng(seed)
-        ba, bb = np.empty(n_boot), np.empty(n_boot)
-        for i in range(n_boot):
-            draw = [rng.choice(g, size=len(g), replace=True) for g in groups]
-            ba[i], bb[i] = stat(draw, va), stat(draw, vb)
+        if groups:
+            draws = _stratified_draws(rng, groups, n_boot)
+            ba, bb = _mean_of_group_means(va, draws), _mean_of_group_means(vb, draws)
+        else:  # no film kept in both runs: every draw is the mean of nothing
+            ba = bb = np.full(n_boot, np.nan)
         pa, pb = stat(groups, va), stat(groups, vb)
 
         def iv(point, draws):
