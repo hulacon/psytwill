@@ -198,7 +198,9 @@ def readout(
 
     ``n_control=0`` skips the control (the reads are then unreferenced);
     ``n_perm=0`` skips the k-NN null (``knn_p`` and ``knn_null_mean`` are then None).
-    ``n_pool`` defaults to ``max(20 * n_control, 2000)``.
+    ``n_pool`` defaults to ``max(20 * n_control, 2000)``. With a control, a
+    strict or nameable set that spans every battery column is refused before
+    any read runs: no random subspace of the battery differs from it.
     """
     names = list(battery)
     nameable = list(nameable)
@@ -286,10 +288,6 @@ def readout(
             out.knn_overlap = _overlap_from_knn(knn_indices(P, k=k_nn, metric=metric), knn_y)
             out.knn_metric = metric
         if control and n_control > 0:
-            if k >= d:
-                raise SpaceError(
-                    f"{label}: its span has rank {k} of the battery's {d} columns, so no random subspace "
-                    f"of the battery differs from it; add the remaining members to the battery")
             ms = matched_subspaces(X, k, share, n=n_control, n_pool=pool, tol=tol, random_state=rng)
             out.control_share_range = ms.share_range
             out.gamma_bracket = ms.gamma_bracket
@@ -302,6 +300,16 @@ def readout(
             if knn:
                 out.knn_percentile = _percentile(out.knn_overlap, out.control_knn)
         return out
+
+    # A read whose span is the whole battery has no control to draw; refuse it before any read runs,
+    # in the order the reads run (strict first), so the strict read is not paid for a doomed call.
+    if n_control > 0:
+        for label, members in ([("strict", strict)] if strict is not None else []) + [("nameable", nameable)]:
+            k = int(sum(cols[m].size for m in members))
+            if k >= d:
+                raise SpaceError(
+                    f"{label}: its span has rank {k} of the battery's {d} columns, so no random subspace "
+                    f"of the battery differs from it; add the remaining members to the battery")
 
     reads = []
     if strict is not None:
