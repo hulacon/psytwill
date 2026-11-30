@@ -1875,19 +1875,46 @@ def _congruence_cases():
     }
 
 
-@pytest.mark.parametrize("case", list(_congruence_cases()))
-def test_congruence_row_similarity_and_vectorised_bootstrap_equal_the_previous_code(monkeypatch, case):
+def _congruence_duplicate_heavy_case():
+    """Large folds with many repeated pairs, where a GEMM diagonal can split copies of one pair by an ulp.
+
+    3 subjects x 600 pairs plus 25% of them repeated, 300 images (37 dims) mapped
+    into a 29-dim word space by a map trained on 200 of them, so the pairs whose
+    image is outside the map's set form one fold of several hundred rows.
+    """
+    rng = np.random.default_rng(77)
+    n_img, n_sub, per = 300, 3, 600
+    Z = rng.normal(size=(n_img, 5))
+    Bi, Bt = rng.normal(size=(5, 37)), rng.normal(size=(5, 29))
+    ids = [f"img{i:03d}" for i in range(n_img)]
+    image = _sm("img", ids, Z @ Bi + 0.05 * rng.normal(size=(n_img, 37)))
+    caps = _sm("cap", ids, Z @ Bt + 0.05 * rng.normal(size=(n_img, 29)))
+    Wz = rng.normal(size=(n_img, 5))
+    word = _sm("w", [f"w{i:03d}" for i in range(n_img)], Wz @ Bt + 0.05 * rng.normal(size=(n_img, 29)))
+    i, j = rng.integers(n_img, size=n_sub * per), rng.integers(n_img, size=n_sub * per)
+    c = (Z[i] * Wz[j]).sum(1) / (np.linalg.norm(Z[i], axis=1) * np.linalg.norm(Wz[j], axis=1))
+    pairs = pd.DataFrame({"subject": np.repeat([f"s{s}" for s in range(n_sub)], per),
+                          "image_id": np.array(ids)[i], "word_id": [f"w{k:03d}" for k in j],
+                          "rating": c + 0.2 * rng.normal(size=len(c)), "noise": rng.normal(size=len(c))})
+    pairs = pd.concat([pairs, pairs.sample(frac=0.25, random_state=1)], ignore_index=True)
+    pairs = pairs.sample(frac=1.0, random_state=2).reset_index(drop=True)
+    return dict(image=image, word=word, pairs=pairs, outcomes=["rating", "noise"], mode="mapped",
+                map_image=_sm("img", ids[:200], image.X[:200]), map_text=_sm("cap", ids[:200], caps.X[:200]))
+
+
+@pytest.mark.parametrize("case", [*_congruence_cases(), "duplicate_heavy"])
+def test_congruence_vectorised_bootstrap_equals_the_previous_code_bit_for_bit(monkeypatch, case):
     from psytwill.bench import congruence as cg
 
-    kw = _congruence_cases()[case]
-    for n_boot, cells in [(150, 1 << 18), (37, 50)]:  # one block; many blocks of a single draw or two
+    kw = _congruence_duplicate_heavy_case() if case == "duplicate_heavy" else _congruence_cases()[case]
+    runs = [(300, 1 << 18)] if case == "duplicate_heavy" else [(150, 1 << 18), (37, 50)]  # 50: single-draw blocks
+    for n_boot, cells in runs:
         monkeypatch.setattr(cg, "SPEARMAN_BLOCK_CELLS", cells)
-        new_items, new = congruence(**kw, n_boot=n_boot, seed=3, alphas=(0.1, 1.0, 10.0))
-        old_items, old = _congruence_reference(**kw, n_boot=n_boot, seed=3, alphas=(0.1, 1.0, 10.0))
-        pd.testing.assert_frame_equal(new_items.drop(columns="congruence"), old_items.drop(columns="congruence"))
-        np.testing.assert_allclose(new_items["congruence"], old_items["congruence"], rtol=1e-12, atol=0,
-                                   equal_nan=True)
-        _close(new, old)
+        seed = 1 if case == "duplicate_heavy" else 3
+        new_items, new = congruence(**kw, n_boot=n_boot, seed=seed, alphas=(0.1, 1.0, 10.0))
+        old_items, old = _congruence_reference(**kw, n_boot=n_boot, seed=seed, alphas=(0.1, 1.0, 10.0))
+        pd.testing.assert_frame_equal(new_items, old_items, check_exact=True)
+        _close(new, old, rtol=0)
 
 
 def test_spearman_draws_equal_one_spearman_per_draw():
@@ -1901,24 +1928,6 @@ def test_spearman_draws_equal_one_spearman_per_draw():
         draws = rng.integers(0, len(x), size=(400, len(x)))
         np.testing.assert_allclose(_spearman_draws(x, y, draws), [_spearman(x[k], y[k]) for k in draws],
                                    rtol=1e-12, atol=0, equal_nan=True)
-
-
-@pytest.mark.parametrize("metric", ["cosine", "correlation"])
-def test_similarity_rows_is_the_diagonal_of_similarity(metric):
-    from psytwill.bench.core import similarity, similarity_rows
-
-    rng = np.random.default_rng(74)
-    A, B = rng.normal(size=(300, 33)), rng.normal(size=(300, 33))
-    A[3] = 0.0  # zero norm: similarity reads it as 0, never NaN
-    B[5] = 2.0  # constant row: zero norm once centred
-    A[7], B[7] = A[8], B[8]  # duplicate pair
-    np.testing.assert_allclose(similarity_rows(A, B, metric), np.diag(similarity(A, B, metric)), rtol=1e-12, atol=0)
-    one = similarity_rows(A[:1], B[:1], metric)
-    assert one.shape == (1,) and np.isclose(one[0], similarity(A[:1], B[:1], metric)[0, 0], rtol=1e-12, atol=0)
-    assert similarity_rows(A[:0], B[:0], metric).shape == (0,)
-    for f in (similarity, similarity_rows):
-        with pytest.raises(BenchError, match="unknown metric 'euclid'; use cosine or correlation"):
-            f(A, B, "euclid")
 
 
 def _rdm_scores_reference(models, H, a, b, **_):

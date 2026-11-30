@@ -30,7 +30,7 @@ from psytwill.compare import DEFAULT_ALPHAS
 from psytwill.exceptions import BenchError
 from psytwill.store import SpaceMatrix
 
-from .core import _boot_blocks, fit_map, folds, prototypes, similarity_rows
+from .core import _boot_blocks, fit_map, folds, prototypes, similarity
 
 PAIR_COLUMNS = ("subject", "image_id", "word_id")
 
@@ -138,7 +138,8 @@ def congruence(
             lm = fit_map(tr_X[keep], tr_Y[keep], alphas)
             rows = np.where(fid == f)[0]
             pred = lm.predict(I[ii[rows]])
-            cong[rows] = similarity_rows(pred, W[wi[rows]], metric)
+            S = similarity(pred, W[wi[rows]], metric)
+            cong[rows] = np.diag(S)
             fold_of[rows] = f
     else:
         raise BenchError(f"unknown mode {mode!r}; use zero-shot or mapped")

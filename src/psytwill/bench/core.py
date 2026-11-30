@@ -308,18 +308,6 @@ def similarity(A: np.ndarray, B: np.ndarray, metric: str = "correlation") -> np.
     return (A / np.where(na == 0, 1, na)) @ (B / np.where(nb == 0, 1, nb)).T
 
 
-def similarity_rows(A: np.ndarray, B: np.ndarray, metric: str = "correlation") -> np.ndarray:
-    """Row i of A against row i of B, (n,): the diagonal of :func:`similarity` without its (n, n) matrix."""
-    if metric == "correlation":
-        A = A - A.mean(1, keepdims=True)
-        B = B - B.mean(1, keepdims=True)
-    elif metric != "cosine":
-        raise BenchError(f"unknown metric {metric!r}; use cosine or correlation")
-    na = np.linalg.norm(A, axis=1, keepdims=True)
-    nb = np.linalg.norm(B, axis=1, keepdims=True)
-    return np.einsum("ij,ij->i", A / np.where(na == 0, 1, na), B / np.where(nb == 0, 1, nb))
-
-
 def identify(S: np.ndarray, correct: np.ndarray, allowed: np.ndarray | None = None) -> pd.DataFrame:
     """Per-row identification of the correct column among the allowed ones.
 
