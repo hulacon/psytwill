@@ -369,3 +369,28 @@ class TestAbsoluteGate:
         assert np.isnan(_thin_slice_map(1e-12).scores_from_concat(row, 1)).all()
         got = _thin_slice_map(1e-3).scores_from_concat(row, 1)
         np.testing.assert_allclose(got, [[1e3]])  # exists: placed, however unstable
+
+
+@pytest.mark.parametrize("weights", [None, "equal"])
+def test_class_keeps_on_shared_held_out_rows_equals_its_own_concatenation(gated, monkeypatch, weights):
+    """fit_block concatenates each fold once for every class; the keeps equal class_keeps' own per-class reads."""
+    import psytwill.battery as battery
+    import psytwill.placement as placement
+
+    monkeypatch.setattr(battery, "GATES", TABLE)
+    sp, nulls = gated
+    real, calls = placement.class_keeps, []
+
+    def checked(fold_maps, aligned, folds, present, corpora, cls, **kw):
+        got = real(fold_maps, aligned, folds, present, corpora, cls, **kw)
+        assert kw.get("held") is not None
+        kw.pop("held")
+        assert got == real(fold_maps, aligned, folds, present, corpora, cls, **kw)  # exact, not approx
+        calls.append(cls["name"])
+        return got
+
+    monkeypatch.setattr(placement, "class_keeps", checked)
+    corpora = np.where(np.arange(N) < N // 2, "c1", "c2")
+    fit_block(sp, ["a", "b", "c"], block="T", nulls=nulls, n_splits=3, k_schedule=(2, 4, 8),
+              member_gates=GATES_GIVEN, corpora=corpora, corpus_weights=weights)
+    assert len(calls) == len(set(calls)) >= 3

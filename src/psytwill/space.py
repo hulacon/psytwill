@@ -2532,9 +2532,13 @@ def fit_block(
     placement["census"] = row_census(placement, final, chosen, {m: present[m] for m in members},
                                      row_corpora, cond_max=cond_max)
     if not ridge and score:
+        # each fold's held-out rows are concatenated once for every class
+        held = ([_held_out(fm, aligned, test) for fm, (_, test) in zip(fold_maps, folds)]
+                if any(int(c["k_prime_stable"]) >= 1 for c in placement["classes"]) else None)
         for cls in placement["classes"]:
             cls["keeps"] = class_keeps(fold_maps, aligned, folds, present, corp, cls,
-                                       low_variance=low_variance, min_rows=min_cell_rows)
+                                       low_variance=low_variance, min_rows=min_cell_rows, held=held)
+        del held
     pr = {m: float(final.whiteners[m].participation_ratio) for m in members}
     pr_sum = float(sum(pr.values()))
     lam = np.asarray(final.block_eigenvalues, dtype=float)
