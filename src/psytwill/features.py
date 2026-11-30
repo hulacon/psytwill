@@ -187,6 +187,7 @@ def _melt_input(
     # Contract B §4.1: a model whose sidecar declares `"dtype": "string"` is
     # text however one CSV's cells happen to parse (all blank, or "1990").
     declared = [c for c in feature_cols if _declares_string(meta, models.get(c))]
+    is_declared = set(declared)
     retype = [c for c in declared if not pd.api.types.is_string_dtype(df[c])]
     if retype:
         # Default NA tokens still apply here, as for every feature value (only
@@ -196,10 +197,11 @@ def _melt_input(
         for c in retype:
             df[c] = text[c].to_numpy()
     for c in feature_cols:
-        if c not in declared and _is_gappy_boolean(df[c]):
+        if c not in is_declared and _is_gappy_boolean(df[c]):
             df[c] = df[c].astype("float64")  # True/False with a blank: still a number, not text
-    numeric = [c for c in feature_cols if c not in declared and pd.api.types.is_numeric_dtype(df[c])]
-    strings = [c for c in feature_cols if c not in numeric]
+    numeric = [c for c in feature_cols if c not in is_declared and pd.api.types.is_numeric_dtype(df[c])]
+    is_numeric = set(numeric)
+    strings = [c for c in feature_cols if c not in is_numeric]
     parts = []
     for cols, value_column in ((numeric, "value"), (strings, "value_str")):
         if not cols:

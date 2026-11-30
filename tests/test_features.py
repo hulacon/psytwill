@@ -859,3 +859,32 @@ def test_build_features_refuses_at_the_input_that_introduces_a_clash(tmp_path):
     inputs.append(image_fixture(tmp_path, checkpoint="ViT-L-14/openai", name="img_late.csv"))
     with pytest.raises(SpaceError, match=r"img0.csv used 'ViT-B-32/laion2b_s34b_b79k', .*img_late.csv used"):
         build_features(inputs, tmp_path / "f.csv")
+
+
+def test_melt_splits_numeric_and_string_columns_in_input_order(tmp_path):
+    """Which columns melt to `value` and which to `value_str`, and in what order, computed directly:
+    numeric (incl. a True/False column with a blank) first, then text and declared-string columns,
+    each in the input's column order."""
+    from psytwill.features import MODALITY_MAP, _melt_input
+
+    n = 3
+    df = pd.DataFrame({
+        "stimulus_id": [f"stim-{i}" for i in range(n)],
+        "emb_002": [0.5, np.nan, 1.5], "txt_b": ["x", "y", "z"], "emb_000": [1, 2, 3],
+        "flag_00": [True, None, False], "txt_a": ["1990", "1991", None], "emb_001": [np.nan] * n,
+        "free_text": ["p", "q", "r"],
+    })
+    side = {"schema_version": "1.0", "extractor": "testx", "extractor_version": "0",
+            "models": {"emb": {"checkpoint": "c"}, "flag": {"checkpoint": "f"},
+                       "txt": {"checkpoint": "t", "dtype": "string"}, "free": {"checkpoint": "u"}}}
+    path = _write(tmp_path / "mixed.csv", df, side)
+    long, _ = _melt_input(path, MODALITY_MAP)
+    feature_cols = [c for c in df.columns if c != "stimulus_id"]
+    numeric = ["emb_002", "emb_000", "flag_00", "emb_001"]
+    strings = [c for c in feature_cols if c not in numeric]
+    assert list(dict.fromkeys(long["feature"])) == numeric + strings
+    assert long["value"].dtype == "float64" and long["value_str"].dtype == "string"
+    is_num = long["feature"].isin(numeric)
+    assert long.loc[~is_num, "value"].isna().all() and long.loc[is_num, "value_str"].isna().all()
+    assert list(long.loc[long.feature == "txt_a", "value_str"].astype(object)) == ["1990", "1991", pd.NA]
+    assert list(long.loc[long.feature == "flag_00", "value"].fillna(-1)) == [1.0, -1, 0.0]
