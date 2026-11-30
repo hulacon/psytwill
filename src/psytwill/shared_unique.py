@@ -480,14 +480,59 @@ def random_span_msc(X: np.ndarray, d: int, n: int = DEFAULT_N_RANDOM, seed: int 
     if n < 1:
         raise SpaceError(f"n_random must be >= 1; got {n}")
     rng = np.random.default_rng(seed)
+    pair = _compressed_overlap(X, d, n)
     vals = []
     for _ in range(n):
         Ra, Rb = rng.normal(size=(X.shape[1], d)), rng.normal(size=(X.shape[1], d))
-        msc = span_overlap(X @ Ra, X @ Rb)["msc"]
+        msc = span_overlap(X @ Ra, X @ Rb)["msc"] if pair is None else pair(Ra, Rb)
         if msc is None:
             return None
         vals.append(msc)
     return float(np.mean(vals))
+
+
+#: :func:`random_span_msc` reads the draws through X's R factor only while X's
+#: column means are within this factor of its rms spread: beyond it, projecting
+#: before centring (the direct read) loses digits the R factor keeps, and the
+#: two would differ by more than rounding
+_COMPRESS_MAX_OFFSET = 1e3
+
+
+def _compressed_overlap(X: np.ndarray, d: int, n: int):
+    """``(Ra, Rb) -> msc`` of ``X @ Ra`` and ``X @ Rb`` read through one QR of the centred X, or None.
+
+    With centred X = Q R, the span of ``X @ Ra`` is Q times the span of
+    ``R @ Ra``, so canonical correlations between two such spans are those of
+    their coordinates in R: the (rows x d) SVDs and the (rows x columns x d)
+    products per draw become (columns x d) ones after one QR. None (read each
+    draw directly) when the QR costs more than the 2n products it replaces, or
+    X's offset is large against its spread (:data:`_COMPRESS_MAX_OFFSET`).
+    The span test is :func:`_orth`'s, on the same singular values.
+    """
+    rows, cols = X.shape
+    if rows < 2 or cols > 4 * n * d:
+        return None
+    mean = X.mean(axis=0)
+    Xc = X - mean
+    Xc = Xc - Xc.mean(axis=0)
+    if not np.linalg.norm(mean) <= _COMPRESS_MAX_OFFSET * np.linalg.norm(Xc) / np.sqrt(rows):
+        return None
+    R = np.linalg.qr(Xc, mode="r")
+    floor_scale = 1e2 * np.finfo(float).eps * np.sqrt(rows)
+
+    def orth(P):
+        U, s, _ = np.linalg.svd(R @ P, full_matrices=False)
+        floor = floor_scale * np.linalg.norm(mean @ P)  # _orth's floor: the projected rows' mean
+        return U[:, s > s[0] * 1e-8] if s.size and s[0] > floor else U[:, :0]
+
+    def pair(Ra, Rb):
+        Qa, Qb = orth(Ra), orth(Rb)
+        if Qa.shape[1] == 0 or Qb.shape[1] == 0:
+            return None
+        cc = np.clip(np.linalg.svd(Qa.T @ Qb, compute_uv=False), 0, 1)
+        return float((cc ** 2).mean())
+
+    return pair
 
 
 def unit_of(label: str) -> str:

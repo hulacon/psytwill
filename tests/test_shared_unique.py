@@ -451,3 +451,82 @@ def test_the_gate_records_the_baseline_row_count_and_says_when_it_is_short():
         # the note is added after any failure reason, which stays first
         if full.loc[name, "reason"]:
             assert r["reason"].startswith(full.loc[name, "reason"]), name
+
+
+# --- random_span_msc through one QR: equivalence with the direct read ---------------
+
+
+def _ref_random_span_msc(X, d, n=su.DEFAULT_N_RANDOM, seed=0):
+    """The direct read: every draw projects the full rows and orthonormalises them."""
+    X = np.asarray(X, dtype=float)
+    if d <= 0:
+        return None
+    if n < 1:
+        raise SpaceError(f"n_random must be >= 1; got {n}")
+    rng = np.random.default_rng(seed)
+    vals = []
+    for _ in range(n):
+        Ra, Rb = rng.normal(size=(X.shape[1], d)), rng.normal(size=(X.shape[1], d))
+        msc = su.span_overlap(X @ Ra, X @ Rb)["msc"]
+        if msc is None:
+            return None
+        vals.append(msc)
+    return float(np.mean(vals))
+
+
+def _span_cases():
+    rng = np.random.default_rng(5)
+    low = rng.normal(size=(300, 15)) @ rng.normal(size=(15, 60)) + rng.normal(size=(300, 60))
+    return {
+        "generic_d4": (low, 4, 20, 0),
+        "generic_d20": (low, 20, 20, 3),
+        "d_over_columns": (rng.normal(size=(200, 6)), 9, 5, 0),
+        "rank_deficient": (rng.normal(size=(400, 8)) @ rng.normal(size=(8, 40)), 20, 10, 1),
+        "few_rows": (rng.normal(size=(5, 40)), 20, 10, 0),
+        "two_rows": (rng.normal(size=(2, 12)), 3, 4, 0),
+        "rows_below_columns": (rng.normal(size=(30, 100)), 20, 10, 2),
+        "offset_1e3": (1e3 + rng.normal(size=(400, 30)), 10, 10, 0),
+        "tiny_scale": (1e-8 * rng.normal(size=(400, 30)), 10, 10, 0),
+        "int_dtype": (rng.integers(-5, 5, size=(150, 20)), 6, 10, 0),
+        "single_draw": (low, 20, 1, 7),
+    }
+
+
+@pytest.mark.parametrize("case", list(_span_cases()))
+def test_random_span_msc_matches_the_direct_read(case):
+    X, d, n, seed = _span_cases()[case]
+    assert su._compressed_overlap(np.asarray(X, dtype=float), d, n) is not None  # the QR route is taken
+    ref = _ref_random_span_msc(X, d, n, seed)
+    got = su.random_span_msc(X, d, n, seed)
+    assert ref is not None and got is not None
+    assert got == pytest.approx(ref, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("case", ["offset_1e8", "constant", "one_row", "zero_rows", "narrow_draws"])
+def test_random_span_msc_falls_back_to_the_direct_read(case):
+    """Where the QR route would differ by more than rounding, or cost more, the direct read runs: bit-identical."""
+    import warnings
+
+    rng = np.random.default_rng(6)
+    X, d = {"offset_1e8": (1e8 + rng.normal(size=(400, 30)), 10),
+            "constant": (np.full((50, 30), 0.1), 5),
+            "one_row": (rng.normal(size=(1, 30)), 5),
+            "zero_rows": (np.zeros((0, 30)), 5),
+            "narrow_draws": (rng.normal(size=(100, 90)), 1)}[case]  # 90 columns > 4 * 20 * 1
+    assert su._compressed_overlap(X, d, 20) is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert su.random_span_msc(X, d, 20) == _ref_random_span_msc(X, d, 20)
+
+
+def test_random_span_msc_refusals_are_unchanged():
+    X = np.random.default_rng(0).normal(size=(50, 8))
+    assert su.random_span_msc(X, 0) is None and su.random_span_msc(X, -1) is None
+    with pytest.raises(SpaceError, match="n_random must be >= 1; got 0"):
+        su.random_span_msc(X, 3, 0)
+    bad = X.copy()
+    bad[3, 2] = np.nan
+    with pytest.raises(np.linalg.LinAlgError):
+        _ref_random_span_msc(bad, 3, 5)
+    with pytest.raises(np.linalg.LinAlgError):
+        su.random_span_msc(bad, 3, 5)
