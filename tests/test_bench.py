@@ -1768,3 +1768,154 @@ def test_blocked_bootstraps_refuse_what_the_whole_draw_refused():
     for f in (bootstrap_mean, _bootstrap_mean_whole_reference):
         with pytest.raises(ValueError, match="negative dimensions are not allowed"):
             f(np.ones(3), n_boot=-1)
+
+
+def _congruence_reference(image, word, pairs, outcomes, *, mode="mapped", map_image=None, map_text=None,
+                          metric="correlation", n_splits=5, alphas=(0.1, 1.0, 10.0), n_boot=2000, seed=0):
+    """The previous congruence: the (n, n) similarity for its diagonal, one Spearman call per draw."""
+    from psytwill.bench.congruence import _lookup, _spearman
+    from psytwill.bench.core import fit_map, folds, similarity
+
+    p = pairs.astype({"subject": str, "image_id": str, "word_id": str}).reset_index(drop=True)
+    i_pos, I = _lookup(image)
+    w_pos, W = _lookup(word)
+    ii = p["image_id"].map(i_pos).to_numpy()
+    wi = p["word_id"].map(w_pos).to_numpy()
+    cong = np.full(len(p), np.nan)
+    fold_of = np.full(len(p), -1)
+    if mode == "zero-shot":
+        Ii, Ww = I[ii], W[wi]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cong = (Ii * Ww).sum(1) / (np.linalg.norm(Ii, axis=1) * np.linalg.norm(Ww, axis=1))
+    else:
+        mi_pos, MI = _lookup(map_image)
+        mt_pos, MT = _lookup(map_text)
+        train_ids = np.array(sorted(set(mi_pos) & set(mt_pos)))
+        fold_img = {}
+        for f, (_, te) in enumerate(folds(len(train_ids), n_splits, seed)):
+            for s in train_ids[te]:
+                fold_img[s] = f
+        tr_X = MI[[mi_pos[s] for s in train_ids]]
+        tr_Y = MT[[mt_pos[s] for s in train_ids]]
+        fid = np.array([fold_img.get(s, -1) for s in p["image_id"]])
+        for f in sorted(set(fid)):
+            keep = np.array([fold_img[s] != f for s in train_ids])
+            lm = fit_map(tr_X[keep], tr_Y[keep], alphas)
+            rows = np.where(fid == f)[0]
+            pred = lm.predict(I[ii[rows]])
+            S = similarity(pred, W[wi[rows]], metric)
+            cong[rows] = np.diag(S)
+            fold_of[rows] = f
+    items = p.copy()
+    items["congruence"] = cong
+    items["fold"] = fold_of
+    summary = {"n_pairs": int(len(items)), "n_subjects": int(items["subject"].nunique()), "mode": mode,
+               "metric": "cosine" if mode == "zero-shot" else metric,
+               "statistic": "within-subject Spearman(congruence, outcome)"}
+    for oc in outcomes:
+        rng = np.random.default_rng(seed)
+        per_sub, boots = {}, []
+        for s, d in items.groupby("subject"):
+            d = d[d[oc].notna() & np.isfinite(d["congruence"])]
+            x, y = d["congruence"].to_numpy(), d[oc].to_numpy(dtype=float)
+            rho = _spearman(x, y)
+            b = np.array([_spearman(x[k], y[k]) for k in rng.integers(0, len(x), size=(n_boot, len(x)))]) \
+                if len(x) >= 3 else np.full(n_boot, np.nan)
+            boots.append(b)
+            per_sub[s] = {"rho": rho, "lo": float(np.nanquantile(b, .025)) if len(x) >= 3 else float("nan"),
+                          "hi": float(np.nanquantile(b, .975)) if len(x) >= 3 else float("nan"), "n": int(len(x))}
+        mean_b = np.nanmean(np.vstack(boots), axis=0)
+        rhos = [v["rho"] for v in per_sub.values()]
+        summary[oc] = {"mean_rho": float(np.nanmean(rhos)), "lo": float(np.nanquantile(mean_b, .025)),
+                       "hi": float(np.nanquantile(mean_b, .975)), "per_subject": per_sub,
+                       "ci": "pairs resampled within subject; subjects fixed"}
+    return items, summary
+
+
+def _close(x, y, rtol=1e-12, path=""):
+    """Nested summaries equal: floats to rtol (NaN equal to NaN), everything else exactly."""
+    if isinstance(x, dict):
+        assert list(x) == list(y), path
+        for k in x:
+            _close(x[k], y[k], rtol, f"{path}.{k}")
+    elif isinstance(x, float):
+        assert isinstance(y, float), path
+        np.testing.assert_allclose(x, y, rtol=rtol, atol=0, equal_nan=True, err_msg=path)
+    else:
+        assert x == y and type(x) is type(y), path
+
+
+def _congruence_cases():
+    rng = np.random.default_rng(72)
+    image, caps, word, pairs = _pairs(rng, n_img=60, subjects=4, per=40)
+    pairs["rating_int"] = np.round(pairs["rating"] * 3)  # coarse: tied outcomes everywhere
+    pairs["sparse"] = pd.array(np.where(rng.random(len(pairs)) < 0.3, None,
+                                        rng.integers(0, 4, len(pairs))), dtype="Int64")  # NaN rows, Int64
+    pairs.loc[pairs["subject"] == "s3", "flat"] = 1.0  # one subject's outcome is constant: rho NaN
+    pairs.loc[pairs["subject"] != "s3", "flat"] = rng.normal(size=int((pairs["subject"] != "s3").sum()))
+    pairs.loc[pairs.index[pairs["subject"] == "s2"][2:], "few"] = np.nan  # a subject with 2 scored pairs
+    pairs.loc[pairs["subject"] != "s2", "few"] = rng.normal(size=int((pairs["subject"] != "s2").sum()))
+    pairs.loc[pairs.index[pairs["subject"] == "s2"][:2], "few"] = [0.1, 0.2]
+    dup = pairs[pairs["subject"] == "s1"].head(5)  # one subject sees five pairs twice
+    pairs = pd.concat([pairs, dup], ignore_index=True)
+    outs = ["rating", "noise", "rating_int", "sparse", "flat", "few"]
+    zs_img, zs_word, zs_pairs = _shared_space_pairs(rng, n_img=30, subjects=3)
+    X = zs_img.X.copy()
+    X[0] = 0.0  # an undefined cosine
+    zs_img = _sm("img", zs_img.labels, X)
+    zs_pairs["subject"] = pd.Categorical(zs_pairs["subject"])
+    return {
+        "mapped": dict(image=image, word=word, pairs=pairs, outcomes=outs, mode="mapped", map_image=image,
+                       map_text=caps),
+        "mapped_part_outside_map": dict(image=image, word=word, pairs=pairs, outcomes=outs, mode="mapped",
+                                        map_image=_sm("img", image.labels[:40], image.X[:40]),
+                                        map_text=_sm("cap", caps.labels[:40], caps.X[:40]), metric="cosine"),
+        "zero_shot": dict(image=zs_img, word=zs_word, pairs=zs_pairs, outcomes=["rating", "recall"],
+                          mode="zero-shot"),
+    }
+
+
+@pytest.mark.parametrize("case", list(_congruence_cases()))
+def test_congruence_row_similarity_and_vectorised_bootstrap_equal_the_previous_code(monkeypatch, case):
+    from psytwill.bench import congruence as cg
+
+    kw = _congruence_cases()[case]
+    for n_boot, cells in [(150, 1 << 18), (37, 50)]:  # one block; many blocks of a single draw or two
+        monkeypatch.setattr(cg, "SPEARMAN_BLOCK_CELLS", cells)
+        new_items, new = congruence(**kw, n_boot=n_boot, seed=3, alphas=(0.1, 1.0, 10.0))
+        old_items, old = _congruence_reference(**kw, n_boot=n_boot, seed=3, alphas=(0.1, 1.0, 10.0))
+        pd.testing.assert_frame_equal(new_items.drop(columns="congruence"), old_items.drop(columns="congruence"))
+        np.testing.assert_allclose(new_items["congruence"], old_items["congruence"], rtol=1e-12, atol=0,
+                                   equal_nan=True)
+        _close(new, old)
+
+
+def test_spearman_draws_equal_one_spearman_per_draw():
+    from psytwill.bench.congruence import _spearman, _spearman_draws
+
+    rng = np.random.default_rng(73)
+    for x, y in [(rng.normal(size=25), rng.normal(size=25)),
+                 (rng.integers(0, 3, 25).astype(float), rng.integers(0, 2, 25).astype(float)),  # ties, constant draws
+                 (np.array([1.0, 2.0, 3.0]), np.array([3.0, 1.0, np.inf])),  # the smallest n; an infinite outcome
+                 (np.full(6, 0.5), rng.normal(size=6))]:  # constant x: every draw NaN
+        draws = rng.integers(0, len(x), size=(400, len(x)))
+        np.testing.assert_allclose(_spearman_draws(x, y, draws), [_spearman(x[k], y[k]) for k in draws],
+                                   rtol=1e-12, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("metric", ["cosine", "correlation"])
+def test_similarity_rows_is_the_diagonal_of_similarity(metric):
+    from psytwill.bench.core import similarity, similarity_rows
+
+    rng = np.random.default_rng(74)
+    A, B = rng.normal(size=(300, 33)), rng.normal(size=(300, 33))
+    A[3] = 0.0  # zero norm: similarity reads it as 0, never NaN
+    B[5] = 2.0  # constant row: zero norm once centred
+    A[7], B[7] = A[8], B[8]  # duplicate pair
+    np.testing.assert_allclose(similarity_rows(A, B, metric), np.diag(similarity(A, B, metric)), rtol=1e-12, atol=0)
+    one = similarity_rows(A[:1], B[:1], metric)
+    assert one.shape == (1,) and np.isclose(one[0], similarity(A[:1], B[:1], metric)[0, 0], rtol=1e-12, atol=0)
+    assert similarity_rows(A[:0], B[:0], metric).shape == (0,)
+    for f in (similarity, similarity_rows):
+        with pytest.raises(BenchError, match="unknown metric 'euclid'; use cosine or correlation"):
+            f(A, B, "euclid")

@@ -30,9 +30,12 @@ from psytwill.compare import DEFAULT_ALPHAS
 from psytwill.exceptions import BenchError
 from psytwill.store import SpaceMatrix
 
-from .core import fit_map, folds, prototypes, similarity
+from .core import _boot_blocks, fit_map, folds, prototypes, similarity_rows
 
 PAIR_COLUMNS = ("subject", "image_id", "word_id")
+
+#: resampled cells ranked at once in the Spearman bootstrap (each draw holds several float copies)
+SPEARMAN_BLOCK_CELLS = 1 << 18
 
 
 def _lookup(sm: SpaceMatrix) -> tuple[dict[str, int], np.ndarray]:
@@ -46,6 +49,30 @@ def _spearman(x: np.ndarray, y: np.ndarray) -> float:
     if len(x) < 3 or np.all(y == y[0]) or np.all(x == x[0]):
         return float("nan")
     return float(np.corrcoef(rankdata(x), rankdata(y))[0, 1])
+
+
+def _spearman_draws(x: np.ndarray, y: np.ndarray, draws: np.ndarray) -> np.ndarray:
+    """:func:`_spearman` of ``x[k], y[k]`` for each row ``k`` of ``draws`` (n_draws, n), n >= 3.
+
+    The same ranks and the same Pearson as ``np.corrcoef`` (centred ranks,
+    covariance over n - 1, divided by each standard deviation in turn,
+    clipped to [-1, 1]), one row per draw instead of one call per draw.
+    """
+    from scipy.stats import rankdata
+
+    xs, ys = x[draws], y[draws]
+    out = np.full(len(draws), np.nan)
+    ok = ~((xs == xs[:, :1]).all(axis=1) | (ys == ys[:, :1]).all(axis=1))
+    if ok.any():
+        rx, ry = rankdata(xs[ok], axis=1), rankdata(ys[ok], axis=1)
+        rx -= rx.mean(axis=1, keepdims=True)
+        ry -= ry.mean(axis=1, keepdims=True)
+        f = np.true_divide(1, draws.shape[1] - 1)
+        cxy = np.einsum("ij,ij->i", rx, ry) * f
+        sx = np.sqrt(np.einsum("ij,ij->i", rx, rx) * f)
+        sy = np.sqrt(np.einsum("ij,ij->i", ry, ry) * f)
+        out[ok] = np.clip(cxy / sx / sy, -1, 1)
+    return out
 
 
 def congruence(
@@ -111,8 +138,7 @@ def congruence(
             lm = fit_map(tr_X[keep], tr_Y[keep], alphas)
             rows = np.where(fid == f)[0]
             pred = lm.predict(I[ii[rows]])
-            S = similarity(pred, W[wi[rows]], metric)
-            cong[rows] = np.diag(S)
+            cong[rows] = similarity_rows(pred, W[wi[rows]], metric)
             fold_of[rows] = f
     else:
         raise BenchError(f"unknown mode {mode!r}; use zero-shot or mapped")
@@ -130,8 +156,10 @@ def congruence(
             d = d[d[oc].notna() & np.isfinite(d["congruence"])]
             x, y = d["congruence"].to_numpy(), d[oc].to_numpy(dtype=float)
             rho = _spearman(x, y)
-            b = np.array([_spearman(x[k], y[k]) for k in rng.integers(0, len(x), size=(n_boot, len(x)))]) \
-                if len(x) >= 3 else np.full(n_boot, np.nan)
+            b = np.full(n_boot, np.nan)
+            if len(x) >= 3:  # draws taken block by block, in the order one (n_boot, n) call gives them
+                for lo, hi in _boot_blocks(n_boot, len(x), cells=SPEARMAN_BLOCK_CELLS):
+                    b[lo:hi] = _spearman_draws(x, y, rng.integers(0, len(x), size=(hi - lo, len(x))))
             boots.append(b)
             per_sub[s] = {"rho": rho, "lo": float(np.nanquantile(b, .025)) if len(x) >= 3 else float("nan"),
                           "hi": float(np.nanquantile(b, .975)) if len(x) >= 3 else float("nan"), "n": int(len(x))}
