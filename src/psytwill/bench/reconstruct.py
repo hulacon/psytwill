@@ -129,7 +129,7 @@ def write_reconstruction(lm, apply: SpaceMatrix, *, name: str, member: SpaceMatr
         wide.insert(j, k, col)
     long = wide.melt(id_vars=list(key), var_name="feature", value_name="value")
     long.insert(len(key), "model", name)
-    long["value_str"] = pd.Series([None] * len(long), dtype="string")
+    long["value_str"] = pd.Series(pd.NA, index=long.index, dtype="string")  # no n-element Python list
     long["modality"] = member.modality
     long["extractor"] = "psytwill-bench-reconstruct"
     from psytwill import __version__
