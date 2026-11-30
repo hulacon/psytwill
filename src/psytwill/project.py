@@ -110,12 +110,16 @@ def _assign_bins(
     """
     out = []
     n_overlap = 0
+    # each stimulus's intervals by one grouping, not a scan of the index per stimulus
+    iv_rows = intervals.groupby("stimulus_id", sort=False).indices
+    iv_on, iv_off = intervals["onset"].to_numpy(), intervals["offset"].to_numpy()
+    iv_chunk = intervals["chunk_idx"].to_numpy()
     for sid, grp in bins.groupby("stimulus_id", observed=True):
-        iv = intervals[intervals["stimulus_id"] == sid]
-        if iv.empty:
+        rows = iv_rows.get(sid)
+        if rows is None:
             continue
-        onsets = iv["onset"].to_numpy()
-        offsets = iv["offset"].to_numpy()
+        onsets = iv_on[rows]
+        offsets = iv_off[rows]
         t = grp["t"].to_numpy()
         pos = np.searchsorted(onsets, t, side="right") - 1
         # Every interval at or before ``pos`` starts at or before t, so one
@@ -145,7 +149,7 @@ def _assign_bins(
         n_overlap += int(overlapped.sum())
         pos = owner
         sel = grp.loc[ok].copy()
-        sel["chunk_idx"] = iv["chunk_idx"].to_numpy()[pos[ok]]
+        sel["chunk_idx"] = iv_chunk[rows][pos[ok]]
         out.append(sel)
     if not out:
         raise SpaceError(
