@@ -169,6 +169,34 @@ def _family_tables(sidecar: Path) -> list[Path]:
     return sorted(p for p in sidecar.parent.glob(base + "*.csv") if owner(p.name) == base)
 
 
+def _read_sidecar(p: Path) -> dict | None:
+    """A producer cell's sidecar, or None: unreadable, not an object, or one of
+    psytwill's own tables (feature aggregates, composed runs, families), which
+    name models without declaring them."""
+    try:
+        meta = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or meta.get("extractor") == "psytwill":
+        return None
+    return meta
+
+
+def _producer_index(r: Path) -> dict[str, list[Path]]:
+    """``{model: [sidecar, ...]}`` over the producer cells under ``r``, paths in
+    sorted order: one walk of the root for every entry that searches it."""
+    index: dict[str, list[Path]] = {}
+    for p in sorted(r.rglob("*.meta.json")):
+        meta = _read_sidecar(p)
+        models = None if meta is None else meta.get("models")
+        if not isinstance(models, dict):
+            continue
+        for model, m in models.items():
+            if isinstance(m, dict):
+                index.setdefault(model, []).append(p)
+    return index
+
+
 def resolve_attached(entries: Sequence[dict], *, root: str | Path | None = None,
                      block_members: Sequence[str] = ()) -> list[dict]:
     """Check and pin each attached member (see the module docstring).
@@ -178,6 +206,7 @@ def resolve_attached(entries: Sequence[dict], *, root: str | Path | None = None,
     to ship; default: every declared one) and ``note``.
     """
     out, seen = [], set()
+    walked: dict[Path, dict[str, list[Path]]] = {}
     for e in entries:
         unknown = set(e) - {"name", "model", "package", "basis", "gap", "evidence", "root", "columns", "note"}
         if unknown:
@@ -207,18 +236,14 @@ def resolve_attached(entries: Sequence[dict], *, root: str | Path | None = None,
         if r is None:
             raise SpaceError(f"attached {name}: give a root (the stimulus feature store) to find its tables in")
         r = Path(r).resolve()
+        if r not in walked:
+            walked[r] = _producer_index(r)
         sidecars = []
-        for p in sorted(r.rglob("*.meta.json")):
-            try:
-                meta = json.loads(p.read_text())
-            except (OSError, ValueError):
-                continue
-            # producer cells only: psytwill's own tables (feature aggregates, composed
-            # runs, families) and malformed sidecars name models without declaring them
-            if not isinstance(meta, dict) or meta.get("extractor") == "psytwill":
-                continue
-            models = meta.get("models")
-            if not isinstance(models, dict) or not isinstance(models.get(model), dict):
+        # producer cells only: psytwill's own tables (feature aggregates, composed
+        # runs, families) and malformed sidecars name models without declaring them
+        for p in walked[r].get(model, []):
+            meta = _read_sidecar(p)
+            if meta is None or not isinstance((meta.get("models") or {}).get(model), dict):
                 continue
             if not e.get("package") or meta.get("extractor") == e["package"]:
                 sidecars.append((p, meta))

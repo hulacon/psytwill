@@ -309,3 +309,122 @@ def test_absent_pairs_name_two_blocks_once(fitted):
     with pytest.raises(SpaceError, match="given twice"):
         build_release(name="sp", version="0.1.0", blocks=[fitted["P"], fitted["R"]],
                       absent=[parse_absent("P,R: x"), parse_absent("R,P: y")])
+
+
+def _resolve_attached_walk_reference(entries, *, root=None, block_members=()):
+    """The earlier resolve_attached: one walk and parse of the root per entry."""
+    from psytwill.battery import BATTERY
+    from psytwill.relate import sha256_file
+    from psytwill.release import ATTACHED_BASES, _family_tables
+
+    out, seen = [], set()
+    for e in entries:
+        unknown = set(e) - {"name", "model", "package", "basis", "gap", "evidence", "root", "columns", "note"}
+        if unknown:
+            raise SpaceError(f"attached entry {e.get('model')!r}: unknown field(s) {sorted(unknown)}")
+        model = e.get("model")
+        if not model:
+            raise SpaceError(f"attached entry {e}: needs a `model` (the producer model name)")
+        name = e.get("name") or model
+        if e.get("basis") not in ATTACHED_BASES:
+            raise SpaceError(f"attached {name}: basis must be one of {ATTACHED_BASES}, not {e.get('basis')!r}")
+        for f in ("gap", "evidence"):
+            if not str(e.get(f) or "").strip():
+                raise SpaceError(f"attached {name}: needs `{f}`")
+        if name in seen:
+            raise SpaceError(f"attached {name!r} given twice")
+        seen.add(name)
+        if model in BATTERY and not BATTERY[model].attached:
+            raise SpaceError(f"attached {name}: not marked attached")
+        if model in set(block_members):
+            raise SpaceError(f"attached {name}: is a member of a released block")
+        r = e.get("root") or root
+        r = Path(r).resolve()
+        sidecars = []
+        for p in sorted(r.rglob("*.meta.json")):
+            try:
+                meta = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict) or meta.get("extractor") == "psytwill":
+                continue
+            models = meta.get("models")
+            if not isinstance(models, dict) or not isinstance(models.get(model), dict):
+                continue
+            if not e.get("package") or meta.get("extractor") == e["package"]:
+                sidecars.append((p, meta))
+        if not sidecars:
+            raise SpaceError(f"attached {name}: no sidecar under {r} records model {model!r}")
+        extractors = sorted({str(meta.get("extractor")) for _, meta in sidecars})
+        if len(extractors) > 1:
+            raise SpaceError(f"attached {name}: sidecars under {r} from different extractors {extractors} record "
+                             f"model {model!r}; give the entry a `package`")
+        declared, files, versions, bad = None, {}, set(), []
+        for p, meta in sidecars:
+            cols = list(((meta["models"][model].get("features") or {}).get("columns")) or [])
+            if declared is None:
+                declared = cols
+            elif cols != declared:
+                bad.append(f"{p} declares other columns than {sidecars[0][0]}")
+            tables = _family_tables(p)
+            if not tables:
+                bad.append(f"{p} has no table beside it")
+            for f in [p, *tables]:
+                files[str(f)] = sha256_file(f)
+            versions.add(str(meta.get("extractor_version")))
+        if not declared:
+            bad.append(f"the sidecars declare no feature columns for {model}")
+        columns = list(e["columns"]) if e.get("columns") is not None else list(declared or [])
+        missing = [c for c in columns if c not in set(declared or [])]
+        if missing:
+            bad.append(f"{len(missing)} selected column(s) not declared by the producer, e.g. {missing[0]}")
+        if len(set(columns)) != len(columns) or not columns:
+            bad.append("the column selection is empty or repeats a column")
+        if bad:
+            raise SpaceError(f"attached {name}: " + "; ".join(bad))
+        out.append({"name": name, "package": sidecars[0][1].get("extractor"), "model": model,
+                    "basis": e["basis"], "gap": e["gap"].strip(), "evidence": e["evidence"].strip(),
+                    "note": e.get("note"), "root": str(r), "columns": columns,
+                    "n_columns_declared": len(declared), "n_cells": len(sidecars),
+                    "extractor_versions": sorted(versions), "files": files})
+    return out
+
+
+def test_resolve_attached_walks_each_root_once_with_the_same_result(store, tmp_path, monkeypatch):
+    from psytwill.release import resolve_attached
+
+    # psytwill's own, malformed and non-object sidecars; a two-model cell; a second
+    # producer of `head` under its own package; a second root
+    (store / "agg.meta.json").write_text(json.dumps({"extractor": "psytwill", "models": {"head": {}}}))
+    (store / "odd.meta.json").write_text("[1, 2]")
+    (store / "bad.meta.json").write_text("{not json")
+    (store / "list.meta.json").write_text(json.dumps({"extractor": "viz2psy", "models": ["head"]}))
+    _cell(store / "audio", "head", "head", ["head_x", "head_y"], extractor="aud2psy")
+    (store / "both").mkdir()
+    (store / "both" / "pair.meta.json").write_text(json.dumps({
+        "extractor": "viz2psy", "extractor_version": "1.1",
+        "models": {"head": {"features": {"columns": ["head_x", "head_y"]}}, "norms": "not a dict"}}))
+    (store / "both" / "pair.csv").write_text("stimulus_id,head_x\na,1\n")
+    other = tmp_path / "other_root"
+    _cell(other, "tone", "tone", ["tone_a"], extractor="aud2psy")
+    entries = [
+        _entry(package="viz2psy"),
+        _entry(name="head_audio", package="aud2psy", note="second producer"),
+        _entry(model="norms", basis="bar", columns=["norms_b"]),
+        _entry(model="tone", root=str(other)),
+    ]
+    walks = []
+    real = Path.rglob
+    monkeypatch.setattr(Path, "rglob", lambda self, pat: walks.append(self) or real(self, pat))
+    got = resolve_attached(entries, root=store)
+    assert len(walks) == 2  # one per distinct root, not one per entry
+    assert got == _resolve_attached_walk_reference(entries, root=store)
+    assert [g["n_cells"] for g in got] == [3, 1, 1, 1]
+    for bad, match in (([_entry()], "different extractors"),
+                       ([_entry(model="absent_model")], "no sidecar under"),
+                       ([_entry(package="viz2psy", columns=["head_q"])], "not declared by the producer")):
+        with pytest.raises(SpaceError, match=match) as new:
+            resolve_attached(bad, root=store)
+        with pytest.raises(SpaceError) as old:
+            _resolve_attached_walk_reference(bad, root=store)
+        assert str(new.value) == str(old.value)
