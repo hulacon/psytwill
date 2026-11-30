@@ -904,6 +904,19 @@ def _ref_view_table(out, df, keys, Z, model, **to_parquet):
     long.to_parquet(out, index=False, **to_parquet)
 
 
+def _infer_string(value):
+    """pandas' string-inference switch as a context; pandas releases without the switch infer
+    strings always, so the off case is skipped there."""
+    import contextlib
+
+    try:
+        return pd.option_context("future.infer_string", value)
+    except (KeyError, AttributeError, pd.errors.OptionError):
+        if value:
+            return contextlib.nullcontext()
+        pytest.skip("this pandas has no future.infer_string switch (strings are always inferred)")
+
+
 def _view_keys(n, rng):
     return pd.DataFrame({
         "stimulus_id": [f"{i // 3:03d}" for i in range(n)],  # numeric-looking ids stay strings
@@ -916,10 +929,12 @@ def _view_keys(n, rng):
 @pytest.mark.parametrize("n,r", [(0, 3), (1, 1), (5, 1), (5, 0), (13, 7), (40, 12)])
 @pytest.mark.parametrize("block", [None, 1, 5, 7, 1000])
 @pytest.mark.parametrize("infer_string", [True, False])  # False: pandas < 3's object-dtype strings
-def test_view_table_streamed_is_the_whole_frame_file(tmp_path, monkeypatch, n, r, block, infer_string):
+def test_view_table_streamed_is_the_whole_frame_file(tmp_path, monkeypatch, request, n, r, block, infer_string):
     import psytwill.cli as cli
 
-    monkeypatch.setattr(pd.options.future, "infer_string", infer_string)
+    ctx = _infer_string(infer_string)
+    ctx.__enter__()
+    request.addfinalizer(lambda: ctx.__exit__(None, None, None))
     rng = np.random.default_rng(n * 100 + r)
     df = _view_keys(n, rng)
     Z = rng.normal(size=(n, r))
@@ -971,7 +986,7 @@ def test_view_table_object_key_with_an_all_none_block_is_the_whole_frame_file(tm
 
     n, r = 12, 3
     rng = np.random.default_rng(7)
-    with pd.option_context("future.infer_string", infer_string):
+    with _infer_string(infer_string):
         df = pd.DataFrame({
             "stimulus_id": [None if 3 <= i < 9 else f"ext-x-{i:03d}" for i in range(n)],
             "voice": [None if 2 <= i < 10 else "spk-a" for i in range(n)],
