@@ -171,6 +171,29 @@ def _colwise_corr(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     return out
 
 
+def _centred(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Columns centred, and their norms: the half of :func:`_colwise_corr` a row permutation leaves alone."""
+    Ac = A - A.mean(axis=0, keepdims=True)
+    return Ac, np.linalg.norm(Ac, axis=0)
+
+
+def _permuted_corr(a: tuple[np.ndarray, np.ndarray], b: tuple[np.ndarray, np.ndarray],
+                   perm: np.ndarray) -> np.ndarray:
+    """:func:`_colwise_corr` of A against ``B[perm]``, from :func:`_centred` of each.
+
+    A row permutation keeps each column's mean and norm, so neither side is
+    re-centred per permutation; the result differs from re-centring ``B[perm]``
+    only by the order its column sums are taken in (rounding).
+    """
+    (Ac, an), (Bc, bn) = a, b
+    denom = an * bn
+    num = (Ac * Bc[perm]).sum(axis=0)
+    out = np.zeros(Ac.shape[1])
+    ok = denom > 0
+    out[ok] = num[ok] / denom[ok]
+    return out
+
+
 def shared_prefix(r_cv: np.ndarray, null_q: np.ndarray) -> int:
     """Longest prefix of components whose CV correlation clears its threshold."""
     m = 0
@@ -289,11 +312,12 @@ def cv_cca(
     if n_perm:
         rng = np.random.RandomState(random_state)
         null = np.empty((n_perm, C))
+        centred = [(_centred(Pa[:, :C]), _centred(Pb[:, :C])) for _, Pa, Pb in per_fold]
         for p in range(n_perm):
             draws = []
-            for _, Pa, Pb in per_fold:
-                perm = block_permutation(Pa.shape[0], rng, block_size)
-                draws.append(_colwise_corr(Pa[:, :C], Pb[perm, :C]))
+            for a, b in centred:
+                perm = block_permutation(a[0].shape[0], rng, block_size)
+                draws.append(_permuted_corr(a, b, perm))
             null[p] = np.mean(draws, axis=0)
         null_q = np.quantile(null, 1.0 - prefix_alpha, axis=0)
         p_values = (1 + (null >= r_cv[None, :]).sum(axis=0)) / (n_perm + 1)

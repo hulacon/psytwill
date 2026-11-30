@@ -651,3 +651,32 @@ def test_fit_refuses_a_full_map_with_fewer_directions_than_k():
     Y = np.c_[z0 + 0.3 * rng.randn(200), z1 + 0.3 * rng.randn(200)]
     with pytest.raises(SpaceError, match="whitener rank"):
         fit_relation(X, Y, name="PQ", groups=g, n_splits=2, n_perm=0)
+
+
+# --- equivalence: fold fits reused, null without per-permutation re-centring ----------
+
+
+def _ref_check_null(fit, X, Y, n_perm, block_size, random_state):
+    from psytwill.compare import block_permutation
+    from psytwill.decompose import _colwise_corr
+
+    keep = np.isfinite(X).all(axis=1) & np.isfinite(Y).all(axis=1)
+    Pa, Pb = fit.project(X[keep], "a"), fit.project(Y[keep], "b")
+    rng = np.random.RandomState(random_state)
+    return np.array([_colwise_corr(Pa, Pb[block_permutation(len(Pb), rng, block_size)]) for _ in range(n_perm)])
+
+
+@pytest.mark.parametrize("n_perm,block_size,seed", [(200, None, 0), (150, 7, 4), (0, None, 0), (50, None, 9)])
+def test_check_relation_matches_the_recentring_null(n_perm, block_size, seed):
+    A, B, _ = _latents()
+    fit = fit_relation(A, B, name="PQ", n_perm=0)
+    Ah, Bh = A[300:].copy(), B[300:].copy()
+    Ah[2] = np.nan  # a dropped row
+    res = check_relation(fit, Ah, Bh, n_perm=n_perm, block_size=block_size, random_state=seed, alpha=0.05)
+    null = _ref_check_null(fit, Ah, Bh, n_perm, block_size, seed)
+    alpha = 0.05
+    q = np.quantile(null, 1 - alpha, axis=0) if n_perm else np.full(fit.k, np.nan)
+    np.testing.assert_allclose(res.null_q, q, rtol=1e-12, atol=0)
+    rm = fit.manifest["r_min"]
+    ok = (res.r >= rm) & (res.r > q) if n_perm else res.r >= rm
+    assert res.count == int(ok.sum()) and res.n == 99

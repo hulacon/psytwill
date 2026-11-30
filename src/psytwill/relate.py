@@ -61,7 +61,9 @@ from psytwill.compare import block_permutation
 from psytwill.decompose import (
     DEFAULT_PREFIX_ALPHA,
     CcaMap,
+    _centred,
     _colwise_corr,
+    _permuted_corr,
     _Whitener,
     cv_cca,
     cv_splits,
@@ -516,7 +518,8 @@ def check_relation(fit: RelationFit, X: np.ndarray, Y: np.ndarray, *, n_perm: in
     Pa, Pb = fit.project(X[keep], "a"), fit.project(Y[keep], "b")
     r = _colwise_corr(Pa, Pb)
     rng = np.random.RandomState(random_state)
-    null = np.array([_colwise_corr(Pa, Pb[block_permutation(len(Pb), rng, block_size)]) for _ in range(n_perm)])
+    ca, cb = _centred(Pa), _centred(Pb)
+    null = np.array([_permuted_corr(ca, cb, block_permutation(len(Pb), rng, block_size)) for _ in range(n_perm)])
     q = np.quantile(null, 1 - alpha, axis=0) if n_perm else np.full(len(r), np.nan)
     rm = fit.manifest["r_min"]
     ok = r >= rm
