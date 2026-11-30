@@ -18,6 +18,7 @@ import html
 import json
 import re
 import warnings
+from collections.abc import Callable
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path, PurePosixPath
@@ -55,19 +56,38 @@ def render_page(template: str, index: list[dict], media_root: str,
                   template)
 
 
+def _film_tables(tables: dict) -> Callable[[str], dict]:
+    """``slug -> {stem: that film's rows}`` over the viewer tables, from one
+    grouping pass per table: :func:`movies.film_payload`'s own per-film
+    filter then scans one film's rows, not every film's, per film."""
+    rows = {stem: movies_mod._film_rows(df)
+            for stem, df in tables.items() if not df.empty}
+
+    def film(slug: str) -> dict:
+        return {stem: tables[stem].iloc[pos[slug]]
+                for stem, pos in rows.items() if slug in pos}
+    return film
+
+
 def build_movies_bundle(features_dir: Path, films_dir: Path,
                         out_dir: Path | None = None,
                         registry: Path | None = None,
                         slugs: list[str] | None = None,
                         projections: dict[str, str] | None = None,
-                        families: bool = True) -> Path:
+                        families: bool = True,
+                        n_jobs: int = 1) -> Path:
     """Build the bundle; returns the path of the written page.
 
     ``projections`` maps modality -> embedding model for the per-film 2D
     trajectories (default ``movies.PROJECTION_DEFAULTS``; ``{}`` disables).
     ``families`` adds a trajectory for every model of every projection-family
     table found beside the battery tables (``movies.discover_families``).
+    ``n_jobs > 1`` runs the per-(film, model) MDS projections in that many
+    worker processes (spawned, so a calling script needs the usual
+    ``if __name__ == "__main__":`` guard); the bundle is the same as a
+    single-threaded serial build's.
     """
+    n_jobs = movies_mod._check_jobs(n_jobs)
     features_dir = Path(features_dir)
     films_dir = Path(films_dir)
     if not films_dir.is_dir():
@@ -97,19 +117,21 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
         slug_media[slug] = movies_mod.film_media(films_dir / slug)
 
     proj_by_slug = (movies_mod.compute_projections(features_dir, projections,
-                                                   slug_media)
+                                                   slug_media, n_jobs=n_jobs)
                     if projections else {})
     family_tables = movies_mod.discover_families(features_dir) if families else []
     if family_tables:
-        fam_by_slug = movies_mod.compute_family_projections(features_dir, slug_media)
+        fam_by_slug = movies_mod.compute_family_projections(features_dir, slug_media,
+                                                            n_jobs=n_jobs)
         for slug, entries in fam_by_slug.items():
             proj_by_slug.setdefault(slug, []).extend(entries)
 
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     index: list[dict] = []
+    film_tables = _film_tables(tables)
     for slug, media in slug_media.items():
-        payload = movies_mod.film_payload(slug, tables, films_dir,
+        payload = movies_mod.film_payload(slug, film_tables(slug), films_dir,
                                           registry_rows.get(slug),
                                           media=media,
                                           projections=proj_by_slug.get(slug))

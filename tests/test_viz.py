@@ -6,8 +6,10 @@ generically norm.
 """
 
 import json
+import os
 import re
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -928,3 +930,266 @@ def test_drag_keeps_panning_when_the_pointer_leaves_the_canvas(tmp_path):
         return state.view;
     """, films={"film-a": _js_payload(duration=10.0)})
     assert out[0] > 2 and abs((out[1] - out[0]) - 4) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# per-film row selection: one grouping pass equals a per-film mask
+# ---------------------------------------------------------------------------
+
+def _film_row_frames():
+    """Frames whose ``stimulus_id`` is str / object-with-missing /
+    categorical (unused category), laid out film-contiguous, interleaved,
+    single-row and empty, on a non-default (duplicated) index."""
+    ids = ["film-b", "film-a", "film-b", "film-c", "film-a", "film-a", "film-b"]
+    base = pd.DataFrame({"stimulus_id": ids, "time": [0.5, 0.0, 1.0, 0.0, 0.5, 1.0, 1.5],
+                         "value": [1.0, float("nan"), 3.0, 4.0, 5.0, 6.0, 7.0],
+                         "chunk_idx": pd.array([1, None, 2, 3, 4, 5, 6], dtype="Int64")},
+                        index=[7, 3, 3, 0, 9, 1, 2])
+    contiguous = base.sort_values("stimulus_id", kind="stable")
+    with_missing = base.astype({"stimulus_id": object})
+    with_missing.iloc[2, 0] = None
+    cat = base.astype({"stimulus_id": pd.CategoricalDtype(
+        ["film-a", "film-b", "film-c", "film-z"])})
+    return {"interleaved": base, "contiguous": contiguous, "missing": with_missing,
+            "categorical": cat, "single": base.iloc[[3]], "empty": base.iloc[0:0]}
+
+
+@pytest.mark.parametrize("name", list(_film_row_frames()))
+def test_film_rows_select_exactly_the_per_film_mask(name):
+    df = _film_row_frames()[name]
+    rows = M._film_rows(df)
+    present = set(df["stimulus_id"].dropna().unique())
+    assert set(rows) == present
+    for slug in ("film-a", "film-b", "film-c", "film-z"):
+        ref = df[df["stimulus_id"] == slug]
+        if ref.empty:
+            assert slug not in rows
+            continue
+        pd.testing.assert_frame_equal(df.iloc[rows[slug]], ref)
+    if name == "contiguous":
+        assert all(isinstance(r, slice) for r in rows.values())
+    if name == "interleaved":   # film-a sits at positions 1, 4, 5
+        assert not isinstance(rows["film-a"], slice)
+
+
+def _compute_projections_reference(features_dir, spec, slug_media):
+    """The per-film-mask loop of compute_projections as it was before the
+    one-pass grouping (kept verbatim apart from the helpers it calls)."""
+    import pyarrow.parquet as pq
+
+    out = {slug: [] for slug in slug_media}
+    for modality, model in spec.items():
+        stem = M.PROJECTION_STEMS[modality]
+        path = features_dir / f"{stem}_features.parquet"
+        if not path.exists():
+            continue
+        names = pq.read_table(path, columns=["feature"])["feature"].unique().to_pylist()
+        dims = sorted(n for n in names if re.fullmatch(re.escape(model) + r"_\d{3,4}", n))
+        if not dims:
+            continue
+        word_grain = stem == "movies_transcript_words"
+        cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
+        df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
+                                                          ("model", "==", model)])
+        if df.empty:
+            continue
+        if word_grain:
+            keys = M._film_keys(path, slug_media, ["chunk_idx", "word_idx"])
+        for slug, media in slug_media.items():
+            sub = df[df["stimulus_id"] == slug]
+            if sub.empty:
+                continue
+            if word_grain:
+                entry = M._project_words(sub, modality, model, media, keys.get(slug))
+            else:
+                entry = M._project_times(sub, modality, model)
+            if entry is not None:
+                out[slug].append(entry)
+    return out
+
+
+def _interleave_films(features_dir):
+    """Rewrite every table with rows ordered by feature, then time, so no
+    film's rows are contiguous, and add rows of a film with no directory."""
+    for path in features_dir.glob("movies_*_features.parquet"):
+        df = pd.read_parquet(path)
+        ghost = df[df["stimulus_id"] == "film-a"].assign(stimulus_id="film-ghost")
+        df = pd.concat([df, ghost], ignore_index=True)
+        df.sort_values(["feature", "time", "word_idx"], kind="stable").to_parquet(
+            path, index=False)
+
+
+@pytest.mark.parametrize("layout", ["as_written", "interleaved"])
+def test_projections_match_the_per_film_mask_loop(features_dir, films_dir, layout):
+    # a second visual embedding film, so film-b gets a trajectory too
+    path = features_dir / "movies_frames_features.parquet"
+    extra = [r for d in range(2) for r in _rows(
+        "film-b", "clip", f"clip_{d + 1:03d}",
+        [(i * 0.5, float((i * (d + 3)) % 5)) for i in range(6)])]
+    extra += _rows("film-a", "clip", "clip_001", [(i * 0.5, float(i % 4)) for i in range(6)])
+    pd.concat([pd.read_parquet(path), pd.DataFrame(extra, columns=COLUMNS)]).to_parquet(path)
+    if layout == "interleaved":
+        _interleave_films(features_dir)
+    (films_dir / "film-c").mkdir()   # in slug_media, no rows in any table
+    media = {s: M.film_media(films_dir / s) for s in ("film-a", "film-b", "film-c")}
+    spec = {"visual": "clip", "text": "minilm"}
+    new = M.compute_projections(features_dir, spec, media)
+    ref = _compute_projections_reference(features_dir, spec, media)
+    assert new == ref
+    assert [e["m"] for e in new["film-a"]] == ["visual", "text"]
+    assert [e["m"] for e in new["film-b"]] == ["visual"] and new["film-c"] == []
+
+
+@pytest.mark.parametrize("layout", ["as_written", "interleaved"])
+def test_per_film_tables_give_the_same_payload_as_the_full_tables(
+        features_dir, films_dir, layout):
+    from psytwill.viz.build import _film_tables
+
+    if layout == "interleaved":
+        _interleave_films(features_dir)
+    tables = M.load_tables(features_dir)
+    tables["movies_audio_beats"] = pd.DataFrame()   # a table with no scalar rows
+    (films_dir / "film-c").mkdir()
+    film = _film_tables(tables)
+    assert set(film("film-c")) == set()
+    assert set(film("film-b")) == {"movies_frames"}
+    for slug in ("film-a", "film-b", "film-c"):
+        media = M.film_media(films_dir / slug)
+        full = M.film_payload(slug, tables, films_dir, media=media)
+        split = M.film_payload(slug, film(slug), films_dir, media=media)
+        assert M.payload_js(split) == M.payload_js(full)
+
+
+def test_words_lane_reads_theme_tokens_once_and_colours_as_before(tmp_path):
+    # 300 words, a cursor inside word 123: every visible word is filled with
+    # the word token and the word under the cursor with the hot token, as a
+    # linear scan of the words says, with getComputedStyle read a fixed
+    # number of times per draw however many words there are
+    words = [[i * 0.5, i * 0.5 + 0.4, i // 10, i % 10, f"w{i}"] for i in range(300)]
+    out = _run_page(tmp_path, """
+        let n = 0;
+        window.getComputedStyle = () => { n++; return {getPropertyValue: k => k}; };
+        onFilm('film-a');
+        const fills = [];
+        ctx.fill = () => fills.push(ctx.fillStyle);
+        const runs = [];
+        for (const [v0, v1, cur] of [[0, 150, 61.7], [10, 20, 61.7], [0, 150, 0.45], [0, 150, -1]]) {
+          state.view = [v0, v1]; state.cursor = cur; fills.length = 0; n = 0;
+          draw();
+          const w = state.payload.media.words;
+          let ref = -1;
+          for (let i = 0; i < w.length; i++) if (cur >= w[i][0] && cur < w[i][1]) { ref = i; break; }
+          const want = [];
+          w.forEach((x, i) => { const a = xOf(x[0]), b = xOf(x[1]);
+            if (!(b < PAD_L || a > cv._W - PAD_R)) want.push(i === ref ? '--word-hot' : '--word-fill'); });
+          runs.push({got: fills.slice(0, want.length), want, n, hot: ref});
+        }
+        return runs;
+    """, films={"film-a": _js_payload(duration=150.0, words=words)})
+    for run in out:
+        assert run["got"] == run["want"]
+        assert run["n"] < 30
+    assert [r["hot"] for r in out] == [123, 123, -1, -1]
+    assert out[0]["want"].count("--word-hot") == 1
+
+
+def test_a_chunk_family_before_a_time_family_keeps_the_stamp_reference(
+        features_dir, films_three_chunks):
+    # families are read in file-name order: family "aaa"'s chunk table comes
+    # before family "zzz"'s frames table, whose stamp needs the battery
+    pd.DataFrame(_family_rows("film-a", "aaa_l", 3, 3, chunk0=100, modality="text"),
+                 columns=COLUMNS).to_parquet(
+        features_dir / "movies_aaa_transcript_chunks_features.parquet")
+    pd.DataFrame(_family_rows("film-a", "zzz_v", 3, 6), columns=COLUMNS).to_parquet(
+        features_dir / "movies_zzz_frames_features.parquet")
+    media = {"film-a": M.film_media(films_three_chunks / "film-a")}
+    out = M.compute_family_projections(features_dir, media)["film-a"]
+    assert sorted(e["family"] for e in out) == ["aaa", "zzz"]
+
+
+# ---------------------------------------------------------------------------
+# n_jobs: the per-(film, model) MDS calls in a process pool
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def jobs_dir(family_dir):
+    """family_dir plus a family with real MDS work: two films, 40 points of
+    6 random dimensions each, on the battery's frame stamp."""
+    rng = np.random.default_rng(7)
+    rows = []
+    for slug in ("film-a", "film-b"):
+        values = rng.standard_normal((40, 6)).cumsum(axis=0)
+        for d in range(6):
+            rows += _rows(slug, "big_v", f"big_v_{d:03d}",
+                          [(i * 0.5, float(values[i, d])) for i in range(40)])
+    pd.DataFrame(rows, columns=COLUMNS).to_parquet(
+        family_dir / "movies_big_frames_features.parquet")
+    return family_dir
+
+
+def test_mds_pool_returns_the_serial_arrays_in_order():
+    rng = np.random.default_rng(3)
+    mats = [rng.standard_normal((n, 8)).cumsum(axis=0) for n in (60, 12, 90, 3, 45)]
+    got: dict[int, list] = {1: [], 2: []}
+    for n_jobs, out in got.items():
+        with M._MDSRunner(n_jobs) as mds:
+            for i, mat in enumerate(mats):
+                mds.submit(mat, lambda xy, i=i, out=out: out.append((i, xy)))
+    assert [i for i, _ in got[2]] == list(range(len(mats)))
+    for (_, a), (_, b) in zip(got[1], got[2]):
+        assert a.dtype == b.dtype and np.array_equal(a, b)
+
+
+def test_mds_pool_workers_run_single_threaded(monkeypatch):
+    # workers inherit the parent's environment at spawn; the initializer
+    # must bring BLAS/OpenMP down to one thread whatever it says
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    import threadpoolctl
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        monkeypatch.setenv(var, "3")
+    with ProcessPoolExecutor(1, mp_context=get_context("spawn"),
+                             initializer=M._single_thread_worker) as pool:
+        info = pool.submit(threadpoolctl.threadpool_info).result()
+        env = [pool.submit(os.getenv, v).result()
+               for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")]
+    assert info and all(lib["num_threads"] == 1 for lib in info)
+    assert env == ["1", "1", "1"]
+
+
+def test_n_jobs_gives_the_serial_trajectories_and_payload(
+        jobs_dir, films_three_chunks, tmp_path):
+    media = {slug: M.film_media(films_three_chunks / slug)
+             for slug in ("film-a", "film-b")}
+    spec = {"visual": "clip", "text": "minilm"}
+    serial = M.compute_projections(jobs_dir, spec, media)
+    assert serial == M.compute_projections(jobs_dir, spec, media, n_jobs=2)
+    fam = M.compute_family_projections(jobs_dir, media)
+    assert fam == M.compute_family_projections(jobs_dir, media, n_jobs=2)
+    assert sorted(e["model"] for e in fam["film-b"]) == ["big_v"]
+    assert len(fam["film-a"][0]["xy"]) == 40
+
+    for n_jobs in (1, 2):
+        build_movies_bundle(jobs_dir, films_three_chunks, out_dir=tmp_path / f"j{n_jobs}",
+                            projections=spec, n_jobs=n_jobs)
+    one, two = tmp_path / "j1" / "data", tmp_path / "j2" / "data"
+    names = sorted(p.name for p in one.iterdir())
+    assert names == ["film-a.js", "film-b.js"]
+    assert names == sorted(p.name for p in two.iterdir())
+    for name in names:
+        assert (one / name).read_bytes() == (two / name).read_bytes()
+
+
+@pytest.mark.parametrize("n_jobs", [0, -1, 1.5, True, "2"])
+def test_n_jobs_below_one_or_not_a_count_is_refused(
+        jobs_dir, films_three_chunks, tmp_path, n_jobs):
+    media = {"film-a": M.film_media(films_three_chunks / "film-a")}
+    with pytest.raises(InputError, match="n_jobs"):
+        M.compute_projections(jobs_dir, {"visual": "clip"}, media, n_jobs=n_jobs)
+    with pytest.raises(InputError, match="n_jobs"):
+        M.compute_family_projections(jobs_dir, media, n_jobs=n_jobs)
+    out = tmp_path / "bundle"
+    with pytest.raises(InputError, match="n_jobs"):
+        build_movies_bundle(jobs_dir, films_three_chunks, out_dir=out, n_jobs=n_jobs)
+    assert not out.exists()  # refused before any work

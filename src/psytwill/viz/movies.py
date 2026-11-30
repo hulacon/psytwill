@@ -42,9 +42,13 @@ lists).
 from __future__ import annotations
 
 import json
+import os
 import re
 import warnings
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 import pandas as pd
@@ -241,8 +245,108 @@ def _mds_2d(matrix: np.ndarray) -> np.ndarray:
                init="random", normalized_stress="auto").fit_transform(scaled)
 
 
+#: thread-count variables a pool worker pins to 1 (BLAS and OpenMP)
+_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+_worker_limits = None
+
+
+def _single_thread_worker() -> None:
+    """Pool-worker initializer: one BLAS/OpenMP thread, so each seeded
+    SMACOF runs as it does in a single-threaded serial build. The variables
+    cover libraries loaded later (scipy, sklearn's OpenMP); threadpoolctl
+    (a scikit-learn dependency) limits the ones already loaded with numpy."""
+    global _worker_limits
+    for var in _THREAD_VARS:
+        os.environ[var] = "1"
+    from threadpoolctl import threadpool_limits
+
+    _worker_limits = threadpool_limits(1)
+
+
+def _mds_2d_job(matrix: np.ndarray) -> tuple[np.ndarray, list]:
+    """:func:`_mds_2d` in a pool worker, with its warnings sent back so the
+    parent raises them as a serial build would."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        xy = _mds_2d(matrix)
+    return xy, [(str(w.message), w.category) for w in caught]
+
+
+def _check_jobs(n_jobs) -> int:
+    if (isinstance(n_jobs, bool) or not isinstance(n_jobs, (int, np.integer))
+            or n_jobs < 1):
+        raise InputError(f"n_jobs must be a whole number of at least 1, got {n_jobs!r}")
+    return int(n_jobs)
+
+
+class _MDSRunner:
+    """Runs :func:`_mds_2d` calls and hands each result to its callback in
+    submission order. ``n_jobs == 1`` calls it in line, as the serial build
+    always has. ``n_jobs > 1`` runs the calls in a spawned process pool of
+    single-threaded workers (:func:`_single_thread_worker`), at most
+    ``2 * n_jobs`` in flight, so only that many matrices wait at a time.
+
+    Each call is seeded, so the arrays match a serial build run with
+    single-threaded BLAS bit for bit; a serial build on multithreaded BLAS
+    may differ from them in the last bits."""
+
+    def __init__(self, n_jobs: int = 1):
+        self.n_jobs = _check_jobs(n_jobs)
+        self._pool = None
+        self._pending: deque = deque()
+
+    def __enter__(self) -> Self:
+        if self.n_jobs > 1:
+            from concurrent.futures import ProcessPoolExecutor
+            from multiprocessing import get_context
+
+            self._pool = ProcessPoolExecutor(self.n_jobs, mp_context=get_context("spawn"),
+                                             initializer=_single_thread_worker)
+        return self
+
+    def submit(self, matrix: np.ndarray, done: Callable[[np.ndarray], None]) -> None:
+        if self._pool is None:
+            done(_mds_2d(matrix))
+            return
+        self._pending.append((self._pool.submit(_mds_2d_job, matrix), done))
+        while len(self._pending) > 2 * self.n_jobs:
+            self._finish_one()
+
+    def _finish_one(self) -> None:
+        future, done = self._pending.popleft()
+        xy, caught = future.result()
+        for message, category in caught:
+            warnings.warn(message, category)
+        done(xy)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            while exc_type is None and self._pending:
+                self._finish_one()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True, cancel_futures=True)
+                self._pool = None
+
+
+def _keep(entries: list, finish: Callable, label: str,
+          family: str | None = None) -> Callable[[np.ndarray], None]:
+    """Callback for :meth:`_MDSRunner.submit`: build the entry from the 2D
+    points, tag its family, append it and report it."""
+    def done(xy: np.ndarray) -> None:
+        entry = finish(xy)
+        if entry is None:
+            return
+        if family is not None:
+            entry["family"] = family
+        entries.append(entry)
+        print(f"{label} ({len(entry['xy'])} points)")
+    return done
+
+
 def compute_projections(features_dir: Path, spec: dict[str, str],
-                        slug_media: dict[str, dict]) -> dict[str, list[dict]]:
+                        slug_media: dict[str, dict],
+                        n_jobs: int = 1) -> dict[str, list[dict]]:
     """Per-film 2D MDS trajectories of one embedding model per modality.
 
     Raw embedding dimensions never reach the page (the payload rule); this
@@ -250,50 +354,69 @@ def compute_projections(features_dir: Path, spec: dict[str, str],
     coordinates, time-aligned like any other series. Returns
     ``{slug: [proj entries]}``. A modality whose table or model is absent
     is skipped with a warning, not an error.
+
+    ``n_jobs > 1`` runs the per-film MDS calls in that many worker
+    processes (:class:`_MDSRunner`); the entries come back in the same
+    order, with the same points as a single-threaded serial run.
     """
     import pyarrow.parquet as pq
 
     features_dir = Path(features_dir)
     out: dict[str, list[dict]] = {slug: [] for slug in slug_media}
-    for modality, model in spec.items():
-        stem = PROJECTION_STEMS[modality]
-        path = features_dir / f"{stem}_features.parquet"
-        if not path.exists():
-            warnings.warn(f"no {path.name} — {modality} projection skipped")
-            continue
-        names = pq.read_table(path, columns=["feature"])["feature"].unique().to_pylist()
-        dims = sorted(n for n in names
-                      if re.fullmatch(re.escape(model) + r"_\d{3,4}", n))
-        if not dims:
-            warnings.warn(f"{path.name} has no {model}_NNN embedding columns "
-                          f"— {modality} projection skipped")
-            continue
-        word_grain = stem == "movies_transcript_words"
-        cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
-        df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
-                                                          ("model", "==", model)])
-        if df.empty:
-            warnings.warn(f"{path.name} has no rows of model {model} carrying "
-                          f"{model}_NNN columns — {modality} projection skipped")
-            continue
-        if word_grain:
-            # the chunk/word rebase comes from the lanes' rows, so tokens
-            # this model drops (OOV) cannot move it
-            keys = _film_keys(path, slug_media, ["chunk_idx", "word_idx"])
-        for slug, media in slug_media.items():
-            sub = df[df["stimulus_id"] == slug]
-            if sub.empty:
+    with _MDSRunner(n_jobs) as mds:
+        for modality, model in spec.items():
+            stem = PROJECTION_STEMS[modality]
+            path = features_dir / f"{stem}_features.parquet"
+            if not path.exists():
+                warnings.warn(f"no {path.name} — {modality} projection skipped")
+                continue
+            names = pq.read_table(path, columns=["feature"])["feature"].unique().to_pylist()
+            dims = sorted(n for n in names
+                          if re.fullmatch(re.escape(model) + r"_\d{3,4}", n))
+            if not dims:
+                warnings.warn(f"{path.name} has no {model}_NNN embedding columns "
+                              f"— {modality} projection skipped")
+                continue
+            word_grain = stem == "movies_transcript_words"
+            cols = ["stimulus_id", "time", "chunk_idx", "word_idx", "feature", "value"]
+            df = pd.read_parquet(path, columns=cols, filters=[("feature", "in", dims),
+                                                              ("model", "==", model)])
+            if df.empty:
+                warnings.warn(f"{path.name} has no rows of model {model} carrying "
+                              f"{model}_NNN columns — {modality} projection skipped")
                 continue
             if word_grain:
-                entry = _project_words(sub, modality, model, media,
-                                       keys.get(slug))
-            else:
-                entry = _project_times(sub, modality, model)
-            if entry is not None:
-                out[slug].append(entry)
-                print(f"{slug}: {modality}/{model} trajectory "
-                      f"({len(entry['xy'])} points)")
-        del df
+                # the chunk/word rebase comes from the lanes' rows, so tokens
+                # this model drops (OOV) cannot move it
+                keys = _film_keys(path, slug_media, ["chunk_idx", "word_idx"])
+            # one grouping pass, not a full-table comparison per film
+            rows = _film_rows(df)
+            for slug, media in slug_media.items():
+                if slug not in rows:
+                    continue
+                sub = df.iloc[rows[slug]]
+                if word_grain:
+                    job = _words_job(sub, modality, model, media, keys.get(slug))
+                else:
+                    job = _times_job(sub, modality, model)
+                if job is not None:
+                    matrix, finish = job
+                    mds.submit(matrix, _keep(out[slug], finish,
+                                             f"{slug}: {modality}/{model} trajectory"))
+            del df
+    return out
+
+
+def _film_rows(df: pd.DataFrame) -> dict[str, slice | np.ndarray]:
+    """Row positions per ``stimulus_id``, in table order, for ``df.iloc`` —
+    the rows of ``df[df["stimulus_id"] == slug]`` from one grouping pass,
+    not a full-table comparison per film. A film whose rows are contiguous
+    gets a slice (no take, whose cost on a chunked string column grows with
+    the table, not the film). Films with no row (and missing ids) are
+    absent."""
+    out: dict[str, slice | np.ndarray] = {}
+    for slug, pos in df.groupby("stimulus_id", sort=False, observed=True).indices.items():
+        out[slug] = slice(pos[0], pos[-1] + 1) if pos[-1] - pos[0] + 1 == len(pos) else pos
     return out
 
 
@@ -413,7 +536,8 @@ def _stamp_shift(times: np.ndarray, ref_stamp) -> float:
 
 
 def compute_family_projections(features_dir: Path,
-                               slug_media: dict[str, dict]) -> dict[str, list[dict]]:
+                               slug_media: dict[str, dict],
+                               n_jobs: int = 1) -> dict[str, list[dict]]:
     """Per-film 2D MDS trajectories of every model in every projection
     family table (e.g. ``psytwill_space``: ``pspace_v``, ``pspace_a``, ...).
 
@@ -422,10 +546,11 @@ def compute_family_projections(features_dir: Path,
     battery models that disagree raise :class:`InputError`); chunk-grain
     rows are placed at their transcript chunk's midpoint (same global-index
     rebase as the battery's chunk lanes), so every family trajectory is
-    ``align="times"``.
+    ``align="times"``. ``n_jobs`` is as for :func:`compute_projections`.
     """
     features_dir = Path(features_dir)
     out: dict[str, list[dict]] = {slug: [] for slug in slug_media}
+    mds = _MDSRunner(n_jobs)
     battery: dict[str, pd.DataFrame | None] = {}
     stamps: dict[tuple[str, float], str | None] = {}
 
@@ -438,40 +563,41 @@ def compute_family_projections(features_dir: Path,
             stamps[key] = _battery_stamp(battery[stream], stream, window)
         return stamps[key]
 
-    for family, stream, path in discover_families(features_dir):
-        modality, grain = FAMILY_STREAMS[stream]
-        cols = ["stimulus_id", "time", "chunk_idx", "model", "feature", "value"]
-        df = pd.read_parquet(path, columns=cols,
-                             filters=[("stimulus_id", "in", list(slug_media))])
-        if df.empty:
-            continue
-        if grain == "chunk":
-            # the film's first chunk comes from the battery table's rows (the
-            # lanes' reference), else from every model of the family — never
-            # one model's rows, which may lack it
-            battery = features_dir / f"movies_{stream}_features.parquet"
-            ref = (_film_keys(battery, slug_media, ["chunk_idx"])
-                   if battery.exists() else {})
-            chunk0 = {slug: int((ref[slug] if slug in ref else grp)["chunk_idx"].min())
-                      for slug, grp in df.groupby("stimulus_id", sort=False)}
-        for model, mdf in df.groupby("model", sort=True):
-            for slug, sub in mdf.groupby("stimulus_id", sort=True):
-                if grain == "time":
-                    shift = _stamp_shift(
-                        sub["time"], lambda w, s=stream: battery_stamp(s, w))
-                    if shift:
-                        sub = sub.assign(time=sub["time"] + shift)
-                    entry = _project_times(sub, modality, model)
-                else:
-                    entry = _project_chunks(sub, modality, model, slug_media[slug],
-                                            chunk0.get(slug))
-                if entry is None:
-                    continue
-                entry["family"] = family
-                out[slug].append(entry)
-                print(f"{slug}: {family} {modality}/{model} trajectory "
-                      f"({len(entry['xy'])} points)")
-        del df
+    with mds:
+        for family, stream, path in discover_families(features_dir):
+            modality, grain = FAMILY_STREAMS[stream]
+            cols = ["stimulus_id", "time", "chunk_idx", "model", "feature", "value"]
+            df = pd.read_parquet(path, columns=cols,
+                                 filters=[("stimulus_id", "in", list(slug_media))])
+            if df.empty:
+                continue
+            if grain == "chunk":
+                # the film's first chunk comes from the battery table's rows (the
+                # lanes' reference), else from every model of the family — never
+                # one model's rows, which may lack it
+                battery_path = features_dir / f"movies_{stream}_features.parquet"
+                ref = (_film_keys(battery_path, slug_media, ["chunk_idx"])
+                       if battery_path.exists() else {})
+                chunk0 = {slug: int((ref[slug] if slug in ref else grp)["chunk_idx"].min())
+                          for slug, grp in df.groupby("stimulus_id", sort=False)}
+            for model, mdf in df.groupby("model", sort=True):
+                for slug, sub in mdf.groupby("stimulus_id", sort=True):
+                    if grain == "time":
+                        shift = _stamp_shift(
+                            sub["time"], lambda w, s=stream: battery_stamp(s, w))
+                        if shift:
+                            sub = sub.assign(time=sub["time"] + shift)
+                        job = _times_job(sub, modality, model)
+                    else:
+                        job = _chunks_job(sub, modality, model, slug_media[slug],
+                                          chunk0.get(slug))
+                    if job is None:
+                        continue
+                    matrix, finish = job
+                    mds.submit(matrix, _keep(out[slug], finish,
+                                             f"{slug}: {family} {modality}/{model} trajectory",
+                                             family))
+            del df
     return out
 
 
@@ -489,11 +615,26 @@ def _finite_points(wide: pd.DataFrame, modality: str, model: str,
     return wide[ok]
 
 
+def _run_job(job: tuple | None) -> dict | None:
+    """Run one projection job (``(matrix, finish)`` or ``None``) in line."""
+    if job is None:
+        return None
+    matrix, finish = job
+    return finish(_mds_2d(matrix))
+
+
 def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
                     media: dict, chunk0: int | None = None) -> dict | None:
     """Chunk-grain trajectory placed at each transcript chunk's midpoint.
     ``chunk0`` is the film's first global chunk index (the rebase); without
     it, this model's own first row is."""
+    return _run_job(_chunks_job(sub, modality, model, media, chunk0))
+
+
+def _chunks_job(sub: pd.DataFrame, modality: str, model: str,
+                media: dict, chunk0: int | None = None) -> tuple | None:
+    """:func:`_project_chunks` as ``(matrix to project, finish(xy) -> entry)``,
+    or ``None`` when there are too few points."""
     if chunk0 is None:
         chunk0 = int(sub["chunk_idx"].min())
     sub = sub.assign(chunk_idx=sub["chunk_idx"].astype(int) - chunk0)
@@ -504,22 +645,31 @@ def _project_chunks(sub: pd.DataFrame, modality: str, model: str,
     wide = wide[[c in mid for c in wide.index]]
     if len(wide) < 3:
         return None
-    xy = _mds_2d(wide.to_numpy(dtype=float))
-    return {"m": modality, "model": model, "align": "times",
-            "t": [_round5(mid[c]) for c in wide.index],
-            "xy": [[_round5(x), _round5(y)] for x, y in xy]}
+
+    def finish(xy: np.ndarray) -> dict:
+        return {"m": modality, "model": model, "align": "times",
+                "t": [_round5(mid[c]) for c in wide.index],
+                "xy": [[_round5(x), _round5(y)] for x, y in xy]}
+    return wide.to_numpy(dtype=float), finish
 
 
 def _project_times(sub: pd.DataFrame, modality: str, model: str) -> dict | None:
+    return _run_job(_times_job(sub, modality, model))
+
+
+def _times_job(sub: pd.DataFrame, modality: str, model: str) -> tuple | None:
+    """:func:`_project_times` as ``(matrix, finish)``; see :func:`_chunks_job`."""
     wide = _finite_points(sub.pivot_table(index="time", columns="feature",
                                           values="value", sort=True).dropna(),
                           modality, model, timed=True)
     if len(wide) < 3:
         return None
-    xy = _mds_2d(wide.to_numpy(dtype=float))
-    return {"m": modality, "model": model, "align": "times",
-            "t": [_round5(float(t)) for t in wide.index],
-            "xy": [[_round5(x), _round5(y)] for x, y in xy]}
+
+    def finish(xy: np.ndarray) -> dict:
+        return {"m": modality, "model": model, "align": "times",
+                "t": [_round5(float(t)) for t in wide.index],
+                "xy": [[_round5(x), _round5(y)] for x, y in xy]}
+    return wide.to_numpy(dtype=float), finish
 
 
 def _project_words(sub: pd.DataFrame, modality: str, model: str,
@@ -528,6 +678,12 @@ def _project_words(sub: pd.DataFrame, modality: str, model: str,
     word series (same corpus-global chunk/word rebase). ``keys`` holds the
     film's ``chunk_idx``/``word_idx`` over the lanes' rows of the table —
     the rebase reference; without it, this model's own rows are."""
+    return _run_job(_words_job(sub, modality, model, media, keys))
+
+
+def _words_job(sub: pd.DataFrame, modality: str, model: str,
+               media: dict, keys: pd.DataFrame | None = None) -> tuple | None:
+    """:func:`_project_words` as ``(matrix, finish)``; see :func:`_chunks_job`."""
     ref = sub if keys is None or keys.empty else keys
     chunk0 = int(ref["chunk_idx"].min())
     ref = ref.assign(chunk_idx=ref["chunk_idx"].astype(int) - chunk0)
@@ -539,16 +695,18 @@ def _project_words(sub: pd.DataFrame, modality: str, model: str,
                           modality, model)
     if len(wide) < 3:
         return None
-    xy = _mds_2d(wide.to_numpy(dtype=float))
-    index = {(w[2], w[3]): i for i, w in enumerate(media["words"])}
-    aligned: list[list[float] | None] = [None] * len(media["words"])
-    for (chunk, word), (x, y) in zip(wide.index, xy):
-        pos = index.get((chunk, word - chunk_base.get(chunk, 0)))
-        if pos is not None:
-            aligned[pos] = [_round5(float(x)), _round5(float(y))]
-    if not any(p is not None for p in aligned):
-        return None
-    return {"m": modality, "model": model, "align": "word", "xy": aligned}
+
+    def finish(xy: np.ndarray) -> dict | None:
+        index = {(w[2], w[3]): i for i, w in enumerate(media["words"])}
+        aligned: list[list[float] | None] = [None] * len(media["words"])
+        for (chunk, word), (x, y) in zip(wide.index, xy):
+            pos = index.get((chunk, word - chunk_base.get(chunk, 0)))
+            if pos is not None:
+                aligned[pos] = [_round5(float(x)), _round5(float(y))]
+        if not any(p is not None for p in aligned):
+            return None
+        return {"m": modality, "model": model, "align": "word", "xy": aligned}
+    return wide.to_numpy(dtype=float), finish
 
 
 def parse_projection_spec(arg: str | None) -> dict[str, str]:

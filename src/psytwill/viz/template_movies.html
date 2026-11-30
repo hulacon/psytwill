@@ -357,11 +357,14 @@ function draw() {
   ctx.font = "11px system-ui, sans-serif";
   const step = niceStep(v1 - v0);
   ctx.textBaseline = "top";
+  // theme tokens are read once per draw, not per tick or word: each
+  // getComputedStyle costs a style lookup, thousands per full-film frame
+  const gridInk = css("--grid"), ink3 = css("--ink-3");
   for (let t = Math.ceil(v0 / step) * step; t <= v1; t += step) {
     const x = xOf(t);
-    ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1;
+    ctx.strokeStyle = gridInk; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(x, AXIS_H - 6); ctx.lineTo(x, H); ctx.stroke();
-    ctx.fillStyle = css("--ink-3");
+    ctx.fillStyle = ink3;
     ctx.fillText((step < 1 ? t.toFixed(1) : Math.round(t)) + "s", x + 3, 4);
   }
 
@@ -370,10 +373,11 @@ function draw() {
     const y = AXIS_H, h = WORDS_H - 8;
     ctx.fillStyle = css("--ink-3"); ctx.fillText("words", PAD_L, y + 1);
     const cur = currentWordIndex(state.cursor);
+    const hot = css("--word-hot"), fill = css("--word-fill");
     state.payload.media.words.forEach((w, i) => {
       const x0 = xOf(w[0]), x1 = xOf(w[1]);
       if (x1 < PAD_L || x0 > W - PAD_R) return;
-      ctx.fillStyle = i === cur ? css("--word-hot") : css("--word-fill");
+      ctx.fillStyle = i === cur ? hot : fill;
       ctx.beginPath(); ctx.roundRect(x0, y + 13, Math.max(1.5, x1 - x0 - 1), h - 13, 2); ctx.fill();
     });
   }
