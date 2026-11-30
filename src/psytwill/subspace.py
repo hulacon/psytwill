@@ -110,7 +110,8 @@ def matched_subspaces(X: np.ndarray, k: int, target_share: float, *, n: int = 10
     eigenvalues scaled by the largest), so ``k`` must lie below X's rank.
 
     Each draw is QR-factored in that eigenbasis (``Qe``, d x k), and its share
-    is read from the eigenvalues, ``sum(lam * rowsq(Qe)) / tot``, which equals
+    is read from the covariance eigenvalues ``lam`` as
+    ``(rows - 1) * sum(lam * rowsq(Qe)) / ||Xc||^2``, which equals
     :func:`captured_share` of the basis ``evecs @ Qe`` up to rounding; that
     d x k product is formed only for the ``n`` kept draws.
     """

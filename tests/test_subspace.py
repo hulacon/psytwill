@@ -232,7 +232,7 @@ def _min_principal_cos(A, B):
     dict(k=K, share=0.35, n=60, n_pool=50),  # refused: n > pool
     dict(k=D, share=0.35, n=10, n_pool=50),  # refused: k not below the columns
 ])
-def test_matched_subspaces_keeps_the_draws_the_full_sort_on_the_data_share_kept(X, X_deficient, case):
+def test_matched_subspaces_keeps_the_same_draws_as_a_full_sort_by_data_share(X, X_deficient, case):
     # the share is read in X's eigenbasis and bases are formed for the kept draws only: on fixtures
     # with no near-tie at or above the cut, the same draws are kept in the same order, their shares
     # agree with ||Xc Q||^2 to rounding, and each basis spans the same subspace (rotated within it)
