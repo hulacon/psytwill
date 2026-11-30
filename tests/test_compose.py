@@ -899,3 +899,117 @@ def test_full_grid_keeps_a_model_whose_only_carrier_loses_every_bin(tmp_path):
         assert len(gone) and gone["value"].isna().all()
         assert gone["source_stimulus_id"].isna().all()
         assert set(gone["time"]) == set(kept["time"])
+
+
+# --------------------------------------------------------------------------
+# vectorised helpers match the earlier implementations
+# --------------------------------------------------------------------------
+
+def _number_chunks_tuple_reference(out):
+    """The earlier _number_chunks: factorize row tuples."""
+    out = out.sort_values(["_slug", "_ord", "_src_chunk", "_src_word"],
+                          kind="stable").reset_index(drop=True)
+    chunk_key = out[["_slug", "_ord", "_src_chunk"]].apply(tuple, axis=1)
+    word_key = out[["_slug", "_ord", "_src_chunk", "_src_word"]].apply(tuple, axis=1)
+    for name, key in (("chunk_idx", chunk_key), ("word_idx", word_key)):
+        codes = pd.Series(pd.factorize(key)[0], index=out.index)
+        out[name] = codes - codes.groupby(out["_slug"]).transform("min")
+    return out
+
+
+@pytest.mark.parametrize("n", [1, 7, 400])
+def test_number_chunks_matches_tuple_factorize(n):
+    from psytwill.compose import _number_chunks
+
+    rng = np.random.default_rng(n)
+    frame = pd.DataFrame({
+        "_slug": rng.choice(["run-b", "run-a", "run-c"], n),
+        "_ord": rng.integers(0, 4, n),
+        "_src_chunk": rng.integers(0, 3, n).astype(float),  # ties on every key
+        "_src_word": rng.choice([0.0, 1.0, 2.0], n),
+        "model": rng.choice(["m1", "m2"], n),
+        "value": rng.standard_normal(n),
+    }, index=rng.permutation(n) + 10)  # a non-range index
+    pd.testing.assert_frame_equal(_number_chunks(frame.copy()),
+                                  _number_chunks_tuple_reference(frame.copy()))
+
+
+def _fill_grid_scan_reference(frame, runs, window, stamp, feats=None):
+    """The earlier fill_grid: one boolean scan of the frame per run."""
+    from psytwill.compose import _FEATURE_META, FEATURE_COLUMNS, SOURCE_COLUMN
+
+    if feats is None:
+        if not len(frame):
+            return frame
+        feats = frame[_FEATURE_META]
+    feats = feats[_FEATURE_META].drop_duplicates()
+    if not len(feats):
+        return frame
+    offset = window / 2 if stamp == "center" else 0.0
+    fills = []
+    for slug, info in runs.items():
+        n_bins = int(np.ceil(info["run_end"] / window - 1e-9))
+        if n_bins <= 0:
+            continue
+        have = frame.loc[frame["stimulus_id"] == slug, ["model", "time"]]
+        bins = np.floor(have["time"].to_numpy(dtype=float) / window + 1e-9).astype(int)
+        by_model = pd.Series(bins).groupby(have["model"].astype(str).to_numpy())
+        occupied = {m: set(b) for m, b in by_model}
+        for model, mfeats in feats.groupby(feats["model"].astype(str), sort=False):
+            missing = np.array(sorted(set(range(n_bins)) - occupied.get(model, set())))
+            if not len(missing):
+                continue
+            times = missing * window + offset
+            fills.append(pd.DataFrame({"stimulus_id": slug, "time": np.repeat(
+                times, len(mfeats))}).assign(**{
+                    c: np.tile(mfeats[c].to_numpy(), len(times))
+                    for c in mfeats.columns}))
+    if not fills:
+        return frame
+    fill = pd.concat(fills, ignore_index=True)
+    fill["value"] = np.nan
+    fill["value_str"] = pd.NA
+    for c in FEATURE_COLUMNS + [SOURCE_COLUMN]:
+        if c not in fill.columns:
+            fill[c] = pd.NA if c in ("voice", "value_str", SOURCE_COLUMN) else np.nan
+    return pd.concat([frame, fill], ignore_index=True)
+
+
+def _composed_frame(rows):
+    from psytwill.compose import FEATURE_COLUMNS, SOURCE_COLUMN
+
+    df = pd.DataFrame(rows)
+    for c in FEATURE_COLUMNS + [SOURCE_COLUMN]:
+        if c not in df.columns:
+            df[c] = pd.NA if c in ("voice", "value_str", SOURCE_COLUMN) else np.nan
+    return df[FEATURE_COLUMNS + [SOURCE_COLUMN]]
+
+
+@pytest.mark.parametrize("stamp", ["start", "center"])
+def test_fill_grid_matches_the_per_run_scan(stamp):
+    from psytwill.compose import _FEATURE_META, fill_grid
+
+    off = W / 2 if stamp == "center" else 0.0
+    rows = []
+    for slug, bins in (("run-b", [0, 1, 1, 4]), ("run-a", [2, 3, 9, -1])):  # 9 past the run, -1 before
+        for b in bins:
+            for m, f in (("m1", "m1_000"), ("m1", "m1_001"), ("m2", "m2_000")):
+                if m == "m2" and b % 2:
+                    continue  # m2 leaves odd bins empty
+                rows.append(dict(stimulus_id=slug, time=b * W + off, model=m, feature=f,
+                                 modality="visual", extractor="x", extractor_version="1",
+                                 value=1.0, source_stimulus_id="item"))
+    frame = _composed_frame(rows)
+    runs = {"run-a": {"run_end": 3.2}, "run-b": {"run_end": 2.5},
+            "run-absent": {"run_end": 1.0}, "run-zero": {"run_end": 0.0}}
+    feats = pd.concat([frame[_FEATURE_META], pd.DataFrame(
+        [dict(model="m3", feature="m3_000", modality="visual", extractor="x",
+              extractor_version="1")])], ignore_index=True)  # a model with no rows left
+    for fe in (None, feats):
+        pd.testing.assert_frame_equal(fill_grid(frame, runs, W, stamp, fe),
+                                      _fill_grid_scan_reference(frame, runs, W, stamp, fe))
+    empty = frame.iloc[0:0]
+    pd.testing.assert_frame_equal(fill_grid(empty, runs, W, stamp, feats),
+                                  _fill_grid_scan_reference(empty, runs, W, stamp, feats))
+    pd.testing.assert_frame_equal(fill_grid(empty, runs, W, stamp),
+                                  _fill_grid_scan_reference(empty, runs, W, stamp))

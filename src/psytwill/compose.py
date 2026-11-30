@@ -598,10 +598,11 @@ def _number_chunks(out: pd.DataFrame) -> pd.DataFrame:
     """
     out = out.sort_values(["_slug", "_ord", "_src_chunk", "_src_word"],
                           kind="stable").reset_index(drop=True)
-    chunk_key = out[["_slug", "_ord", "_src_chunk"]].apply(tuple, axis=1)
-    word_key = out[["_slug", "_ord", "_src_chunk", "_src_word"]].apply(tuple, axis=1)
-    for name, key in (("chunk_idx", chunk_key), ("word_idx", word_key)):
-        codes = pd.Series(pd.factorize(key)[0], index=out.index)
+    # group numbers in order of first appearance (the factorized key tuples)
+    for name, key in (("chunk_idx", ["_slug", "_ord", "_src_chunk"]),
+                      ("word_idx", ["_slug", "_ord", "_src_chunk", "_src_word"])):
+        codes = pd.Series(out.groupby(key, sort=False, dropna=False).ngroup().to_numpy(),
+                          index=out.index)
         out[name] = codes - codes.groupby(out["_slug"]).transform("min")
     return out
 
@@ -633,19 +634,26 @@ def fill_grid(frame: pd.DataFrame, runs: dict[str, dict[str, Any]],
         return frame
     offset = window / 2 if stamp == "center" else 0.0
     fills = []
+    # one pass over the frame, not one per run
+    run_rows = frame.groupby("stimulus_id", sort=False).indices if len(frame) else {}
+    times_all = frame["time"].to_numpy(dtype=float)
+    models_all = frame["model"].astype(str).to_numpy()
     for slug, info in runs.items():
         n_bins = int(np.ceil(info["run_end"] / window - 1e-9))
         if n_bins <= 0:
             continue
-        have = frame.loc[frame["stimulus_id"] == slug, ["model", "time"]]
-        bins = np.floor(have["time"].to_numpy(dtype=float) / window + 1e-9).astype(int)
+        rows = run_rows.get(slug, np.zeros(0, dtype=np.intp))
+        bins = np.floor(times_all[rows] / window + 1e-9).astype(int)
         # Occupancy is per model: a bin another model covers is still empty
         # for a model with no rows there (a model writes all its features
         # per row, so per-model is per (model, feature)).
-        by_model = pd.Series(bins).groupby(have["model"].astype(str).to_numpy())
-        occupied = {m: set(b) for m, b in by_model}
+        by_model = pd.Series(bins).groupby(models_all[rows])
+        occupied = {m: b.to_numpy() for m, b in by_model}
         for model, mfeats in feats.groupby(feats["model"].astype(str), sort=False):
-            missing = np.array(sorted(set(range(n_bins)) - occupied.get(model, set())))
+            empty = np.ones(n_bins, dtype=bool)
+            occ = occupied.get(model, np.zeros(0, dtype=int))
+            empty[occ[(occ >= 0) & (occ < n_bins)]] = False
+            missing = np.flatnonzero(empty)
             if not len(missing):
                 continue
             times = missing * window + offset
@@ -767,6 +775,7 @@ def _stream_stamps(plans: Sequence[dict[str, Any]], window: float,
     agree), else the movie group tables' default. Transcript streams have no
     grid and no entry. Reads ``time`` for the presented ``ids`` only."""
     out: dict[str, str] = {}
+    times: dict[Path, pd.DataFrame] = {}  # one read per store, not per model
     for stem in sorted({p["stream"] for p in plans}):
         stem_plans = [p for p in plans if p["stream"] == stem]
         if all(p["modality"] == "text" for p in stem_plans):
@@ -775,7 +784,9 @@ def _stream_stamps(plans: Sequence[dict[str, Any]], window: float,
         for p in stem_plans:
             if p["grain"] != "gridded":
                 continue
-            t = _pq(p["store"], ["time", "model"], ids=ids)
+            if p["store"] not in times:
+                times[p["store"]] = _pq(p["store"], ["time", "model"], ids=ids)
+            t = times[p["store"]]
             st = grid_stamp(t.loc[t["model"] == p["model"], "time"].to_numpy(), window)
             if st is not None:
                 found[f"{p['store'].name}:{p['model']}"] = st
@@ -972,7 +983,8 @@ def build_composed(
                 else:
                     part = compose_chunked(pres, sub)
                 if len(part):
-                    matched.update(zip(part["_sid"], [_voice_key(v) for v in part["_voice"]]))
+                    held = part[["_sid", "_voice"]].drop_duplicates()
+                    matched.update(zip(held["_sid"], [_voice_key(v) for v in held["_voice"]]))
                     parts.append(part)
         if not parts:
             continue
