@@ -79,7 +79,11 @@ done
 # markers record). The shared prefix always records, however it is spelled;
 # any other prefix only when asked.
 PREFIX="$(realpath -m -s -- "$PREFIX")"
-[[ "$(realpath -m -- "$PREFIX")" == "$(realpath -m -- "$SHARED_PREFIX")" ]] && RECORD=1
+SHARED=0  # the shared build also owns the shared dirs ($CACHE, $ENVS/bin): it creates and sweeps them
+if [[ "$(realpath -m -- "$PREFIX")" == "$(realpath -m -- "$SHARED_PREFIX")" ]]; then
+  SHARED=1
+  RECORD=1
+fi
 
 # conda: a bare `conda` on $PATH here is FSL's — load the module explicitly.
 source /etc/profile.d/z00_lmod.sh 2>/dev/null || source /etc/profile.d/modules.sh 2>/dev/null || true
@@ -90,10 +94,13 @@ module load "$CONDA_MODULE" 2>/dev/null || {
 export PYTHONNOUSERSITE=1
 export PIP_CACHE_DIR="$CACHE/pip"   # shared cache; also spares /home quota
 
-# Shared model caches — created here, exported for this build (so anything
-# that downloads during verification lands shared), and exported for every
-# user by the activate.d hook written below.
-mkdir -p "$CACHE"/{pip,huggingface,torch,word2psy,nltk_data,ultralytics} "$ENVS/bin"
+# Shared model caches — created here (by the shared build; a personal build
+# uses them as they are and leaves the shared dirs alone), exported for this
+# build (so anything that downloads during verification lands shared), and
+# exported for every user by the activate.d hook written below.
+if [[ "$SHARED" == 1 ]]; then
+  mkdir -p "$CACHE"/{pip,huggingface,torch,word2psy,nltk_data,ultralytics} "$ENVS/bin"
+fi
 export HF_HOME="$CACHE/huggingface"
 # Credentials stay private: HF_HOME is group-readable, so its default
 # token file would be too. Read the token from the user's home instead.
@@ -270,9 +277,15 @@ else
 fi
 
 # Group permissions: umask 0002 + inherited setgid cover the common case;
-# sweep for anything pip installed with restrictive modes anyway.
-echo "==> group-permission sweep (g+rwX over prefix and cache)"
-chmod -R g+rwX "$PREFIX" "$CACHE" "$ENVS/bin" 2>/dev/null || true
+# sweep for anything pip installed with restrictive modes anyway. The shared
+# dirs are swept only by the shared build, never by a personal one.
+if [[ "$SHARED" == 1 ]]; then
+  echo "==> group-permission sweep (g+rwX over prefix and cache)"
+  chmod -R g+rwX "$PREFIX" "$CACHE" "$ENVS/bin" 2>/dev/null || true
+else
+  echo "==> group-permission sweep (g+rwX over prefix; the shared dirs are left to the shared build)"
+  chmod -R g+rwX "$PREFIX" 2>/dev/null || true
+fi
 
 cat <<EOF
 
