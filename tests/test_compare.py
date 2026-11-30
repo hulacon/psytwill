@@ -691,3 +691,61 @@ def test_linear_cka_orthogonal_spaces_read_zero_in_both_forms():
     Y = Q[:, 20:30] @ rng.standard_normal((10, 300))
     assert abs(linear_cka(X, Y) - _linear_cka_reference(X, Y)) < 1e-12
 
+
+# --- kNN selection: partition, then the stable sort's tie order ---------------
+
+
+def _knn_reference(X, k, metric):
+    from psytwill import compare
+    from psytwill.metrics import get_metric
+
+    A = compare._as_2d(X, "X")
+    n = A.shape[0]
+    cfg = get_metric(metric)
+    sign = -1.0 if cfg.form == "similarity" else 1.0
+    D = sign * cfg.func(A, A)
+    np.fill_diagonal(D, np.inf)
+    return np.argsort(D, axis=1, kind="stable")[:, : min(k, n - 1)].copy()
+
+
+def _knn_fixtures():
+    rng = np.random.default_rng(7)
+    dup = rng.standard_normal((40, 3))
+    dup[rng.integers(0, 40, 20)] = dup[0]  # exact duplicate rows: tied distances
+    zeros = rng.standard_normal((30, 4))
+    zeros[::3] = 0.0  # zero-norm rows: cosine 0 against everything
+    inf = rng.standard_normal((25, 3))
+    inf[6, 1] = np.inf  # NaN distances, which a stable sort puts last
+    return [
+        rng.standard_normal((3, 2)),
+        rng.integers(0, 3, (60, 2)).astype(float),  # a coarse grid: ties everywhere
+        rng.integers(0, 2, (50, 1)).astype(float),  # one column, two values
+        dup,
+        zeros,
+        inf,
+        rng.standard_normal((200, 16)),
+    ]
+
+
+@pytest.mark.parametrize("case", range(len(_knn_fixtures())))
+@pytest.mark.parametrize("metric", ["cosine", "correlation", "spearman", "euclidean"])
+@pytest.mark.parametrize("chunk", [1, 7, 1 << 23])
+def test_knn_indices_matches_the_stable_argsort(case, metric, chunk, monkeypatch):
+    """Same neighbours, same tie order, same dtype as a full stable argsort, for any block size."""
+    from psytwill import compare
+
+    monkeypatch.setattr(compare, "_KNN_CHUNK_ENTRIES", chunk)
+    X = _knn_fixtures()[case]
+    n = X.shape[0]
+    with np.errstate(invalid="ignore"):
+        for k in (1, 2, 5, n - 1, n + 4):
+            got, want = knn_indices(X, k=k, metric=metric), _knn_reference(X, k, metric)
+            assert got.dtype == want.dtype and got.shape == want.shape
+            np.testing.assert_array_equal(got, want)
+
+
+def test_knn_indices_takes_the_lowest_index_among_tied_neighbours():
+    # row 0 sits at distance 1 from rows 1..4 alike; a stable sort lists them in index order
+    X = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [5.0, 5.0]])
+    assert knn_indices(X, k=2, metric="euclidean")[0].tolist() == [1, 2]
+    assert knn_indices(X, k=4, metric="euclidean")[0].tolist() == [1, 2, 3, 4]

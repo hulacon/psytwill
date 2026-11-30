@@ -544,13 +544,40 @@ def knn_indices(X, *, k: int = DEFAULT_K, metric: str = "cosine") -> np.ndarray:
             "name the rows the caller holds)."
         )
     cfg = get_metric(metric)
-    sign = -1.0 if cfg.form == "similarity" else 1.0  # rank nearest first
-    D = sign * cfg.func(A, A)
+    D = cfg.func(A, A)
+    if cfg.form == "similarity":  # rank nearest first; in place, so one n x n array is live
+        np.negative(D, out=D)
     np.fill_diagonal(D, np.inf)  # never a neighbour of itself
-    # .copy(): the slice is otherwise a view pinning the full n x n argsort
-    # array — a cached graph must cost n*k, not n^2 (231 GB across 33 cached
-    # spaces at n=29,598, vs 156 MB copied).
-    return np.argsort(D, axis=1, kind="stable")[:, : min(k, n - 1)].copy()
+    # The result owns n*k memory, never a view of an n x n array: a cached graph
+    # must cost n*k, not n^2 (231 GB across 33 cached spaces at n=29,598).
+    return _nearest_first(D, min(k, n - 1))
+
+
+_KNN_CHUNK_ENTRIES = 1 << 23  # distance entries per selection block (64 MB of indices)
+
+
+def _nearest_first(D: np.ndarray, k: int) -> np.ndarray:
+    """``np.argsort(D, axis=1, kind="stable")[:, :k]``, without sorting or holding n x n indices.
+
+    Each block of rows is partitioned to its ``k`` smallest entries, which are
+    then ordered by (value, column), the order a stable sort gives ties. A row
+    where ties straddle the cut (more than ``k`` entries at or below the k-th
+    value) or a NaN distance makes the partitioned set ambiguous is sorted in
+    full, as before, so the result is the same in every case.
+    """
+    n_rows, n_cols = D.shape
+    out = np.empty((n_rows, k), dtype=np.intp)
+    step = max(1, _KNN_CHUNK_ENTRIES // max(n_cols, 1))
+    for s in range(0, n_rows, step):
+        Dc = D[s:s + step]
+        part = np.argpartition(Dc, k - 1, axis=1)[:, :k]
+        vals = np.take_along_axis(Dc, part, axis=1)
+        order = np.lexsort((part, vals), axis=1)
+        out[s:s + step] = np.take_along_axis(part, order, axis=1)
+        kth = np.take_along_axis(vals, order[:, -1:], axis=1)  # NaN when the row holds one
+        for r in np.flatnonzero((Dc <= kth).sum(axis=1) != k):
+            out[s + r] = np.argsort(Dc[r], kind="stable")[:k]
+    return out
 
 
 _OVERLAP_CHUNK = 4096  # rows per broadcast block: chunk x k x k bools (6.6 MB at k 40)
