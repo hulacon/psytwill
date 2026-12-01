@@ -3,6 +3,42 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.86.0 — 2026-11-30
+
+Minor: the release card, E3 and the remaining release pins (`psytwill.card`),
+release schema 1.9.
+
+### Added
+- **The release card.** `release write` generates `<stem>_card.md` beside
+  the release from the pinned manifests and pins it by sha256. The card
+  holds:
+  - each block's declarations (members, windows, criterion, folds, corpus
+    weights, attached members, named views, membership pass);
+  - placement: k′ per gate class with cond, and the placed share per corpus
+    (flagged below .95);
+  - E3;
+  - relations and absences;
+  - exclusions by kind, with each artefact's row arithmetic;
+  - registry and parity warnings;
+  - attached members, the pass manifest, what the release supersedes, and
+    the tier status.
+- **E3, the window share per block direction** (`<stem>_e3.csv`, pinned).
+  - A direction's unit vector over the member-scaled coordinates is mapped
+    back to each member's z-scored columns through the member's rotation.
+  - The squared entries split the direction exactly (they sum to 1).
+  - They are summed per declared window value: the column's Contract B 1.4
+    label, else its member's window, `untimed` in a block keyed without time.
+  - A block whose weights hold no block map is recorded as unavailable.
+- **Release schema 1.9 pins**, all checked by `load_release`:
+  - `views`: each block's `<fit>.views.json`, or `--views BLOCK=FILE`.
+    Refused when it names another fit.
+  - `membership`: `--membership`, one per block. Records whether its members
+    match the released block.
+  - `pass_manifest`: `--pass-manifest`, validated, frozen or not.
+  - `supersedes`: `--supersedes`, an earlier release or an erratum file.
+  - `labels.table_sha256` / `columns_sha256` (M18b.1).
+  - `tiers`: `--tier C=pending`.
+
 ## 0.85.0 — 2026-11-30
 
 Minor: typed exclusion lists and row arithmetic (`psytwill.exclusions`),
