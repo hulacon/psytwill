@@ -52,3 +52,11 @@ def write_usage(data_root, body: str = "") -> "Path":
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text('usage_schema_version = "1.0"\n' + body)
     return p
+
+
+def declare_list(path, kind: str = "holdout", reason: str = "held_out") -> "Path":
+    """Declare a test exclusion list: one reason of ``kind`` for every row (rule 3d.1)."""
+    from psytwill.exclusions import declare
+
+    declare(path, {reason: {"kind": kind, "rule": f"test {reason}", "rules_version": "1"}}, default_reason=reason)
+    return path

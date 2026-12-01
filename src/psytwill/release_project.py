@@ -462,6 +462,19 @@ def _archive_previous(stem: Path, release: Release) -> str | None:
     return str(dest)
 
 
+def _grain_accounting(r: "GrainResult", prefix: str) -> dict:
+    """A projected grain's ``row_accounting`` (rule 3d.3). A projection reads every
+    row its members' tables hold for the set and removes none (holdout and sampling
+    lists never apply at projection, 3d.4); an unplaced row is kept as NaN and
+    counted beside, per model."""
+    from psytwill.exclusions import accounting
+
+    n = len(r.keys)
+    flagged = {f"unplaced_{m}": int((~np.isfinite(X).all(axis=1)).sum()) for m, X in r.columns.items()}
+    return accounting(source=n, removed=[], counted={}, kept=n, kept_flagged=flagged,
+                      note="every row the members' tables hold for the set; none removed")
+
+
 def write_family(release: Release, results: Sequence[GrainResult], stem: str | Path, *, set_name: str,
                  registry: str | Path, id_join: str | None, id_pattern: str | None,
                  runtime_sec: float | None = None, parity: dict | None = None) -> Path:
@@ -545,6 +558,7 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                     "members_absent": list(r.grain.skip_members),
                     "registry_uncovered": r.uncovered,
                     "window_reads": r.window_reads,
+                    "row_accounting": _grain_accounting(r, release.model_prefix),
                 } for r in results},
             "absent": rel.get("absent", []),
             "archived_previous": archived,

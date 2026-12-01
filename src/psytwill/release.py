@@ -47,6 +47,13 @@ fit cell its blocks read (:mod:`psytwill.parity`): per block member and field,
 each value and how many cells carry it. ``release project`` compares a
 projection's cells against that record, and ``release verify`` recomputes both
 sides. Like the registry, parity warns and never refuses.
+
+**Typed exclusion lists and row arithmetic** (release schema 1.8). Every
+exclusion list a pinned fit names must declare the kind of every reason it
+holds (:mod:`psytwill.exclusions`); ``release write`` refuses one that does
+not, since a list of unknown kind cannot be applied correctly at projection.
+The release pins each declaration (its sidecar's sha256) and copies each
+artefact's ``row_accounting``; ``release verify`` closes the arithmetic.
 """
 
 from __future__ import annotations
@@ -86,7 +93,11 @@ from psytwill.relate import RelationFit, load_relation, sha256_file
 #: fit cell (`fit`: {block: {member: {field: {value: n_cells}}}}, values as
 #: canonical JSON text) and the fit side's own warnings (:mod:`psytwill.parity`).
 #: Warn-only.
-RELEASE_SCHEMA_VERSION = "1.7"
+#: 1.8: `exclusion_declarations` -- {list path: {sidecar, sidecar_sha256, reasons,
+#: rows_by_reason (ids, for an id list)}}, every list declared (refused otherwise; checked by
+#: :func:`load_release`); `row_accounting` -- {"blocks": {name: record | null},
+#: "relations": {name: record | null}}, copied from the manifests (rule 3d.3).
+RELEASE_SCHEMA_VERSION = "1.8"
 #: The `basis` of an attached member: met the pre-registered bar, or attached by decision.
 ATTACHED_BASES = ("bar", "decided")
 #: Block / relation manifest fields that name an exclusion file.
@@ -161,7 +172,28 @@ def _exclusions(metas: Sequence[tuple[str, dict]], data_root: str | Path | None)
             + "; ".join([f"{f} is outside it" for f in outside] + [f"{f} does not exist" for f in missing])
             + ". Copy each list beside the fits (e.g. <data root>/space/exclusions/) and refit, so the "
             "fit's manifest names that copy.")
+    from psytwill.exclusions import problems
+
+    undeclared = {f: p for f in files if (p := problems(f))}
+    if undeclared:
+        raise SpaceError(
+            "exclusion lists must declare the kind of every reason they hold (rule 3d.1): "
+            + "; ".join(f"{Path(f).name}: {'; '.join(p)}" for f, p in undeclared.items())
+            + ". Declare each with `psytwill space exclusions declare`.")
     return {f: sha256_file(f) for f in files}
+
+
+def _declarations(files: Sequence[str]) -> dict:
+    from psytwill.exclusions import read_declaration, row_reasons, sidecar_path
+
+    out = {}
+    for f in files:
+        side = sidecar_path(f)
+        decl = read_declaration(f)
+        out[f] = {"sidecar": str(side), "sidecar_sha256": sha256_file(side), "reasons": decl["reasons"],
+                  "default_reason": decl.get("default_reason"),
+                  "rows_by_reason": {str(k): int(v) for k, v in row_reasons(f).items()}}
+    return out
 
 
 def _family_tables(sidecar: Path) -> list[Path]:
@@ -361,6 +393,9 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
         absent_pairs.add(frozenset(pair))
         out["absent"].append({"pair": list(pair), "k": 0, "evidence": evidence})
     out["exclusions"] = _exclusions(metas, data_root)
+    out["exclusion_declarations"] = _declarations(sorted(out["exclusions"]))
+    out["row_accounting"] = {"blocks": {b: block_metas[b].get("row_accounting") for b in out["blocks"]},
+                             "relations": {r: relation_metas[r].get("row_accounting") for r in out["relations"]}}
     out["attached"] = resolve_attached(attached, root=attached_root,
                                        block_members=[m for b in out["blocks"].values() for m in b["members"]])
     from psytwill.registry import record_registry
@@ -444,6 +479,12 @@ def load_release(path: str | Path) -> Release:
             bad.append(f"exclusion list {f} is missing")
         elif sha256_file(f) != sha:
             bad.append(f"exclusion list {Path(f).name} has changed since the release")
+    for f, d in (meta.get("exclusion_declarations") or {}).items():  # release schema >= 1.8
+        side = Path(d["sidecar"])
+        if not side.exists():
+            bad.append(f"the declaration of {Path(f).name} ({side.name}) is missing")
+        elif sha256_file(side) != d["sidecar_sha256"]:
+            bad.append(f"the declaration of {Path(f).name} ({side.name}) has changed since the release")
     for a in meta.get("attached") or []:  # release schema >= 1.5
         if a.get("basis") not in ATTACHED_BASES:
             bad.append(f"attached {a.get('name')}: basis {a.get('basis')!r} is not one of {ATTACHED_BASES}")

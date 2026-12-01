@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 
 from psytwill.cli import main
-from tests.conftest import write_usage
+from tests.conftest import declare_list, write_usage
 
 N_IMG, N_HELD, N_CAP, LATENT = 240, 40, 2, 2
 FIT = ["--k-schedule", "2,4", "--n-splits", "3", "--n-perm", "150", "--k-nn", "10", "--eval-n", "0", "--seed", "0",
@@ -59,6 +59,7 @@ def space(tmp_path_factory):
     held = [f"ext-t-{i:04d}" for i in range(N_HELD)]
     ex = tmp / "held.txt"
     ex.write_text("\n".join(held) + "\n")
+    declare_list(ex)
     sp = tmp / "space"
     assert main(["space", "fit", "--features", str(vp), "--block", "V", "--members", "a,b", "--exclude-ids", str(ex),
                  "-o", str(sp), "--stem", "V_t", *FIT]) == 0
@@ -151,6 +152,10 @@ def test_sidecar_pins_the_release_and_records_the_guards(space, family):
     assert par["fields"] == list(PARITY_FIELDS) and par["fit_keys"] == "release"
     assert par["warnings"] and {w["kind"] for w in par["warnings"]} == {"undeclared"}
     assert {w["scope"] for w in par["warnings"]} == {"unread_projection"}
+    # row arithmetic (rule 3d.3): a projection removes no row; unplaced rows are kept and counted beside
+    acc = meta["input"]["grains"]["base"]["row_accounting"]
+    assert acc["removed"] == [] and acc["source"] == acc["kept"] == meta["output"]["base"]["rows"]
+    assert set(acc["kept_flagged"]) == {"unplaced_pspace_v", "unplaced_pspace_vl"}
     assert meta["input"]["grains"]["chunks"]["key_map"]["sha256"]
 
 
@@ -359,6 +364,7 @@ def test_packed_units_are_item_masked_as_space_project_masks_them(tmp_path):
     held = [f"ext-tc-unit-{u:03d}" for u in range(N_UNITS // 2)]
     ex = tmp_path / "held.txt"
     ex.write_text("\n".join(held) + "\n")
+    declare_list(ex)
     sp = tmp_path / "space"
     assert main(["space", "fit", "--features", str(table), *WFIT, "--exclude-ids", str(ex),
                  "-o", str(sp), "--stem", "T_t"]) == 0

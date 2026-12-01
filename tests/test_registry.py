@@ -257,7 +257,7 @@ def test_release_records_the_registry_and_requires_usage_under_its_data_root(tmp
     write_usage(root, '[corpus.nsd]\nconsumer_overlap = [{grain = "none"}]\n')
     rel = build_release(name="sp", version="0.3.0", blocks=[m], data_root=root)
     reg = rel["registry"]
-    assert rel["release_schema_version"] == "1.7"
+    assert rel["release_schema_version"] == "1.8"
     assert reg["usage_file"] == str((root / "registry" / "usage.toml").resolve()) and len(reg["usage_sha256"]) == 64
     assert reg["uses"] == [{"corpus": "nsd", "product": "V", "kind": "fit"}]
     assert set(reg["corpora"]) == set(CORPORA)
@@ -282,7 +282,9 @@ def test_cli_prints_warnings_at_write_and_verify(tmp_path, capsys):
     assert main(["space", "release", "verify", str(out / "sp_0.3.0.json")]) == 0
     verified = capsys.readouterr().out
     assert "every pinned file matches" in verified
-    assert [l for l in verified.splitlines() if "WARN" in l] == [l for l in written.splitlines() if "WARN" in l]
+    # registry warnings repeat at verify (verify also notes these stand-ins record no row accounting)
+    assert [l for l in verified.splitlines() if "WARN" in l and "row accounting" not in l] == \
+        [l for l in written.splitlines() if "WARN" in l]
 
 
 def test_verify_says_when_a_release_predates_the_registry(tmp_path, capsys):
