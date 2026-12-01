@@ -2135,9 +2135,12 @@ def _run_exclusions_declare(args: argparse.Namespace) -> None:
 
 
 def _print_declaration(path, decl, counts) -> None:
+    from psytwill.exclusions import is_id_list
+
+    unit = "id(s)" if is_id_list(path) else "row(s)"
     print(f"psytwill space exclusions {path}")
     for r, d in decl["reasons"].items():
-        print(f"  {r}: {d['kind']} ({counts.get(r, 0)} row(s)); rule v{d['rules_version']}: {d['rule']}")
+        print(f"  {r}: {d['kind']} ({counts.get(r, 0)} {unit}); rule v{d['rules_version']}: {d['rule']}")
     if decl.get("default_reason"):
         print(f"  default reason: {decl['default_reason']}"
               + (f"; {len(decl.get('id_reasons') or {})} id(s) with their own" if decl.get("id_reasons") else ""))

@@ -94,7 +94,7 @@ from psytwill.relate import RelationFit, load_relation, sha256_file
 #: canonical JSON text) and the fit side's own warnings (:mod:`psytwill.parity`).
 #: Warn-only.
 #: 1.8: `exclusion_declarations` -- {list path: {sidecar, sidecar_sha256, reasons,
-#: rows_by_reason}}, every list declared (refused otherwise; checked by
+#: rows_by_reason (ids, for an id list)}}, every list declared (refused otherwise; checked by
 #: :func:`load_release`); `row_accounting` -- {"blocks": {name: record | null},
 #: "relations": {name: record | null}}, copied from the manifests (rule 3d.3).
 RELEASE_SCHEMA_VERSION = "1.8"

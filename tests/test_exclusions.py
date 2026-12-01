@@ -178,7 +178,7 @@ def test_cli_declare_and_show(tmp_path, capsys):
     assert main(["space", "exclusions", "show", str(p)]) == 1
     assert main(["space", "exclusions", "declare", str(p), "--reason", "held", "--kind", "holdout",
                  "--rule", "shared1000", "--rules-version", "1", "--default-reason", "held"]) == 0
-    assert "held: holdout (2 row(s))" in capsys.readouterr().out
+    assert "held: holdout (2 id(s))" in capsys.readouterr().out
     assert main(["space", "exclusions", "show", str(p)]) == 0
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps({"reasons": {"held": {"kind": "holdout", **RULE}, "qc": {"kind": "quality", **RULE}},
