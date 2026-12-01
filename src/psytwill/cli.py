@@ -613,17 +613,72 @@ def _row_key(label: str) -> tuple:
     return tuple(_key_value(x) for x in label.split("|"))
 
 
-def _exclude_rows(path: str | None, key: tuple[str, ...]) -> set[tuple]:
-    """The --exclude-rows file as a set of comparable key tuples (empty without a file)."""
+def _exclude_rows(path: str | None, key: tuple[str, ...]) -> dict[tuple, str | None]:
+    """The --exclude-rows file as {comparable key tuple: reason} (empty without a file).
+    The reason is the row's `reason` column, else the list's declared default."""
     if not path:
-        return set()
+        return {}
     import pandas as pd
 
     df = pd.read_parquet(path) if str(path).endswith(".parquet") else pd.read_csv(path)
     missing = [k for k in key if k not in df.columns]
     if missing:
         raise SpaceError(f"--exclude-rows {path} lacks key column(s) {missing}; it needs {list(key)}")
-    return {tuple(_key_value(v) for v in row) for row in df[list(key)].itertuples(index=False)}
+    if "reason" in df.columns:
+        reasons = df["reason"].astype(str).tolist()
+    else:
+        from psytwill.exclusions import read_declaration
+
+        reasons = [(read_declaration(path) or {}).get("default_reason")] * len(df)
+    return {tuple(_key_value(v) for v in row): r
+            for row, r in zip(df[list(key)].itertuples(index=False), reasons)}
+
+
+def _fit_accounting(load: dict | None, manifest: dict, args: argparse.Namespace) -> dict | None:
+    """A block fit's ``row_accounting`` (rule 3d.3): the load's sources and list
+    removals, then the rows not held by every input, the undefinable rows, kept."""
+    if load is None:
+        return None
+    from psytwill.exclusions import accounting, removal
+
+    aligned = manifest.get("n_rows_aligned")
+    undef = int((manifest.get("null_policy") or {}).get("n_undefinable_rows_dropped") or 0)
+    counted = {"not_in_every_input": load["left"] - aligned if aligned is not None else 0,
+               "undefinable": undef}
+    return accounting(
+        source=load["source"],
+        removed=removal(args.exclude_ids, load["by_ids"], role="exclude_ids")
+        + removal(getattr(args, "exclude_rows", None), load["by_rows"], role="exclude_rows"),
+        counted=counted, kept=manifest["n_rows"],
+        kept_flagged={"unplaced_at_k": int((manifest.get("null_policy") or {}).get("n_rows_unplaced_at_k") or 0)})
+
+
+def _load_accounting(source: set, ids: set, ids_file: str | None, drop_rows: dict, rows_file: str | None) -> dict:
+    """Row arithmetic of one load: every distinct row the members' tables hold,
+    less the --exclude-ids rows and then the --exclude-rows rows (each by its
+    declared reason), = the rows left for the fit to align."""
+    from collections import Counter
+
+    from psytwill.exclusions import read_declaration, reason_of_id
+
+    decl = read_declaration(ids_file) if ids_file else None
+    by_id: Counter = Counter()
+    after_ids = set()
+    for lab in source:
+        sid = lab.split("|")[0]
+        if sid in ids:
+            by_id[reason_of_id(decl, sid)] += 1
+        else:
+            after_ids.add(lab)
+    by_row: Counter = Counter()
+    left = 0
+    for lab in after_ids:
+        k = _row_key(lab)
+        if k in drop_rows:
+            by_row[drop_rows[k]] += 1
+        else:
+            left += 1
+    return {"source": len(source), "by_ids": dict(by_id), "by_rows": dict(by_row), "left": left}
 
 
 def _assert_tables_framing(paths: list[str]) -> None:
@@ -662,7 +717,7 @@ def _assert_tables_framing(paths: list[str]) -> None:
 def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
                 partial_features: dict[str, list[str]] | None = None, verbose: bool = True,
                 want_labels: bool = False, targets: list[str] | tuple[str, ...] = (),
-                memo: dict | None = None):
+                memo: dict | None = None, account_rows: bool = False):
     """Load member spaces one model at a time (a 300 M-row group table does
     not fit in pandas whole), dropping --exclude-ids rows. Returns
     (spaces, members, n_excluded, report).
@@ -692,6 +747,10 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     labels, checkpoints), the framing check of the member tables, and the
     --exclude-ids / --exclude-rows sets, so those are read once rather than
     once per chunk.
+
+    ``account_rows`` (`space fit`) records the row arithmetic of the load in
+    ``report.row_accounting``: the distinct rows the members' tables hold, the
+    rows each list removed by reason, and the rows left.
     """
     import numpy as np
 
@@ -763,6 +822,7 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
     if ("exclude_rows", rows_file, key) not in memo:
         memo["exclude_rows", rows_file, key] = _exclude_rows(rows_file, key)
     drop_rows = memo["exclude_rows", rows_file, key]
+    source_rows: set | None = set() if account_rows else None
     spaces: dict = {}
     loaded: dict = {}
     for m in members:
@@ -818,6 +878,8 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
             sm = SpaceMatrix(name=sm.name, labels=labels, X=np.vstack([part.X for part in parts]),
                              features=feats, modality=sm.modality, extractor=sm.extractor,
                              n_replicates=max(part.n_replicates for part in parts))
+        if source_rows is not None:
+            source_rows.update(sm.labels)
         if ids:
             keep = [i for i, lab in enumerate(sm.labels) if lab.split("|")[0] not in ids]
             if len(keep) != sm.n:
@@ -859,6 +921,9 @@ def _space_load(args: argparse.Namespace, members: list[str] | None = None, *,
         of = f" (split from {model})" if cols is not None else ""
         if verbose:
             print(f"  loaded {m}: {sm.n} rows x {sm.dim} features{src}{of}", flush=True)
+    if source_rows is not None:
+        rep.row_accounting = _load_accounting(source_rows, ids, getattr(args, "exclude_ids", None),
+                                              drop_rows, rows_file)
     if cache is not None:
         rep.row_cache = cache.record()
         if verbose:
@@ -1021,10 +1086,10 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
                          "can never be read as a member")
     if targets:
         spaces, loaded, n_excl, rep = _space_load(args, members=_split(args.members) + targets,
-                                                  want_labels=True, targets=targets)
+                                                  want_labels=True, targets=targets, account_rows=True)
         members = [m for m in loaded if m not in targets]
     else:
-        spaces, members, n_excl, rep = _space_load(args, want_labels=True)
+        spaces, members, n_excl, rep = _space_load(args, want_labels=True, account_rows=True)
     from psytwill.features import group_window_sec
     from psytwill.space import resolve_member_windows
 
@@ -1164,6 +1229,7 @@ def _run_space_fit(args: argparse.Namespace) -> None:
     fit.manifest["exclude_ids_file"] = args.exclude_ids
     fit.manifest["exclude_rows_file"] = args.exclude_rows
     fit.manifest["n_excluded_rows"] = dict(rep.excluded_rows)
+    fit.manifest["row_accounting"] = _fit_accounting(rep.row_accounting, fit.manifest, args)
     fit.manifest["row_cache"] = rep.row_cache
     fit.manifest["like"] = like
     fit.manifest["declarations"] = [d.strip() for d in (args.declare or []) if d.strip()]
@@ -2039,6 +2105,70 @@ def _run_space_labels(args: argparse.Namespace) -> None:
     print(f"psytwill space labels [{len(manifests)} block(s)] -> {csv_path}\n  {json_path}")
 
 
+def _run_exclusions_declare(args: argparse.Namespace) -> None:
+    from psytwill.exclusions import declare, row_reasons
+
+    reasons, default, id_reasons = {}, args.default_reason, {}
+    if args.spec:
+        spec = json.loads(Path(args.spec).read_text())
+        if not isinstance(spec, dict) or not isinstance(spec.get("reasons"), dict):
+            raise InputError(f"{args.spec}: write it as {{\"reasons\": {{<reason>: {{kind, rule, rules_version}}}}, "
+                             "\"default_reason\"?: <reason>, \"id_reasons\"?: {<id>: <reason>}}}")
+        reasons = spec["reasons"]
+        default = default or spec.get("default_reason")
+        id_reasons = dict(spec.get("id_reasons") or {})
+    if args.reason:
+        if args.reason in reasons:
+            raise InputError(f"--reason {args.reason} is also in --spec")
+        reasons[args.reason] = {"kind": args.kind, "rule": args.rule, "rules_version": args.rules_version}
+    elif any(v is not None for v in (args.kind, args.rule, args.rules_version)):
+        raise InputError("--kind / --rule / --rules-version describe a --reason; give it")
+    for spec in args.id_reason or []:
+        i, sep, r = spec.partition("=")
+        if not sep:
+            raise InputError(f"--id-reason {spec!r}: write it as ID=REASON")
+        id_reasons[i] = r
+    if not reasons:
+        raise InputError("declare at least one reason (--reason ... or --spec)")
+    decl = declare(args.list, reasons, default_reason=default, id_reasons=id_reasons, replace=args.replace)
+    _print_declaration(args.list, decl, row_reasons(args.list))
+
+
+def _print_declaration(path, decl, counts) -> None:
+    print(f"psytwill space exclusions {path}")
+    for r, d in decl["reasons"].items():
+        print(f"  {r}: {d['kind']} ({counts.get(r, 0)} row(s)); rule v{d['rules_version']}: {d['rule']}")
+    if decl.get("default_reason"):
+        print(f"  default reason: {decl['default_reason']}"
+              + (f"; {len(decl.get('id_reasons') or {})} id(s) with their own" if decl.get("id_reasons") else ""))
+
+
+def _run_exclusions_show(args: argparse.Namespace) -> None:
+    from psytwill.exclusions import problems, read_declaration, row_reasons
+
+    decl = read_declaration(args.list)
+    if decl is not None:
+        _print_declaration(args.list, decl, row_reasons(args.list))
+    bad = problems(args.list)
+    if bad:
+        raise SpaceError(f"{args.list} is not fully declared: " + "; ".join(bad))
+
+
+def _check_rows(kind: str, name: str, acc, n_rows) -> tuple[list[str], bool]:
+    """Printable row-arithmetic lines for one artefact, and whether it failed to close."""
+    from psytwill.exclusions import by_kind, check_accounting
+
+    if not acc:
+        return [f"    WARN {kind} {name}: no row accounting recorded (written before psytwill 0.85.0)"], False
+    bad = check_accounting(acc, n_rows=n_rows)
+    kinds = ", ".join(f"{k} {n}" for k, n in sorted(by_kind(acc).items())) or "none"
+    counted = ", ".join(f"{k} {v}" for k, v in acc["counted"].items() if v) or "none"
+    line = (f"    {kind} {name}: {acc['source']} source - listed ({kinds}) - counted ({counted}) = {acc['kept']} kept"
+            + (f"; flagged {', '.join(f'{k} {v}' for k, v in acc['kept_flagged'].items() if v)}"
+               if any(acc.get('kept_flagged', {}).values()) else ""))
+    return [line] + [f"    FAIL {kind} {name}: {b}" for b in bad], bool(bad)
+
+
 def _run_release_write(args: argparse.Namespace) -> None:
     from psytwill.release import build_release, parse_absent, write_release
 
@@ -2131,6 +2261,26 @@ def _run_release_verify(args: argparse.Namespace) -> None:
     from psytwill.registry import release_warnings
 
     _print_registry_warnings(release_warnings(m))
+    lines, failed = [], False
+    for kind in ("blocks", "relations"):
+        for nm, entry in m[kind].items():
+            man = json.loads(Path(entry["manifest"]).read_text())
+            got, bad = _check_rows(kind[:-1], nm, man.get("row_accounting"), man.get("n_rows"))
+            lines += got
+            failed |= bad
+    for fam in _release_families(rel, args.families or []):
+        fm = json.loads(fam.read_text())
+        for table, g in (fm.get("input") or {}).get("grains", {}).items():
+            got, bad = _check_rows("projection", f"{fam.parent.name}/{fam.name.removesuffix('.meta.json')}:{table}",
+                                   g.get("row_accounting"), None)
+            lines += got
+            failed |= bad
+    print("  row arithmetic (rule 3d.3):")
+    for ln in lines:
+        print(ln)
+    if failed:
+        raise SpaceError("row arithmetic does not close for an artefact above (FAIL lines): a writer "
+                         "left rows out without counting them")
     if args.no_parity:
         return
     from psytwill import parity as par
@@ -3054,6 +3204,26 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("--parity-table", metavar="CSV", help="write every parity warning as a CSV")
     rv.add_argument("--no-parity", action="store_true",
                     help="check the pins only; skip reading the fit cells' sidecars")
+
+    exl = spsub.add_parser("exclusions", help="typed exclusion lists (rule 3d.1): declare | show")
+    exsub = exl.add_subparsers(dest="exclusions_verb", required=True)
+    exd = exsub.add_parser("declare", help="declare why each row of an exclusion list leaves: kind per reason")
+    exd.add_argument("list", help="the list: ids (.txt) or rows (.parquet / .csv / .tsv)")
+    exd.add_argument("--spec", metavar="SPEC.json",
+                     help="{\"reasons\": {REASON: {kind, rule, rules_version}}, \"default_reason\"?, \"id_reasons\"?}")
+    exd.add_argument("--reason", help="one reason (with --kind, --rule, --rules-version)")
+    exd.add_argument("--kind", choices=["holdout", "sampling", "structural", "quality"])
+    exd.add_argument("--rule", help="what the reason removes, in words")
+    exd.add_argument("--rules-version", help="the version of that rule")
+    exd.add_argument("--default-reason", help="the reason of every id (an id list), or every row of a rows "
+                                              "table without a reason column")
+    exd.add_argument("--id-reason", action="append", metavar="ID=REASON",
+                     help="an id list's exception to the default reason (repeat)")
+    exd.add_argument("--replace", action="store_true", help="replace an existing, different declaration")
+    exd.set_defaults(func=_run_exclusions_declare)
+    exs = exsub.add_parser("show", help="print a list's declaration; exit 1 if any row is undeclared")
+    exs.add_argument("list")
+    exs.set_defaults(func=_run_exclusions_show)
     rv.set_defaults(func=_run_release_verify)
 
     from psytwill.bench.cli import register as _register_bench

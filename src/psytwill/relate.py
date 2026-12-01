@@ -190,13 +190,18 @@ def pair_tables(a: ScoreTable, b: ScoreTable, join: Sequence[str], *, pool_a: st
     A, per_a = _pooled(a, join, pool_a)
     B, per_b = _pooled(b, join, pool_b)
     idx = A.index.intersection(B.index).sort_values()
+    n_paired = len(idx)
+    excluded: dict[str, int] = {}
     if exclude_ids:
-        first = idx.get_level_values(0) if isinstance(idx, pd.MultiIndex) else idx
-        idx = idx[~pd.Index(first).astype(str).isin(exclude_ids)]
+        first = pd.Index(idx.get_level_values(0) if isinstance(idx, pd.MultiIndex) else idx).astype(str)
+        hit = first.isin(exclude_ids)
+        excluded = first[hit].value_counts().to_dict()
+        idx = idx[~hit]
     if len(idx) == 0:
         raise SpaceError(f"{a.path.name} and {b.path.name} share no {list(join)} key")
     info = dict(n_a_only=int(len(A.index.difference(B.index))), n_b_only=int(len(B.index.difference(A.index))),
-                rows_per_key_a=per_a, rows_per_key_b=per_b)
+                rows_per_key_a=per_a, rows_per_key_b=per_b, n_paired=int(n_paired),
+                n_excluded=int(sum(excluded.values())), _excluded_by_id=excluded)
     return idx, A.loc[idx].to_numpy(float), B.loc[idx].to_numpy(float), info
 
 
@@ -476,6 +481,7 @@ def relate_tables(a: ScoreTable, b: ScoreTable, *, name: str, join: Sequence[str
                   scope: str | None = None, **fit_kw) -> RelationFit:
     """Pair two block score tables, fit the relation, and pin both inputs in its manifest."""
     idx, X, Y, info = pair_tables(a, b, join, pool_a=pool_a, pool_b=pool_b, exclude_ids=exclude_ids)
+    excluded_by_id = info.pop("_excluded_by_id")
     groups = None
     if groups_from_label:
         groups = (idx.get_level_values(0) if isinstance(idx, pd.MultiIndex) else idx).astype(str).to_numpy()
@@ -492,7 +498,30 @@ def relate_tables(a: ScoreTable, b: ScoreTable, *, name: str, join: Sequence[str
     fit.manifest["n_excluded_ids"] = len(exclude_ids or ())
     fit.manifest["exclude_ids_file"] = exclude_ids_file
     fit.manifest["scope"] = scope
+    fit.manifest["row_accounting"] = relation_accounting(info, excluded_by_id, exclude_ids_file,
+                                                         n_rows=fit.manifest["n_rows"],
+                                                         n_dropped_nan=fit.manifest["n_dropped_nan"])
     return fit
+
+
+def relation_accounting(info: dict, excluded_by_id: dict, exclude_ids_file: str | None, *,
+                        n_rows: int, n_dropped_nan: int) -> dict:
+    """A relation's ``row_accounting`` (rule 3d.3): the join keys either side holds
+    (after pooling), less the keys only one side holds, the --exclude-ids keys by
+    declared reason, and the pairs with a NaN on either side, = the rows fitted."""
+    from collections import Counter
+
+    from psytwill.exclusions import accounting, read_declaration, reason_of_id, removal
+
+    decl = read_declaration(exclude_ids_file) if exclude_ids_file else None
+    by_reason: Counter = Counter()
+    for sid, n in excluded_by_id.items():
+        by_reason[reason_of_id(decl, sid)] += int(n)
+    return accounting(
+        source=info["n_paired"] + info["n_a_only"] + info["n_b_only"],
+        removed=removal(exclude_ids_file, by_reason, role="exclude_ids"),
+        counted={"a_only": info["n_a_only"], "b_only": info["n_b_only"], "nan_either_side": n_dropped_nan},
+        kept=n_rows)
 
 
 @dataclass

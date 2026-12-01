@@ -203,7 +203,7 @@ def _release_dir(tmp_path, *, fit_kw=None):
 def test_release_records_fit_side_and_verify_reads_families(tmp_path, capsys):
     m = _release_dir(tmp_path)
     rel = build_release(name="sp", version="0.3.0", blocks=[m])
-    assert rel["release_schema_version"] == "1.7"
+    assert rel["release_schema_version"] == "1.8"
     assert rel["parity"]["n_fit_cells"] == 2 and rel["parity"]["warnings"] == []
     assert rel["parity"]["fit"]["A"]["clap"]["checkpoint"] == {'"ckpt-1"': 2}
     assert build_release(name="sp", version="0.3.0", blocks=[m], parity=False)["parity"] is None

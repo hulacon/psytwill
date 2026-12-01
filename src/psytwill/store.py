@@ -108,6 +108,8 @@ class LoadReport:
     label_sources: dict[str, list[str]] = field(default_factory=dict)
     """Space -> the table(s) its labels were read from (named when a refresh is needed)."""
     row_cache: dict | None = None
+    # `space fit` only: the load's row arithmetic (cli._load_accounting)
+    row_accounting: dict | None = None
     """The stage-0 row cache's record (`psytwill.rowcache.RowCache.record`); None = not used."""
 
 

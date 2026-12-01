@@ -2127,6 +2127,7 @@ def fit_block(
             aligned[t] = _take_rows(spaces[t], keep)
     else:
         aligned, labels = align_spaces({m: spaces[m] for m in every})
+    n_rows_aligned = len(labels)  # the rows every input holds, before undefinable rows leave
     nulls = nulls or {}
     kinds = {m: null_kinds(nulls.get(m)) for m in every}
     # 1. refuse any undeclared NaN (per member, on the table being fitted)
@@ -2732,6 +2733,9 @@ def fit_block(
         # which is truncated to k; before 1.5 this field always equalled k
         "concat_rank": None if k_top is None else int(k_top),
         "n_rows": n,
+        # rows held by every member (and, in narrow mode, every target) before the
+        # undefinable rows left: n_rows_aligned - n_undefinable_rows_dropped = n_rows
+        "n_rows_aligned": n_rows_aligned,
         # how rows were weighted in the whiteners and the block covariance
         # (None = every row counts once); the criterion is never weighted
         "corpus_weights": None if corpus_weights is None else {

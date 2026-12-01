@@ -3,6 +3,43 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.85.0 — 2026-11-30
+
+Minor: typed exclusion lists and row arithmetic (`psytwill.exclusions`),
+release schema 1.8. Fit outputs are unchanged; manifests gain fields.
+
+### Added
+- **Typed exclusion lists.** A list's sidecar (`<list stem>.meta.json`)
+  declares why each row leaves: a kind (`holdout`, `sampling`, `structural`,
+  `quality`) per **reason**, with a rule and its version. A rows table must
+  declare every reason in its `reason` column. An id list declares a
+  `default_reason`, plus `id_reasons` for exceptions. One list can therefore
+  hold several kinds.
+- **`psytwill space exclusions declare | show`** write a declaration and
+  print one. `show` exits non-zero when any row's reason is undeclared.
+- **Row arithmetic.** Every writer records `row_accounting`: source − rows
+  removed per list and reason (with the kind) − rows left out for a counted
+  reason = rows kept.
+  - `space fit` counts rows not held by every input, and undefinable rows.
+    The block manifest gains `n_rows_aligned`.
+  - `space relate fit` counts keys only one side holds, and pairs with a NaN.
+    `pairing` gains `n_paired` and `n_excluded`.
+  - `release project` removes no row. Each grain records its rows, with the
+    unplaced rows per model counted as kept.
+- **Release schema 1.8.**
+  - `release write` refuses an exclusion list that does not declare every
+    reason it holds.
+  - It pins each declaration (`exclusion_declarations`: sidecar sha256,
+    reasons, rows per reason) and copies each block's and relation's
+    `row_accounting`. `load_release` refuses a release whose declaration has
+    changed since.
+- **`release verify` closes the arithmetic** for every block, every relation
+  and every `--families` grain. It fails when a recorded sum does not close,
+  and warns when an artefact records none (written before 0.85.0).
+
+### Changed
+- `cli._exclude_rows` returns `{key: reason}` instead of a set of keys.
+
 ## 0.84.0 — 2026-11-30
 
 Minor: fit <-> projection parity (`psytwill.parity`), release schema 1.7.
