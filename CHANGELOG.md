@@ -25,6 +25,13 @@ Minor: fit <-> projection parity (`psytwill.parity`), release schema 1.7.
 - **The framing box is checked per cell, not across sides.** A video cell's
   recorded box (crop, stored size, pixel aspect) is compared with its own
   framing table's row for that file. The two sides frame different files.
+  Only cells that read frames are checked (viz2psy, or a sidecar with
+  `input.framing`). An audio producer reading a film's sound track has no
+  box. `verify` and `release project` print how many cells were checked.
+- **Members resolve through the declared split map** (`faces_extent` →
+  `faces`), never a name prefix. A table without `speech_rate` does not feed
+  it its `speech` cells. A member that no cell feeds is an `undeclared`
+  warning; it does not drop silently out of the report.
 - **Release schema 1.7: `parity`.** `release write` records the parity key
   of every fit cell (per block, member, field: each value and its cell count)
   and the fit side's own warnings: values mixed within a member, boxes, and
