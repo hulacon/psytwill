@@ -2181,12 +2181,25 @@ def _run_release_write(args: argparse.Namespace) -> None:
         if not isinstance(spec, dict) or not isinstance(spec.get("attached"), list):
             raise InputError(f"{args.attached}: write it as {{\"root\": <store>, \"attached\": [<entry>, ...]}}")
         attached, attached_root = spec["attached"], spec.get("root")
+    def pairs(specs, flag):
+        out = {}
+        for spec in specs or []:
+            k, sep, v = spec.partition("=")
+            if not sep or not k or not v:
+                raise InputError(f"{flag} {spec!r}: write it as NAME=VALUE")
+            out[k] = v
+        return out
+
     rel = build_release(name=args.name, version=args.version, blocks=args.blocks, relations=args.relations or [],
                         absent=[parse_absent(a) for a in (args.absent or [])], note=args.note,
                         model_prefix=args.model_prefix, data_root=args.data_root,
                         attached=attached, attached_root=attached_root,
-                        registry_usage=args.registry_usage)
+                        registry_usage=args.registry_usage, views=pairs(args.views, "--views"),
+                        membership=args.membership or [], pass_manifest=args.pass_manifest,
+                        supersedes=args.supersedes or [], tiers=pairs(args.tier, "--tier"))
     path = write_release(rel, args.output)
+    if rel.get("card"):
+        print(f"  card {path.parent / rel['card']['file']}\n  e3 {path.parent / rel['e3']['file']}")
     if rel.get("labels"):
         print(f"  labels {path.parent / rel['labels']['table']}\n  columns {path.parent / rel['labels']['columns']}")
     b = ", ".join(f"{n} k={e['k']}" for n, e in rel["blocks"].items())
@@ -3174,6 +3187,15 @@ def build_parser() -> argparse.ArgumentParser:
                          "{\"root\": <stimulus feature store>, \"attached\": [{model, basis: bar|decided, gap, "
                          "evidence, columns?, name?, package?, root?, note?}, ...]}; every sidecar of each model "
                          "under the root, and its tables, is pinned by sha256")
+    rw.add_argument("--views", action="append", metavar="BLOCK=VIEWS.json",
+                    help="a block's named views file (default <fit>.views.json beside the fit, when it exists); "
+                         "it must name the released fit")
+    rw.add_argument("--membership", nargs="+", metavar="MEMBERSHIP.json",
+                    help="the membership pass (`space membership decide`) that set a block's members; one per block")
+    rw.add_argument("--pass-manifest", metavar="PASS.toml", help="the pass manifest the fit corpora were extracted under")
+    rw.add_argument("--supersedes", nargs="+", metavar="FILE",
+                    help="what this release supersedes: an earlier release (.json) or an erratum file")
+    rw.add_argument("--tier", action="append", metavar="TIER=STATUS", help="tier status for the card, e.g. C=pending")
     rw.add_argument("-o", "--output", required=True, help="output directory (file: <name>_<version>.json)")
     rw.set_defaults(func=_run_release_write)
     rpj = rlsub.add_parser("project", help="place a stimulus set in a release, written as a Contract B family")

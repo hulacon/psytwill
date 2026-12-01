@@ -126,7 +126,7 @@ def test_fit_records_row_arithmetic(tmp_path, capsys):
     assert main(["space", "release", "write", "--name", "sp", "--version", "0.3.0", "--blocks", str(out / "V_t.json"),
                  "--data-root", str(tmp_path), "-o", str(rel_dir)]) == 0
     rel = json.loads((rel_dir / "sp_0.3.0.json").read_text())
-    assert rel["release_schema_version"] == "1.8"
+    assert rel["release_schema_version"] == "1.9"
     assert rel["row_accounting"]["blocks"]["V"] == acc
     decl = rel["exclusion_declarations"][str(held.resolve())]
     assert decl["rows_by_reason"] == {"held": 8, "qc": 2} and decl["reasons"]["qc"]["kind"] == "quality"

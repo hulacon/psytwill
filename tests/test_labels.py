@@ -318,8 +318,11 @@ def test_release_write_emits_labels_beside_it(labelled_table, tmp_path):
             "--blocks", str(out / "V_rel.json"), "-o", str(rel_dir)]
     assert main(argv) == 0
     rel = json.loads((rel_dir / "demo_0.1.0.json").read_text())
-    assert rel["release_schema_version"] == "1.8"
-    assert rel["labels"] == {"table": "demo_0.1.0_labels.csv", "columns": "demo_0.1.0_labels.columns.json"}
+    assert rel["release_schema_version"] == "1.9"
+    assert {k: rel["labels"][k] for k in ("table", "columns")} == {
+        "table": "demo_0.1.0_labels.csv", "columns": "demo_0.1.0_labels.columns.json"}
+    # M18b.1: both files are pinned by sha256 (release schema 1.9)
+    assert len(rel["labels"]["table_sha256"]) == len(rel["labels"]["columns_sha256"]) == 64
     table = pd.read_csv(rel_dir / rel["labels"]["table"])
     assert set(table["block"]) == {"V"}
     cols = json.loads((rel_dir / rel["labels"]["columns"]).read_text())

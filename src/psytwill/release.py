@@ -54,6 +54,16 @@ holds (:mod:`psytwill.exclusions`); ``release write`` refuses one that does
 not, since a list of unknown kind cannot be applied correctly at projection.
 The release pins each declaration (its sidecar's sha256) and copies each
 artefact's ``row_accounting``; ``release verify`` closes the arithmetic.
+
+**Card, E3 and the remaining pins** (release schema 1.9). ``write_release``
+generates the release card and the E3 window-share table beside the release
+(:mod:`psytwill.card`, rule 8.3) and pins both. The release also pins each
+block's named views (``<fit>.views.json``, refused if they name another fit),
+the membership pass that set each block's members, the pass manifest the
+fit corpora were extracted under, the labels table and its dictionary
+(sha256, M18b.1), and what it supersedes (an earlier release or an erratum
+file); it records the tier status (e.g. C pending). :func:`load_release`
+refuses a release whose pinned file has changed.
 """
 
 from __future__ import annotations
@@ -97,7 +107,13 @@ from psytwill.relate import RelationFit, load_relation, sha256_file
 #: rows_by_reason (ids, for an id list)}}, every list declared (refused otherwise; checked by
 #: :func:`load_release`); `row_accounting` -- {"blocks": {name: record | null},
 #: "relations": {name: record | null}}, copied from the manifests (rule 3d.3).
-RELEASE_SCHEMA_VERSION = "1.8"
+#: 1.9: `views` {block: {path, sha256, revision, names} | null}; `membership`
+#: {block: {path, sha256, pass, members_after, matches_block}}; `pass_manifest`
+#: {path, sha256, name, frozen, n_cells} | null; `supersedes` [{path, sha256,
+#: kind}]; `tiers` {tier: status}; `labels` gains `table_sha256` and
+#: `columns_sha256`; `card` {file, sha256} and `e3` {file, sha256} (written by
+#: :func:`write_release`).
+RELEASE_SCHEMA_VERSION = "1.9"
 #: The `basis` of an attached member: met the pre-registered bar, or attached by decision.
 ATTACHED_BASES = ("bar", "decided")
 #: Block / relation manifest fields that name an exclusion file.
@@ -331,7 +347,10 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
                   absent: Sequence[tuple[Sequence[str], str]] = (), note: str | None = None,
                   model_prefix: str = "pspace", data_root: str | Path | None = None,
                   attached: Sequence[dict] = (), attached_root: str | Path | None = None,
-                  registry_usage: str | Path | None = None, parity: bool = True) -> dict:
+                  registry_usage: str | Path | None = None, parity: bool = True,
+                  views: dict[str, str | Path] | None = None, membership: Sequence[str | Path] = (),
+                  pass_manifest: str | Path | None = None, supersedes: Sequence[str | Path] = (),
+                  tiers: dict[str, str] | None = None) -> dict:
     """Check and pin a release (see the module docstring). ``parity=False`` skips
     reading the fit cells' sidecars and records ``parity: null`` (tests, dry runs)."""
     if not model_prefix.isidentifier() or model_prefix != model_prefix.lower():
@@ -409,6 +428,75 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
         out["parity"] = fit_record(out)
     else:
         out["parity"] = None
+    out["views"] = _pin_views(out["blocks"], views or {})
+    out["membership"] = _pin_membership(out["blocks"], membership)
+    out["pass_manifest"] = _pin_pass(pass_manifest)
+    out["supersedes"] = _pin_supersedes(supersedes)
+    out["tiers"] = dict(tiers or {})
+    return out
+
+
+def _pin_views(blocks: dict, given: dict) -> dict:
+    """Each block's named views: the given file, else ``<fit>.views.json`` beside the fit, else null."""
+    from psytwill.views import load_views, views_path_for
+
+    stray = set(given) - set(blocks)
+    if stray:
+        raise SpaceError(f"--views for block(s) {sorted(stray)} not in this release")
+    out = {}
+    for b, e in blocks.items():
+        p = Path(given[b]) if b in given else views_path_for(e["manifest"])
+        if not p.exists():
+            if b in given:
+                raise SpaceError(f"views file {p} for block {b} does not exist")
+            out[b] = None
+            continue
+        doc = load_views(p)
+        if doc.get("fit_manifest_sha256") != e["manifest_sha256"]:
+            raise SpaceError(f"{p.name} names views of fit {doc.get('fit_manifest')} (sha256 "
+                             f"{str(doc.get('fit_manifest_sha256'))[:12]}...), not block {b}'s pinned manifest "
+                             f"{Path(e['manifest']).name}; write the views on the released fit (`space view`)")
+        out[b] = {"path": str(p.resolve()), "sha256": sha256_file(p), "revision": doc.get("revision"),
+                  "names": sorted(doc.get("views") or {})}
+    return out
+
+
+def _pin_membership(blocks: dict, paths: Sequence[str | Path]) -> dict:
+    out = {}
+    for path in paths:
+        p = Path(path)
+        if not p.exists():
+            raise InputError(f"membership file {p} does not exist")
+        doc = json.loads(p.read_text())
+        b = doc.get("block")
+        if b not in blocks:
+            raise SpaceError(f"{p.name} is the membership pass of block {b!r}, which is not in this release")
+        if b in out:
+            raise SpaceError(f"two membership passes given for block {b}")
+        after = list(doc.get("members_after") or [])
+        out[b] = {"path": str(p.resolve()), "sha256": sha256_file(p), "pass": doc.get("pass"),
+                  "members_after": after, "matches_block": sorted(after) == sorted(blocks[b]["members"])}
+    return out
+
+
+def _pin_pass(path: str | Path | None) -> dict | None:
+    if path is None:
+        return None
+    from psytwill.passmanifest import load_pass
+
+    pm = load_pass(path)
+    return {"path": str(pm.path.resolve()), "sha256": pm.sha256, "name": pm.name,
+            "frozen": None if pm.frozen is None else pm.frozen.isoformat(), "n_cells": len(pm.cells)}
+
+
+def _pin_supersedes(paths: Sequence[str | Path]) -> list[dict]:
+    out = []
+    for path in paths:
+        p = Path(path)
+        if not p.exists():
+            raise InputError(f"superseded file {p} does not exist")
+        kind = "release" if p.suffix == ".json" else "erratum"
+        out.append({"path": str(p.resolve()), "sha256": sha256_file(p), "kind": kind})
     return out
 
 
@@ -432,7 +520,28 @@ def write_release(release: dict, out_dir: str | Path, *, stem: str | None = None
     release["labels"] = None
     if any(has_labels(m) for m in manifests):
         table, columns = write_labels(manifests, out / f"{stem}_labels.csv")
-        release["labels"] = {"table": table.name, "columns": columns.name}
+        release["labels"] = {"table": table.name, "columns": columns.name,
+                             "table_sha256": sha256_file(table), "columns_sha256": sha256_file(columns)}
+    if _schema_at_least(release.get("release_schema_version"), (1, 9)):
+        import csv
+
+        from psytwill.card import e3_rows, e3_summary, render_card
+
+        rows, unavailable = [], {}
+        for b, e in release.get("blocks", {}).items():
+            try:
+                rows += e3_rows(e["manifest"])
+            except (KeyError, ValueError, OSError) as exc:  # weights without a block map (a stand-in fit)
+                unavailable[b] = f"{type(exc).__name__}: {exc}"
+        e3_path = out / f"{stem}_e3.csv"
+        with open(e3_path, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=["block", "direction", "window", "share"])
+            w.writeheader()
+            w.writerows({**r, "share": f"{r['share']:.6g}"} for r in rows)
+        release["e3"] = {"file": e3_path.name, "sha256": sha256_file(e3_path), "unavailable": unavailable}
+        card_path = out / f"{stem}_card.md"
+        card_path.write_text(render_card(release, e3_summary(rows)))
+        release["card"] = {"file": card_path.name, "sha256": sha256_file(card_path)}
     path.write_text(json.dumps(release, indent=2))
     return path
 
@@ -479,6 +588,28 @@ def load_release(path: str | Path) -> Release:
             bad.append(f"exclusion list {f} is missing")
         elif sha256_file(f) != sha:
             bad.append(f"exclusion list {Path(f).name} has changed since the release")
+    pinned = []  # release schema >= 1.9: (what, path, sha256)
+    lab = meta.get("labels") or {}
+    for f in ("table", "columns"):
+        if lab.get(f"{f}_sha256"):
+            pinned.append((f"labels {f}", p.parent / lab[f], lab[f"{f}_sha256"]))
+    for f in ("card", "e3"):
+        if meta.get(f):
+            pinned.append((f, p.parent / meta[f]["file"], meta[f]["sha256"]))
+    for b, v in (meta.get("views") or {}).items():
+        if v:
+            pinned.append((f"views of {b}", Path(v["path"]), v["sha256"]))
+    for b, v in (meta.get("membership") or {}).items():
+        pinned.append((f"membership pass of {b}", Path(v["path"]), v["sha256"]))
+    if meta.get("pass_manifest"):
+        pinned.append(("pass manifest", Path(meta["pass_manifest"]["path"]), meta["pass_manifest"]["sha256"]))
+    for v in meta.get("supersedes") or []:
+        pinned.append((f"superseded {v['kind']}", Path(v["path"]), v["sha256"]))
+    for what, fp, sha in pinned:
+        if not fp.exists():
+            bad.append(f"{what}: {fp} is missing")
+        elif sha256_file(fp) != sha:
+            bad.append(f"{what}: {fp.name} has changed since the release")
     for f, d in (meta.get("exclusion_declarations") or {}).items():  # release schema >= 1.8
         side = Path(d["sidecar"])
         if not side.exists():
