@@ -41,6 +41,12 @@ its read history (the consumer's usage file under ``data_root``), the uses the
 pinned manifests show, and the conflict-matrix warnings
 (:mod:`psytwill.registry`). They are printed at write and at verify, and never
 refuse.
+
+**Parity** (release schema 1.7). The release records the parity key of every
+fit cell its blocks read (:mod:`psytwill.parity`): per block member and field,
+each value and how many cells carry it. ``release project`` compares a
+projection's cells against that record, and ``release verify`` recomputes both
+sides. Like the registry, parity warns and never refuses.
 """
 
 from __future__ import annotations
@@ -76,7 +82,11 @@ from psytwill.relate import RelationFit, load_relation, sha256_file
 #: corpus registry table the release was written under (code facts + the
 #: consumer's usage file), the (corpus, product, kind) uses its manifests show,
 #: and the warnings of :func:`psytwill.registry.registry_warnings`. Warn-only.
-RELEASE_SCHEMA_VERSION = "1.6"
+#: 1.7: `parity` -- {fields, n_fit_cells, box_checked, fit, warnings}: the parity key of every
+#: fit cell (`fit`: {block: {member: {field: {value: n_cells}}}}, values as
+#: canonical JSON text) and the fit side's own warnings (:mod:`psytwill.parity`).
+#: Warn-only.
+RELEASE_SCHEMA_VERSION = "1.7"
 #: The `basis` of an attached member: met the pre-registered bar, or attached by decision.
 ATTACHED_BASES = ("bar", "decided")
 #: Block / relation manifest fields that name an exclusion file.
@@ -289,7 +299,9 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
                   absent: Sequence[tuple[Sequence[str], str]] = (), note: str | None = None,
                   model_prefix: str = "pspace", data_root: str | Path | None = None,
                   attached: Sequence[dict] = (), attached_root: str | Path | None = None,
-                  registry_usage: str | Path | None = None) -> dict:
+                  registry_usage: str | Path | None = None, parity: bool = True) -> dict:
+    """Check and pin a release (see the module docstring). ``parity=False`` skips
+    reading the fit cells' sidecars and records ``parity: null`` (tests, dry runs)."""
     if not model_prefix.isidentifier() or model_prefix != model_prefix.lower():
         raise SpaceError(f"model prefix {model_prefix!r} must be a lower-case identifier (it names store models)")
     out: dict = {"release_schema_version": RELEASE_SCHEMA_VERSION, "name": name, "version": version,
@@ -356,6 +368,12 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
     out["registry"] = record_registry(
         block_metas, relation_metas, usage=registry_usage, data_root=data_root,
         relation_sides={n: (e["a"], e["b"]) for n, e in out["relations"].items()})
+    if parity:
+        from psytwill.parity import fit_record
+
+        out["parity"] = fit_record(out)
+    else:
+        out["parity"] = None
     return out
 
 

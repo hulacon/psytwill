@@ -2064,6 +2064,22 @@ def _run_release_write(args: argparse.Namespace) -> None:
     print(f"psytwill space release {rel['name']} {rel['version']}: blocks {b}; relations {r}; absent {a}; "
           f"attached {t}\n  {path}")
     _print_registry_warnings(rel["registry"]["warnings"])
+    _print_parity(rel.get("parity"), "fit side at write")
+
+
+def _print_parity(record: dict | None, what: str, warnings: list | None = None) -> None:
+    """Print parity warnings (rule 8.1: every one is printed; none refuses)."""
+    from psytwill.parity import describe
+
+    if record is None and warnings is None:
+        print(f"  parity ({what}): none recorded (release schema < 1.7, or written without it)")
+        return
+    ws = list(warnings if warnings is not None else record["warnings"])
+    n = f"{record['n_fit_cells']} fit cells; " if record and "n_fit_cells" in record else ""
+    kinds = ", ".join(f"{sum(w['kind'] == k for w in ws)} {k}" for k in ("undeclared", "differs"))
+    print(f"  parity ({what}): {n}{len(ws)} warning(s) ({kinds})")
+    for w in ws:
+        print(f"    WARN {describe(w)}")
 
 
 def _print_registry_warnings(warnings: list[str] | None) -> None:
@@ -2073,6 +2089,33 @@ def _print_registry_warnings(warnings: list[str] | None) -> None:
     print(f"  registry: {len(warnings)} warning(s)")
     for w in warnings:
         print(f"    WARN {w}")
+
+
+def _release_families(release, roots: list[str]) -> list[Path]:
+    """The ``release project`` family sidecars under ``roots`` that were written
+    from this release file (matched by its sha256; by name + version for a
+    family that predates the sha). A root is a sidecar, or a directory searched
+    two levels deep (``<store>/<set>/<family>.meta.json``)."""
+    from psytwill.relate import sha256_file
+
+    sha = sha256_file(release.path)
+    found = []
+    for r in roots:
+        r = Path(r)
+        cands = [r] if r.is_file() else sorted({*r.glob("*.meta.json"), *r.glob("*/*.meta.json")})
+        for c in cands:
+            try:
+                meta = json.loads(c.read_text())
+            except (OSError, ValueError):
+                continue
+            inp = meta.get("input") if isinstance(meta, dict) else None
+            if not isinstance(inp, dict) or inp.get("type") != "psytwill-space release projection":
+                continue
+            if inp.get("release_sha256") == sha or (inp.get("release_sha256") is None and
+                                                    inp.get("release_name") == release.meta["name"] and
+                                                    inp.get("release_version") == release.meta["version"]):
+                found.append(c)
+    return found
 
 
 def _run_release_verify(args: argparse.Namespace) -> None:
@@ -2088,6 +2131,43 @@ def _run_release_verify(args: argparse.Namespace) -> None:
     from psytwill.registry import release_warnings
 
     _print_registry_warnings(release_warnings(m))
+    if args.no_parity:
+        return
+    from psytwill import parity as par
+
+    recorded = m.get("parity")
+    now = par.side_summary(par.fit_tables(m))
+    fit_w = (par.within_warnings(now, "within_fit") + par.box_warnings(now, "fit")
+             + par.unread_warnings(now, "fit"))
+    if recorded:
+        fit_w += par.since_write(recorded["fit"], now["keys"])
+    else:
+        print("  parity: none recorded at write (release schema < 1.7); the fit side is read now")
+    _print_parity({"n_fit_cells": now["n_cells"]}, "fit side now", fit_w)
+    print(f"  parity box: {sum(now['box_checked'].values())} fit (cell, member) reads had a framing box to check")
+    families = _release_families(rel, args.families or [])
+    if args.families:
+        print(f"  parity: {len(families)} family(ies) under {', '.join(args.families)} written from this release")
+    allw = list(fit_w)
+    for fam in families:
+        fm = json.loads(fam.read_text())
+        label = f"{fam.parent.name}/{fam.name.removesuffix('.meta.json')}"
+        ws, n, nbox = par.projection_warnings(now["keys"], par.family_tables(fm, m), label=label)
+        for w in ws:
+            w["family"] = str(fam)
+        _print_parity(None, f"projection {label}, {n} cells, {nbox} box checks", ws)
+        allw += ws
+    if args.parity_table:
+        import pandas as pd
+
+        rows = par.warnings_table(allw)
+        for r, w in zip(rows, allw):
+            r["family"] = w.get("family", "")
+        out = Path(args.parity_table)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows, columns=["kind", "scope", "block", "member", "field", "side", "family", "fit",
+                                    "projection", "now", "n_cells", "where", "detail"]).to_csv(out, index=False)
+        print(f"  parity table: {out} ({len(rows)} warning(s))")
 
 
 def _run_release_project(args: argparse.Namespace) -> None:
@@ -2147,8 +2227,18 @@ def _run_release_project(args: argparse.Namespace) -> None:
         res.uncovered = uncovered(registry, id_map)
         results.append(res)
         del spaces
+    from psytwill import parity as par
+
+    recorded = rel.meta.get("parity")
+    fit_keys = recorded["fit"] if recorded else par.side_summary(par.fit_tables(rel.meta))["keys"]
+    pw, pn, pbox = par.projection_warnings(fit_keys, [(r.grain.block, t, [m for m in rel.meta["blocks"][r.grain.block]
+                                                                   ["members"] if m not in r.grain.skip_members])
+                                                for r in results for t in r.grain.features])
     side = write_family(rel, results, args.output, set_name=args.set, registry=reg, id_join=args.registry_join,
-                        id_pattern=args.id_pattern, runtime_sec=round(time.time() - t0, 1))
+                        id_pattern=args.id_pattern, runtime_sec=round(time.time() - t0, 1),
+                        parity={"fields": list(par.PARITY_FIELDS), "n_cells": pn, "box_checked": pbox,
+                                "fit_keys": "release" if recorded else "read at projection (release schema < 1.7)",
+                                "warnings": pw})
     meta = json.loads(side.read_text())
     print(f"psytwill space release project [{rel.label} -> {args.set}]")
     for table, out in meta["output"].items():
@@ -2167,6 +2257,7 @@ def _run_release_project(args: argparse.Namespace) -> None:
                   + (" ..." if len(gr["registry_uncovered"]) > 5 else ""))
     if meta["input"]["archived_previous"]:
         print(f"  previous release's family moved to {meta['input']['archived_previous']}")
+    _print_parity(None, f"projection, {pn} cells, {pbox} box checks", pw)
     print(f"  {side}")
 
 
@@ -2955,8 +3046,14 @@ def build_parser() -> argparse.ArgumentParser:
                           "transcript); they are listed in the sidecar instead of refused")
     rpj.add_argument("-o", "--output", required=True, help="family stem, e.g. <store>/shared1000/psytwill_space")
     rpj.set_defaults(func=_run_release_project)
-    rv = rlsub.add_parser("verify", help="check every file a release pins is unchanged")
+    rv = rlsub.add_parser("verify", help="check every file a release pins is unchanged; recompute parity")
     rv.add_argument("release", help="release .json")
+    rv.add_argument("--families", nargs="+", metavar="PATH",
+                    help="`release project` family sidecars, or store directories searched two levels deep; "
+                         "each family written from this release is checked for parity against the fit side")
+    rv.add_argument("--parity-table", metavar="CSV", help="write every parity warning as a CSV")
+    rv.add_argument("--no-parity", action="store_true",
+                    help="check the pins only; skip reading the fit cells' sidecars")
     rv.set_defaults(func=_run_release_verify)
 
     from psytwill.bench.cli import register as _register_bench

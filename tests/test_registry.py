@@ -257,7 +257,7 @@ def test_release_records_the_registry_and_requires_usage_under_its_data_root(tmp
     write_usage(root, '[corpus.nsd]\nconsumer_overlap = [{grain = "none"}]\n')
     rel = build_release(name="sp", version="0.3.0", blocks=[m], data_root=root)
     reg = rel["registry"]
-    assert rel["release_schema_version"] == "1.6"
+    assert rel["release_schema_version"] == "1.7"
     assert reg["usage_file"] == str((root / "registry" / "usage.toml").resolve()) and len(reg["usage_sha256"]) == 64
     assert reg["uses"] == [{"corpus": "nsd", "product": "V", "kind": "fit"}]
     assert set(reg["corpora"]) == set(CORPORA)

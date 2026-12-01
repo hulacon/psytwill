@@ -143,6 +143,14 @@ def test_sidecar_pins_the_release_and_records_the_guards(space, family):
     assert {t: e["leak_guard"]["side"] for t, e in vl["tables"].items()} == {"base": "a", "chunks": "b"}
     assert set(vl["tables"]["chunks"]["leak_guard"]["scores"]) == {"a", "b"}
     assert v["nulls"]["pspace_v_000"]["means"] == "undefined"
+    # parity (rule 8.1) is recorded, warn-only: these stand-in tables have no sidecars,
+    # so every member read is an `undeclared` warning and the family is still written
+    from psytwill.parity import PARITY_FIELDS
+
+    par = meta["input"]["parity"]
+    assert par["fields"] == list(PARITY_FIELDS) and par["fit_keys"] == "release"
+    assert par["warnings"] and {w["kind"] for w in par["warnings"]} == {"undeclared"}
+    assert {w["scope"] for w in par["warnings"]} == {"unread_projection"}
     assert meta["input"]["grains"]["chunks"]["key_map"]["sha256"]
 
 

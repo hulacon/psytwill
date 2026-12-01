@@ -3,6 +3,54 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.84.0 — 2026-11-30
+
+Minor: fit <-> projection parity (`psytwill.parity`), release schema 1.7.
+
+### Added
+- **`psytwill.parity`.** Each block member has a parity key, read from its
+  producer cells' sidecar fields (never from text):
+  - checkpoint and preprocessing;
+  - the speech gate, with its minimum and window;
+  - `window_sec`, plus the Contract B 1.4 window labels (`window_sec`,
+    `window_align`);
+  - framing `stage0` and `stage0_version`;
+  - the layout: `packed` when the cell's features table records segments,
+    else `per_recording`.
+
+  The producer version and the framing table's sha256 are recorded, not
+  compared. Parity warns and never refuses. There are two warning kinds:
+  `undeclared` (a field is missing on one side) and `differs` (both sides
+  declare it, with different values).
+- **The framing box is checked per cell, not across sides.** A video cell's
+  recorded box (crop, stored size, pixel aspect) is compared with its own
+  framing table's row for that file. The two sides frame different files.
+  Only cells that read frames are checked (viz2psy, or a sidecar with
+  `input.framing`). An audio producer reading a film's sound track has no
+  box. `verify` and `release project` print how many cells were checked.
+- **Members resolve through the declared split map** (`faces_extent` →
+  `faces`), never a name prefix. A table without `speech_rate` does not feed
+  it its `speech` cells. A member that no cell feeds is an `undeclared`
+  warning; it does not drop silently out of the report.
+- **Release schema 1.7: `parity`.** `release write` records the parity key
+  of every fit cell (per block, member, field: each value and its cell count)
+  and the fit side's own warnings: values mixed within a member, boxes, and
+  sidecars it could not read. It prints them. `build_release(parity=False)`
+  skips the sidecar reads.
+- **`release project` compares its input cells with the release's record**
+  and writes the warnings to the family sidecar (`input.parity`). It prints
+  them as well. A release older than 1.7 has no record, so the fit side is
+  read at projection.
+- **`release verify` recomputes both sides.**
+  - It reads the fit cells again. Any field that changed since the write is a
+    `since_write` warning.
+  - With `--families PATH...` it checks every `release project` family
+    written from this release file. Families are matched by the release's
+    sha256, or by name and version for a family that predates the sha. A
+    PATH is a sidecar, or a store directory searched two levels deep.
+  - `--parity-table CSV` writes every warning. `--no-parity` checks the pins
+    only.
+
 ## 0.83.0 — 2026-11-30
 
 Minor: an efficiency pass over the whole package. Each change was checked
