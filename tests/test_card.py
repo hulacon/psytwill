@@ -93,7 +93,8 @@ def test_release_card_and_pins(fitted, tmp_path, capsys):
     card = (out / rel["card"]["file"]).read_text()
     for part in ("# sp 0.3.0 — release card", "Tiers: C pending, B read", "### V", "Placement (rule 5.4)",
                  "E3, window share", "| untimed | 1.000 |", "## Exclusions and row arithmetic", "| block V | 150 |",
-                 "**not frozen**", "`sp_0.2.1_ERRATUM.txt` (erratum", "named views: `V_t.views.json` revision 1"):
+                 "**not frozen**", "member windows: untimed (block keyed without time)",
+                 "attached (given): none; attached by the walk: none", "`sp_0.2.1_ERRATUM.txt` (erratum", "named views: `V_t.views.json` revision 1"):
         assert part in card, part
     import pandas as pd
 
@@ -130,3 +131,21 @@ def test_pins_are_checked_at_write(fitted, tmp_path):
     mb2.write_text(json.dumps({"block": "Q", "members_after": []}))
     with pytest.raises(SpaceError, match="not in this release"):
         build_release(name="sp", version="0.3.0", blocks=[m], membership=[mb2], parity=False)
+
+
+def test_placed_share_counts_rows_in_no_declared_class():
+    from psytwill.card import _placement_lines
+
+    m = {"placement": {"rule": "5.4", "cond_max": 2.3, "battery_version": "0.5", "classes": [
+        {"name": "ungated", "gates": [], "absent": ["g"], "k_prime_exists": 8, "k_prime_stable": 6,
+         "cond_at_k_prime_stable": 1.5},
+        {"name": "complete", "gates": ["gate"], "absent": [], "k_prime_exists": 0, "k_prime_stable": 0,
+         "cond_at_k_prime_stable": None}],
+        "census": {"classes": {"ungated": {"n_rows": 90, "per_corpus": {"c1": 90}, "share": .9},
+                               "complete": {"n_rows": 5, "per_corpus": {"c1": 5}, "share": .05}},
+                   "undeclared": [{"absent": ["x"], "n_rows": 3, "per_corpus": {"c1": 3}, "k_prime_stable": 4},
+                                  {"absent": ["y"], "n_rows": 2, "per_corpus": {"c1": 2}, "k_prime_stable": 0}],
+                   "n_rows_undeclared": 5}}}
+    row = [l for l in _placement_lines(m) if l.startswith("| c1 ")][0]
+    # placed: 90 (ungated) + 3 (undeclared pattern with k' > 0) of 100; 5 rows in no declared class
+    assert row == "| c1 | 93 | 100 | 0.930 **< .95** | 5 |"

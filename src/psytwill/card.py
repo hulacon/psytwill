@@ -126,18 +126,27 @@ def _placement_lines(manifest: dict) -> list[str]:
                      f"| {c.get('k_prime_exists')} | {c.get('k_prime_stable')} | {_f(c.get('cond_at_k_prime_stable'))} "
                      f"| {cs.get('n_rows', '—')} | {_f(cs.get('share'))} |")
     placed = {c["name"]: bool(c.get("k_prime_stable")) for c in p.get("classes") or []}
-    per_corpus: dict = defaultdict(lambda: [0, 0])
+    per_corpus: dict = defaultdict(lambda: [0, 0, 0])  # placed, rows, rows in no declared class
     for name, cs in census.items():
         for corpus, n in (cs.get("per_corpus") or {}).items():
             n = n.get("n_rows", n) if isinstance(n, dict) else n
             per_corpus[corpus][1] += int(n)
             if placed.get(name):
                 per_corpus[corpus][0] += int(n)
+    # rows in no declared class (rule 5.4 (d)) count too: placed at their own pattern's stable k'
+    for pat in (p.get("census") or {}).get("undeclared") or []:
+        for corpus, n in (pat.get("per_corpus") or {}).items():
+            per_corpus[corpus][1] += int(n)
+            per_corpus[corpus][2] += int(n)
+            if pat.get("k_prime_stable"):
+                per_corpus[corpus][0] += int(n)
     if per_corpus:
-        lines += ["", "Placed share per corpus (rows whose class places at its stable k′; rule: ≥ 95 %):", "",
-                  "| corpus | placed | rows | share |", "|---|---|---|---|"]
-        for corpus, (ok, n) in sorted(per_corpus.items()):
-            lines.append(f"| {corpus} | {ok} | {n} | {_f(ok / n if n else None)}{'' if not n or ok / n >= .95 else ' **< .95**'} |")
+        lines += ["", "Placed share per corpus (rows placed at their class's stable k′, or their own pattern's "
+                  "for rows in no declared class; rule: ≥ 95 %):", "",
+                  "| corpus | placed | rows | share | in no declared class |", "|---|---|---|---|---|"]
+        for corpus, (ok, n, und) in sorted(per_corpus.items()):
+            lines.append(f"| {corpus} | {ok} | {n} | {_f(ok / n if n else None)}"
+                         f"{'' if not n or ok / n >= .95 else ' **< .95**'} | {und} |")
     und = (p.get("census") or {}).get("n_rows_undeclared")
     if und:
         lines.append(f"\nRows in no declared class: {und}.")
@@ -181,9 +190,11 @@ def render_card(rel: dict, e3: dict | None) -> str:
               f"- member scaling `{m.get('member_scaling')}`; block covariance `{m.get('block_cov')}`; "
               f"corpus weights {json.dumps(m.get('corpus_weights')) if m.get('corpus_weights') else 'none'}; "
               f"{m.get('n_splits')} folds{', grouped' if m.get('grouped') else ''}",
-              f"- attached by the walk: {', '.join(a if isinstance(a, str) else str(a.get('member', a)) for a in m.get('auto_attached') or []) or 'none'}",
-              f"- member windows: " + (", ".join(f"{k} {_window_text(v)}" for k, v in (e.get("member_windows") or {}).items())
-                                       or "not recorded"),
+              f"- attached (given): {', '.join(m.get('attached_given') or []) or 'none'}; attached by the walk: "
+              f"{', '.join(a if isinstance(a, str) else str(a.get('member', a)) for a in m.get('auto_attached') or []) or 'none'}",
+              "- member windows: " + ("untimed (block keyed without time)" if "time" not in str(m.get("key") or "").split(",")
+                                      else ", ".join(f"{k} {_window_text(v)}" for k, v in (e.get("member_windows") or {}).items())
+                                      or "not recorded"),
               f"- declarations: " + ("; ".join(m.get("declarations") or []) or "none")]
         views = (rel.get("views") or {}).get(b)
         L.append(f"- named views: " + (f"`{Path(views['path']).name}` revision {views['revision']} "
