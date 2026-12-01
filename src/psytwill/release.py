@@ -537,7 +537,7 @@ def write_release(release: dict, out_dir: str | Path, *, stem: str | None = None
         with open(e3_path, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=["block", "direction", "window", "share"])
             w.writeheader()
-            w.writerows({**r, "share": f"{r['share']:.6g}"} for r in rows)
+            w.writerows({**r, "share": repr(float(r["share"]))} for r in rows)  # full precision: shares sum to 1
         release["e3"] = {"file": e3_path.name, "sha256": sha256_file(e3_path), "unavailable": unavailable}
         card_path = out / f"{stem}_card.md"
         card_path.write_text(render_card(release, e3_summary(rows)))

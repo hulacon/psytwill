@@ -95,7 +95,11 @@ def test_release_card_and_pins(fitted, tmp_path, capsys):
                  "E3, window share", "| untimed | 1.000 |", "## Exclusions and row arithmetic", "| block V | 150 |",
                  "**not frozen**", "`sp_0.2.1_ERRATUM.txt` (erratum", "named views: `V_t.views.json` revision 1"):
         assert part in card, part
-    assert (out / rel["e3"]["file"]).read_text().startswith("block,direction,window,share")
+    import pandas as pd
+
+    e3 = pd.read_csv(out / rel["e3"]["file"])
+    assert list(e3.columns) == ["block", "direction", "window", "share"]
+    assert (e3.groupby(["block", "direction"]).share.sum() - 1).abs().max() < 1e-12  # written at full precision
     load_release(out / "sp_0.3.0.json")
     # every pinned file is checked on load
     for f in (out / rel["card"]["file"], views_path_for(m), mb, pm, old):
