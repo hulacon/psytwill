@@ -166,14 +166,18 @@ def box_differences(record: dict, row: dict) -> list[str]:
 def box_check(sidecar: dict) -> tuple[str, str] | None:
     """Check a video cell's recorded box(es) against its own framing table.
 
-    ``None`` when there is nothing to check (not a video cell, or a still) or
-    every box matches its row; else ``(kind, why)`` with kind ``undeclared``
+    ``None`` when there is nothing to check or every box matches its row.
+    Nothing to check: a still, an input that is not video, or a cell that does
+    not read frames (an audio or text producer reading a video file's sound
+    track: no framing record, and not viz2psy). else ``(kind, why)`` with kind ``undeclared``
     (no stage 0, no table on disk, a file missing from it, a row that records
     an error) or ``differs``.
     """
     inp = sidecar.get("input") if isinstance(sidecar.get("input"), dict) else {}
     fr = inp.get("framing") if isinstance(inp.get("framing"), dict) else {}
     if inp.get("type") not in VIDEO_INPUT_TYPES or fr.get("frame_source") == STILL_FRAME_SOURCE:
+        return None
+    if not fr and sidecar.get("extractor") != "viz2psy":
         return None
     if "stage0" not in fr:
         return ("undeclared", "no stage 0 recorded")
@@ -198,6 +202,14 @@ def box_check(sidecar: dict) -> tuple[str, str] | None:
         if diff:
             return ("differs", f"{Path(p).name}: " + "; ".join(diff))
     return None
+
+
+def reads_frames(sidecar: dict) -> bool:
+    """A video cell whose producer reads its frames (so it has a box to check)."""
+    inp = sidecar.get("input") if isinstance(sidecar.get("input"), dict) else {}
+    fr = inp.get("framing") if isinstance(inp.get("framing"), dict) else {}
+    return (inp.get("type") in VIDEO_INPUT_TYPES and fr.get("frame_source") != STILL_FRAME_SOURCE
+            and (bool(fr) or sidecar.get("extractor") == "viz2psy"))
 
 
 def table_layout(table: str | Path) -> str:
@@ -253,6 +265,7 @@ def side_summary(tables: Sequence[tuple[str, str | Path, Sequence[str]]], *, lab
     where: dict = defaultdict(set)
     box: Counter = Counter()
     box_example: dict = {}
+    box_checked: Counter = Counter()
     for block, table, sc, model, fed, layout, csv_path in jobs:
         meta = None if sc is None else _read_json(sc)
         if not isinstance(meta, dict) or "_error" in meta or not isinstance((meta.get("models") or {}).get(model), dict):
@@ -269,6 +282,9 @@ def side_summary(tables: Sequence[tuple[str, str | Path, Sequence[str]]], *, lab
                 keys[block][m][f][v] += 1
                 if len(where[(block, m, f, v)]) < 3:
                     where[(block, m, f, v)].add(name)
+        if reads_frames(meta):
+            for m in fed:
+                box_checked[(block, m)] += 1
         bc = box_check(meta)
         if bc is not None:
             for m in fed:
@@ -284,6 +300,7 @@ def side_summary(tables: Sequence[tuple[str, str | Path, Sequence[str]]], *, lab
         "box": [{"block": b, "member": m, "kind": kind, "n_cells": n, "example": box_example[(b, m, kind)]}
                 for (b, m, kind), n in sorted(box.items())],
         "unread": [{"block": b, "member": m, "why": w, "n_cells": n} for (b, m, w), n in sorted(unread.items())],
+        "box_checked": {f"{b}.{m}": n for (b, m), n in sorted(box_checked.items())},
         "n_cells": len(jobs),
     }
 
@@ -374,17 +391,18 @@ def fit_record(release_meta: dict) -> dict:
     """What ``release write`` records: the fit side's keys and its own warnings."""
     s = side_summary(fit_tables(release_meta))
     warnings = within_warnings(s, "within_fit") + box_warnings(s, "fit") + unread_warnings(s, "fit")
-    return {"fields": list(PARITY_FIELDS), "n_fit_cells": s["n_cells"], "fit": s["keys"],
-            "warnings": warnings}
+    return {"fields": list(PARITY_FIELDS), "n_fit_cells": s["n_cells"], "box_checked": s["box_checked"],
+            "fit": s["keys"], "warnings": warnings}
 
 
 def projection_warnings(fit_keys: dict, tables: Sequence[tuple[str, str, Sequence[str]]],
-                        *, label: str = "") -> tuple[list[dict], int]:
-    """Warnings for one projection's inputs against the fit keys; and its cell count."""
+                        *, label: str = "") -> tuple[list[dict], int, int]:
+    """Warnings for one projection's inputs against the fit keys; its cell count; and
+    how many (cell, member) reads had a framing box to check."""
     s = side_summary(tables, label=label)
     w = (compare(fit_keys, s) + within_warnings(s, "within_projection") + box_warnings(s, "projection")
          + unread_warnings(s, "projection"))
-    return w, s["n_cells"]
+    return w, s["n_cells"], sum(s["box_checked"].values())
 
 
 def since_write(recorded: dict, now: dict) -> list[dict]:

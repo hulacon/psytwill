@@ -2144,6 +2144,7 @@ def _run_release_verify(args: argparse.Namespace) -> None:
     else:
         print("  parity: none recorded at write (release schema < 1.7); the fit side is read now")
     _print_parity({"n_fit_cells": now["n_cells"]}, "fit side now", fit_w)
+    print(f"  parity box: {sum(now['box_checked'].values())} fit (cell, member) reads had a framing box to check")
     families = _release_families(rel, args.families or [])
     if args.families:
         print(f"  parity: {len(families)} family(ies) under {', '.join(args.families)} written from this release")
@@ -2151,10 +2152,10 @@ def _run_release_verify(args: argparse.Namespace) -> None:
     for fam in families:
         fm = json.loads(fam.read_text())
         label = f"{fam.parent.name}/{fam.name.removesuffix('.meta.json')}"
-        ws, n = par.projection_warnings(now["keys"], par.family_tables(fm, m), label=label)
+        ws, n, nbox = par.projection_warnings(now["keys"], par.family_tables(fm, m), label=label)
         for w in ws:
             w["family"] = str(fam)
-        _print_parity(None, f"projection {label}, {n} cells", ws)
+        _print_parity(None, f"projection {label}, {n} cells, {nbox} box checks", ws)
         allw += ws
     if args.parity_table:
         import pandas as pd
@@ -2230,12 +2231,12 @@ def _run_release_project(args: argparse.Namespace) -> None:
 
     recorded = rel.meta.get("parity")
     fit_keys = recorded["fit"] if recorded else par.side_summary(par.fit_tables(rel.meta))["keys"]
-    pw, pn = par.projection_warnings(fit_keys, [(r.grain.block, t, [m for m in rel.meta["blocks"][r.grain.block]
+    pw, pn, pbox = par.projection_warnings(fit_keys, [(r.grain.block, t, [m for m in rel.meta["blocks"][r.grain.block]
                                                                    ["members"] if m not in r.grain.skip_members])
                                                 for r in results for t in r.grain.features])
     side = write_family(rel, results, args.output, set_name=args.set, registry=reg, id_join=args.registry_join,
                         id_pattern=args.id_pattern, runtime_sec=round(time.time() - t0, 1),
-                        parity={"fields": list(par.PARITY_FIELDS), "n_cells": pn,
+                        parity={"fields": list(par.PARITY_FIELDS), "n_cells": pn, "box_checked": pbox,
                                 "fit_keys": "release" if recorded else "read at projection (release schema < 1.7)",
                                 "warnings": pw})
     meta = json.loads(side.read_text())
@@ -2256,7 +2257,7 @@ def _run_release_project(args: argparse.Namespace) -> None:
                   + (" ..." if len(gr["registry_uncovered"]) > 5 else ""))
     if meta["input"]["archived_previous"]:
         print(f"  previous release's family moved to {meta['input']['archived_previous']}")
-    _print_parity(None, f"projection, {pn} cells", pw)
+    _print_parity(None, f"projection, {pn} cells, {pbox} box checks", pw)
     print(f"  {side}")
 
 

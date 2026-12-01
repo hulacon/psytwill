@@ -168,12 +168,16 @@ def test_box_is_checked_against_its_own_table(tmp_path):
     # a still and a non-video cell have no box to check; a video without stage 0 is undeclared
     assert par.box_check({"input": {"type": "image", "framing": {"frame_source": "still image"}}}) is None
     assert par.box_check({"input": {"type": "audio"}}) is None
-    assert par.box_check({"input": {"type": "video", "path": str(v)}}) == ("undeclared", "no stage 0 recorded")
+    # an audio producer reading a film's sound track has no box; a viz2psy video cell without stage 0 does
+    assert par.box_check({"extractor": "aud2psy", "input": {"type": "video", "path": str(v)}}) is None
+    assert par.box_check({"extractor": "viz2psy", "input": {"type": "video", "path": str(v)}}) == (
+        "undeclared", "no stage 0 recorded")
     # in a side summary, a bad box is a `box` warning for every member the cell feeds
     csv = _cell(tmp_path / "cell", "dinov2", input_=_video_input(v, table, crop=(0, 0, 0, 0)))
     s = par.side_summary([("V", _table(tmp_path / "t.parquet", [(csv, "dinov2")]), ["dinov2"])])
     bw = par.box_warnings(s, "fit")
     assert [(w["kind"], w["member"], w["n_cells"]) for w in bw] == [("differs", "dinov2", 1)]
+    assert s["box_checked"] == {"V.dinov2": 1}
 
 
 def test_video_set_boxes(tmp_path):

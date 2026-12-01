@@ -82,7 +82,7 @@ from psytwill.relate import RelationFit, load_relation, sha256_file
 #: corpus registry table the release was written under (code facts + the
 #: consumer's usage file), the (corpus, product, kind) uses its manifests show,
 #: and the warnings of :func:`psytwill.registry.registry_warnings`. Warn-only.
-#: 1.7: `parity` -- {fields, n_fit_cells, fit, warnings}: the parity key of every
+#: 1.7: `parity` -- {fields, n_fit_cells, box_checked, fit, warnings}: the parity key of every
 #: fit cell (`fit`: {block: {member: {field: {value: n_cells}}}}, values as
 #: canonical JSON text) and the fit side's own warnings (:mod:`psytwill.parity`).
 #: Warn-only.
