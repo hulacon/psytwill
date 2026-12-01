@@ -61,9 +61,14 @@ def _manifest(tmp: Path, block: str, members: list[str], inputs: list[Path]) -> 
 
 
 def test_member_model_and_cell_sidecar_rules(tmp_path):
-    assert par.member_model("faces_extent", ["faces", "faces_ext"]) == "faces"
-    assert par.member_model("clap", ["clap"]) == "clap"
-    assert par.member_model("pitch", ["clap"]) is None
+    assert par.member_model("faces_extent") == "faces" and par.member_model("clap") == "clap"
+    # never a prefix guess: a table without speech_rate does not feed it its `speech` cells
+    t = _table(tmp_path / "t.parquet", [(_cell(tmp_path / "s", "speech"), "speech")])
+    assert par.table_cells(t, ["speech_rate"]) == []
+    assert [c[2] for c in par.table_cells(t, ["speech", "speech_rate"])] == [("speech",)]
+    s = par.side_summary([("A", t, ["speech", "speech_rate"])])
+    assert [(u["member"], u["why"]) for u in s["unread"]] == [
+        ("speech_rate", "no cell in these tables records its model 'speech_rate'")]
     # family rule: <base>.meta.json beside <base>_<table>.csv
     csv = _cell(tmp_path / "u1", "clap")
     assert par.cell_sidecar(csv, "clap") == tmp_path / "u1" / "clap.meta.json"

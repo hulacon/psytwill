@@ -64,14 +64,15 @@ def _canon(v: Any) -> str:
     return json.dumps(v, sort_keys=True)
 
 
-def member_model(member: str, models: Iterable[str]) -> str | None:
-    """The producer model a block member comes from: itself, or the longest model
-    whose name prefixes it (a split member: ``faces_extent`` -> ``faces``)."""
-    models = list(models)
-    if member in models:
-        return member
-    hits = [m for m in models if member.startswith(m + "_")]
-    return max(hits, key=len) if hits else None
+def member_model(member: str) -> str:
+    """The producer model a block member is read from: itself, or the model a
+    declared split member is cut from (``faces_extent`` -> ``faces``,
+    :data:`psytwill.space.MEMBER_SPLITS`). Never a name-prefix guess: a member
+    a table does not carry (``speech_rate``) is not read from a model whose name
+    prefixes it (``speech``)."""
+    from psytwill.space import member_source
+
+    return member_source(member)[0]
 
 
 def cell_sidecar(csv_path: str | Path, model: str) -> Path | None:
@@ -213,11 +214,11 @@ def table_cells(table: str | Path, members: Sequence[str]) -> list[tuple[Path | 
     if not isinstance(meta, dict) or "_error" in meta:
         raise FileNotFoundError(f"{table}: its sidecar {Path(table).with_suffix('.meta.json')} cannot be read "
                                 "(the cells it aggregates are named there)")
-    models = list(meta.get("models") or [])
+    source = {m: member_model(m) for m in members}
     out = []
     for e in meta.get("inputs") or []:
         for model in e.get("models") or {}:
-            fed = tuple(m for m in members if member_model(m, models + [model]) == model)
+            fed = tuple(m for m in members if source[m] == model)
             if fed:
                 out.append((cell_sidecar(e["path"], model), model, fed, e["path"]))
     return out
@@ -273,6 +274,10 @@ def side_summary(tables: Sequence[tuple[str, str | Path, Sequence[str]]], *, lab
             for m in fed:
                 box[(block, m, bc[0])] += 1
                 box_example.setdefault((block, m, bc[0]), f"{Path(csv_path).parent.name}: {bc[1]}")
+    asked = {(b, m) for b, _, ms in tables for m in ms}
+    for b, m in sorted(asked):
+        if m not in keys.get(b, {}) and not any(k[0] == b and k[1] == m for k in unread):
+            unread[(b, m, f"no cell in these tables records its model {member_model(m)!r}")] += 1
     return {
         "keys": {b: {m: {f: dict(c) for f, c in fs.items()} for m, fs in ms.items()} for b, ms in keys.items()},
         "where": {k: sorted(v) for k, v in where.items()},
