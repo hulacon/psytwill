@@ -1950,8 +1950,8 @@ def main() -> int:
     def filters(p: argparse.ArgumentParser) -> None:
         p.add_argument("--corpus", choices=sorted(CORPORA))
         p.add_argument("--source")
-        p.add_argument("--model", choices=sorted(BATTERY))
-        p.add_argument("--skip-model", action="append", choices=sorted(BATTERY), metavar="MODEL",
+        p.add_argument("--model", choices=sorted({*BATTERY, *BACKBONES}))
+        p.add_argument("--skip-model", action="append", choices=sorted({*BATTERY, *BACKBONES}), metavar="MODEL",
                        help="leave this model to another job (repeatable; e.g. the CPU-only "
                             "psychoacoustic cells run on the compute partition)")
         p.add_argument("--unit")

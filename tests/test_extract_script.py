@@ -1187,3 +1187,13 @@ def test_backbones_are_not_aggregated(tmp_path, monkeypatch):
         (unit.out_dir / f"{m}.csv").write_text(f"stimulus_id,{m}_0\na,1\n")
     _, _, units_of = extract.aggregate_groups(_attached_args(with_attached=True))
     assert set(units_of[("c", "image", "main")]) == {"clip", "aesthetics", "context_affect"}
+
+
+def test_the_cli_takes_a_backbone_as_a_model(tmp_path, monkeypatch, capsys):
+    src, _ = _head_unit(tmp_path)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "is_done", lambda *a: False)
+    for flag in ("--model", "--skip-model"):
+        monkeypatch.setattr(sys, "argv", ["extract.py", "--durable-root", str(tmp_path), "plan", flag, "vitl14"])
+        assert extract.main() == 0
+    assert "c/image" in capsys.readouterr().out
