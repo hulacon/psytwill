@@ -19,12 +19,24 @@ CSV-only rule binds extractors, not this aggregate surface) or ``.csv``.
 A CSV writes its key columns at full round-trip precision, so keys read
 back exactly, and ``value`` at ``%.6g``. A ``<stem>.meta.json`` sidecar is
 always written alongside.
+
+**A release's store table is archived, not overwritten.** psytwill's own
+release families name their release in every model's checkpoint
+(``<release>@<version>:...``). When ``output`` already exists and was built
+from another release, its table and sidecar are first *copied* to
+``<dir>/_archive/<release>_<version>/`` (``-`` as ``_``), listed in that
+directory's ``SHA256SUMS`` and checked against it; then the new table
+replaces the live one. Rebuilding from the same release, and every
+extractor group, archives nothing (psytwill-space 0.3.0 rule 8.4).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import shutil
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -745,6 +757,91 @@ def _csv_keys_exact(table: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+#: a psytwill release family's model checkpoint: ``<release name>@<version>:<what>``
+_RELEASE_CHECKPOINT = re.compile(r"^(?P<name>[A-Za-z0-9._-]+)@(?P<version>[A-Za-z0-9._+-]+):")
+
+
+def _releases(models: Any) -> set[tuple[str, str]]:
+    out = set()
+    for e in (models or {}).values():
+        m = _RELEASE_CHECKPOINT.match(str((e or {}).get("checkpoint") or "")) if isinstance(e, dict) else None
+        if m:
+            out.add((m["name"], m["version"]))
+    return out
+
+
+def _input_releases(inputs: list) -> set[tuple[str, str]]:
+    """The releases psytwill release families among ``inputs`` were projected from."""
+    out = set()
+    for path in inputs:
+        side = find_sidecar(path)
+        if side is not None:
+            meta = json.loads(Path(side).read_text())
+            if meta.get("extractor") == "psytwill":
+                out |= _releases(meta.get("models"))
+    return out
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 22), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def archive_previous_release(output: str | Path, new: set[tuple[str, str]]) -> dict | None:
+    """Copy a store table built from another release aside before it is replaced.
+
+    ``new`` is the set of (release, version) the replacement is built from.
+    Nothing happens when ``output`` or its sidecar is absent, when the
+    existing table names no release (an extractor group), or when it names
+    exactly ``new``. A table built from several releases is refused (no one
+    archive directory names it). The copy is checked against ``SHA256SUMS``;
+    a file of the same name already archived with other bytes is refused.
+    """
+    output = Path(output)
+    meta_path = output.with_suffix(".meta.json")
+    if not (output.exists() and meta_path.exists()):
+        return None
+    old = json.loads(meta_path.read_text())
+    held = set()
+    for e in old.get("inputs") or []:
+        if e.get("extractor") == "psytwill":
+            held |= _releases(e.get("models"))
+    if not held or held == new:
+        return None
+    if len(held) > 1:
+        names = ", ".join(f"{n}@{v}" for n, v in sorted(held))
+        raise SpaceError(f"{output} was built from several releases ({names}); archive it by hand before "
+                         "rebuilding it")
+    (name, version), = held
+    dest = output.parent / "_archive" / f"{name.replace('-', '_')}_{version}"
+    files = [output, meta_path]
+    shas = {f.name: _sha256(f) for f in files}
+    for f in files:
+        there = dest / f.name
+        if there.exists() and _sha256(there) != shas[f.name]:
+            raise SpaceError(f"{there} is already archived with other bytes than {f}; resolve that before "
+                             f"rebuilding {output.name}")
+    dest.mkdir(parents=True, exist_ok=True)
+    sums_path = dest / "SHA256SUMS"
+    sums = {}
+    if sums_path.exists():
+        for line in sums_path.read_text().splitlines():
+            if line.strip():
+                sha, fname = line.split(maxsplit=1)
+                sums[fname.lstrip("*")] = sha
+    for f in files:
+        if not (dest / f.name).exists():
+            shutil.copy2(f, dest / f.name)
+        if _sha256(dest / f.name) != shas[f.name]:
+            raise SpaceError(f"archive copy {dest / f.name} does not match {f}; {output.name} was not rebuilt")
+        sums[f.name] = shas[f.name]
+    sums_path.write_text("".join(f"{sha}  {fname}\n" for fname, sha in sorted(sums.items())))
+    return {"path": str(dest), "release": f"{name}@{version}", "sha256": shas}
+
+
 def build_features(
     inputs: list[str | Path],
     output: str | Path,
@@ -787,6 +884,7 @@ def build_features(
             ) from exc
 
     output.parent.mkdir(parents=True, exist_ok=True)
+    archived = archive_previous_release(output, _input_releases(inputs))
     # Written to a sidecar path and renamed, so a refusal part-way through
     # never leaves a truncated table where a complete one used to be.
     partial = output.with_name(output.name + ".partial")
@@ -894,6 +992,7 @@ def build_features(
         "models": sorted(models_seen),
         "model_nulls": _assert_nulls(entries),
         "input_framing": _assert_framing(entries),
+        **({"archived_previous": archived} if archived else {}),
     }
     meta["model_labels"], meta["model_labels_from"] = _consolidated_labels(held_labels)
     meta_path = output.with_suffix(".meta.json")
@@ -908,4 +1007,5 @@ def build_features(
         "models": meta["models"],
         "inputs": entries,
         "meta": meta,
+        "archived_previous": archived,
     }

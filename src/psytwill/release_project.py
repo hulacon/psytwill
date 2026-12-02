@@ -47,9 +47,18 @@ Conventions (psytwill-space project-design, DECIDED 2026-10-02):
 - **Keys read back exactly.** Table key columns are written at full
   round-trip precision, so keys read back exactly, and coordinate columns at
   ``%.6g``.
+- **Every column is labelled** (Contract B 1.2 / 1.4). Block and relation
+  coordinates are ``opaque`` / ``embedding``; ``<prefix>_k_prime`` and
+  ``<prefix>_gate_class`` are ``bookkeeping``. A direction's loadings are
+  dense, so on a block whose members declare windows it reads every member
+  column and declares the widest: ``event`` if any member is, else the most
+  seconds (``centred`` on a centred table, ``trailing`` on a causal one), else
+  ``grid``. A block keyed without time declares none. Each table gets a
+  BIDS-style column sidecar, ``<table>.json``.
 - **Releases do not overwrite each other.** Re-running the same release
   rewrites the family; a different release first moves the existing family
-  into ``<stem>_<old version>/`` beside it.
+  into ``<stem>_<old version>/`` beside it. (Its store tables are archived by
+  ``psytwill features``, which builds them.)
 """
 
 from __future__ import annotations
@@ -74,12 +83,14 @@ from psytwill.sidecar import _TABLE_SUFFIXES
 from psytwill.placement import place_at_k_prime
 from psytwill.space import block_view
 
-FAMILY_SCHEMA_VERSION = "1.1"  # Contract B §4.1
+FAMILY_SCHEMA_VERSION = "1.4"  # Contract B §4.1; 1.2 labels, 1.4 window labels
 BLOCK_MODALITY = {"V": "visual", "A": "audio", "L": "text"}
 TABLE_NAMES = tuple(s.lstrip("_") for s in _TABLE_SUFFIXES)
 UNPLACED_WHEN = ("past this row's k' (the `k_prime` column): the block places a row at its presence pattern's "
                  "stable k' (rule 5.4), so a column past it is undefined there; k' 0 = unplaced (no present "
                  "member can place it, or a member holds an `undefinable` null)")
+RELATION_UNPLACED_WHEN = ("unless this row is placed at its block's full k (the `k_prime` column; rule 7.2): a "
+                         "relation side reads only complete block coordinates")
 #: a source row the block never aligned (a member's table has no row there, or an `undefinable` null)
 UNALIGNED_CLASS = "unaligned"
 
@@ -473,6 +484,51 @@ def _table_path(stem: Path, table: str) -> Path:
     return stem.parent / (f"{stem.name}_{table}.csv" if table else f"{stem.name}.csv")
 
 
+def block_window_labels(manifest: dict, *, causal: bool) -> dict:
+    """The Contract B 1.4 window keys of every column projected from a block.
+
+    A block direction's loadings are dense, so it reads every in-fit member
+    column; it declares the widest member window (build log 2026-12-02):
+    ``event`` if any column is, else the most seconds, else ``grid``. Seconds
+    carry ``window_align``: the members' own on a centred table (a mix of
+    centred and trailing is refused: no one label states it), ``trailing`` on
+    a causal table (each centred window is read ending at its row). A block
+    keyed without time declares nothing, and so does a block with any column
+    whose window is undeclared (absence is not "no window").
+    """
+    if "time" not in str(manifest.get("key") or "").split(","):
+        return {}
+    feats = manifest.get("member_features") or {}
+    windows = []
+    for m in manifest.get("members", []):
+        pm = (manifest.get("per_member") or {}).get(m) or {}
+        labels = pm.get("labels") or {}
+        for col in feats.get(m, list(labels)):
+            lab = labels.get(col) if isinstance(labels, dict) else None
+            if isinstance(lab, dict) and "window_sec" in lab:
+                windows.append((lab["window_sec"], lab.get("window_align", "centred")))
+            elif pm.get("window_sec") is not None:
+                windows.append((pm["window_sec"], pm.get("window_align", "centred")))
+            else:
+                return {}
+    if not windows:
+        return {}
+    if any(w == "event" for w, _ in windows):
+        return {"window_sec": "event"}
+    secs = [(float(w), a) for w, a in windows if not isinstance(w, str)]
+    if not secs:
+        return {"window_sec": "grid"}
+    widest = max(w for w, _ in secs)
+    if causal:
+        return {"window_sec": widest, "window_align": "trailing"}
+    aligns = sorted({a for _, a in secs})
+    if len(aligns) > 1:
+        raise SpaceError(f"block {manifest.get('block')}: its members' windows are {' and '.join(aligns)}; one "
+                         f"Contract B 1.4 label cannot state a direction reading both (project it --causal, "
+                         f"where every window trails)")
+    return {"window_sec": widest, "window_align": aligns[0]}
+
+
 def _archive_previous(stem: Path, release: Release) -> str | None:
     """Move an earlier release's family out of the way (P6); same release = rewrite.
 
@@ -493,7 +549,8 @@ def _archive_previous(stem: Path, release: Release) -> str | None:
     if dest.exists():
         raise SpaceError(f"{dest} already exists; move it before writing release {release.meta['version']}")
     dest.mkdir()
-    for f in [side, *[stem.parent / Path(o["path"]).name for o in (old.get("output") or {}).values()]]:
+    for f in [side, *[stem.parent / Path(o[k]).name for o in (old.get("output") or {}).values()
+                      for k in ("path", "columns_json") if o.get(k)]]:
         if f.exists():
             shutil.move(str(f), dest / f.name)
     return str(dest)
@@ -527,19 +584,36 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
     tables = [r.grain.table for r in results]
     if len(set(tables)) != len(tables):
         raise SpaceError(f"two grains write the same table ({tables}); give each its own")
-    stem.parent.mkdir(parents=True, exist_ok=True)
-    archived = _archive_previous(stem, release)
-
     rel = release.meta
-    output, models = {}, {}
     kp_model, gc_model = f"{release.model_prefix}_k_prime", f"{release.model_prefix}_gate_class"
     for r in results:
         for model in r.columns:
             if kp_model.startswith(model + "_") or gc_model.startswith(model + "_"):
                 raise SpaceError(f"model {model} would claim the placement columns {kp_model} / {gc_model} "
                                  f"by prefix (Contract B §4.1); rename the block")
+    # each table's window labels, and per model one across its tables (Contract B labels are per model):
+    # checked before anything is written or archived
+    windows = {(r.grain.table or "base"): block_window_labels(
+        json.loads(Path(rel["blocks"][r.grain.block]["manifest"]).read_text()), causal=r.grain.causal)
+        for r in results}
+    seen: dict[str, tuple[str, dict]] = {}
+    for r in results:
+        tname = r.grain.table or "base"
+        for model in (kp_model, gc_model, *r.columns):
+            if model in seen and seen[model][1] != windows[tname]:
+                raise SpaceError(f"model {model} would carry window labels {seen[model][1] or 'none'} in table "
+                                 f"{seen[model][0]} and {windows[tname] or 'none'} in table {tname}; Contract B "
+                                 f"labels are per model, so write those tables as separate families")
+            seen.setdefault(model, (tname, windows[tname]))
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    archived = _archive_previous(stem, release)
+
+    output, models = {}, {}
+    labels_at: dict[str, dict[str, dict]] = {}  # model -> table -> its labels default there
     for r in results:
         g = r.grain
+        tname = g.table or "base"
+        window = windows[tname]
         df = pd.DataFrame(r.keys, columns=g.key)
         df[kp_model] = r.k_prime
         df[gc_model] = pd.array(r.gate_class.astype(str), dtype="string")
@@ -556,13 +630,15 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                     "modality": "n/a", "kind": "placement",
                     **({"dtype": "string"} if name == gc_model else {}),
                     "count": 1, "description": means, "tables": {}}
-            models[name]["tables"][g.table or "base"] = {"block": g.block, "of_model": block_model,
-                                                         "n_rows": int(len(df))}
+            models[name]["tables"][tname] = {"block": g.block, "of_model": block_model, "n_rows": int(len(df))}
+            labels_at.setdefault(name, {})[tname] = {"interpretability": "opaque", "derivation": "bookkeeping",
+                                                     "Description": means, **window}
         for model, X in r.columns.items():
             df = pd.concat([df, pd.DataFrame(X, columns=_colnames(model, X.shape[1]))], axis=1)
         path = _table_path(stem, g.table)
         _csv_keys_exact(df, g.key).to_csv(path, index=False, float_format=CSV_VALUE_FORMAT)
-        output[g.table or "base"] = {"path": str(path), "rows": int(len(df)), "columns": list(df.columns)}
+        output[tname] = {"path": str(path), "rows": int(len(df)), "columns": list(df.columns),
+                         "columns_json": str(path.with_suffix(".json"))}
         for model, X in r.columns.items():
             is_block = model == model_name(g.block, release.model_prefix)
             src = g.block if is_block else next(n for n in rel["relations"]
@@ -580,7 +656,8 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                     "pattern": f"{model}_{{:0{_width(X.shape[1])}d}}",
                     "range": [0, X.shape[1] - 1],
                     "count": X.shape[1],
-                    "nulls": {c: {"means": "undefined", "when": UNPLACED_WHEN} for c in cols},
+                    "nulls": {c: {"means": "undefined", "when": UNPLACED_WHEN if is_block else RELATION_UNPLACED_WHEN}
+                              for c in cols},
                     "fit": {
                         "method": "block: per-member whitening + block PCA, top k" if is_block
                         else f"relation: frozen CV-CCA between blocks {entry['a']} (side a) and {entry['b']} (side b)",
@@ -595,8 +672,19 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                     "analysis_set_in_fit": False,
                     "tables": {},
                 }
+            if is_block:
+                what = (f"One coordinate of block {src} of {rel['name']} {rel['version']}: the row's score on one "
+                        f"of the block's top-{int(entry['k'])} principal directions over its members' whitened "
+                        f"columns; undefined past the row's k' (`{kp_model}`)")
+            else:
+                what = (f"One coordinate of relation {src} of {rel['name']} {rel['version']}: a frozen CV-CCA "
+                        f"canonical direction between blocks {entry['a']} and {entry['b']}, read from the side of "
+                        f"the table's block; undefined unless the row is placed at that block's full k "
+                        f"(`{kp_model}`)")
+            labels_at.setdefault(model, {})[tname] = {"interpretability": "opaque", "derivation": "embedding",
+                                                      "Description": what, **window}
             # one model may sit in several tables (a relation's two sides): per-table facts here
-            models[model]["tables"][g.table or "base"] = {
+            models[model]["tables"][tname] = {
                 "block": g.block,
                 "n_rows": int(len(X)),
                 "n_unplaced": int((~np.isfinite(X).any(axis=1)).sum()) if X.shape[1] else int(len(X)),
@@ -604,6 +692,17 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                 "members_absent": list(g.skip_members) if is_block else [],
                 "leak_guard": r.leak[model],
             }
+    for model, per_table in labels_at.items():  # one across tables: windows checked above, texts per model
+        lab = next(iter(per_table.values()))
+        models[model]["labels"] = {"default": lab}
+        if isinstance(lab.get("window_sec"), float):  # the 1.0 model-level key, a shared number only
+            models[model]["window_sec"] = lab["window_sec"]
+    for r in results:  # the BIDS-style column sidecar of each table: every labelled column, in table order
+        tname = r.grain.table or "base"
+        owner = {kp_model: kp_model, gc_model: gc_model,
+                 **{c: m for m, X in r.columns.items() for c in _colnames(m, X.shape[1])}}
+        cols = {c: labels_at[owner[c]][tname] for c in output[tname]["columns"] if c in owner}
+        Path(output[tname]["columns_json"]).write_text(json.dumps(cols, indent=2))
     meta = {
         "schema_version": FAMILY_SCHEMA_VERSION,
         "extractor": "psytwill",

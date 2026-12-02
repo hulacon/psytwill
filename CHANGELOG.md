@@ -3,6 +3,42 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.88.0 — 2026-12-02
+
+Minor: projected families are labelled, and a release's store tables are
+archived instead of overwritten (psytwill-space 0.3.0 rule 8 / 8.4).
+
+### Added
+- **Contract B labels on every projected model** (`release project`). Block
+  and relation coordinates are `opaque` / `embedding`; `<prefix>_k_prime` and
+  `<prefix>_gate_class` are `opaque` / `bookkeeping`, so no label-based
+  selection sweeps them into a space. The family sidecar is schema 1.4.
+- **Window labels by the widest member** (Contract B 1.4). A direction's
+  loadings are dense, so on a block whose members declare windows every
+  projected column declares the widest: `event` if any member column is, else
+  the most seconds with `window_align` (the members' `centred` on a centred
+  table, `trailing` on a `--causal` table), else `grid`. A block keyed without
+  time declares none; one undeclared column leaves the block undeclared. A
+  centred table over a block mixing centred and trailing windows is refused,
+  and so is a family where one model would carry different window labels in
+  two tables (labels are per model; write such tables as separate families).
+- **A BIDS-style column sidecar per family table** (`<table>.json`): every
+  labelled column, in table order. Moved aside with the family by a later
+  release.
+- **`psytwill features` archives a store table built from another release.**
+  When `-o` exists and its models name another release
+  (`<release>@<version>:`), the table and sidecar are first copied to
+  `<dir>/_archive/<release>_<version>/` (`-` as `_`), listed in that
+  directory's `SHA256SUMS` and checked; the new sidecar records
+  `archived_previous`. Rebuilding from the same release, and every extractor
+  group, archives nothing. A table built from several releases, or an archive
+  already holding other bytes under the same name, is refused.
+
+### Fixed
+- A relation column's `nulls.when` and description now say what rule 7.2
+  does: undefined unless the row is placed at its block's full k (0.87.0
+  shared the block wording, "past this row's k'").
+
 ## 0.87.0 — 2026-12-02
 
 Minor: `release project` places each row at its presence pattern's k′ and
