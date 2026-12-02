@@ -35,9 +35,15 @@ Conventions (psytwill-space project-design, DECIDED 2026-10-02):
   that legitimately lacks some stimuli (films without dialogue have no
   transcript) passes ``--partial-coverage``, and the registry ids it does not
   cover are listed in the sidecar.
-- **Unplaced rows stay.** A row the block cannot place is written as NaN and
-  declared ``undefined`` in ``nulls``, so every source row has a row and an
-  absence is visible.
+- **Rows at their pattern's k′; unplaced rows stay.** A row with absent
+  members (gated, item-masked, or a causal lead row) is placed at its presence
+  pattern's stable k′ (rules 3e.1, 5.4) and its columns past k′ are NaN,
+  declared ``undefined`` in ``nulls``; ``<prefix>_k_prime`` and
+  ``<prefix>_gate_class`` say which, per row. A row the block cannot place
+  (k′ 0) is all NaN. Every source row has a row and an absence is visible.
+- **Causal is a declared read-time view** (rule 3b.3, ``--causal TABLE``):
+  the store is centred; a causal table reads each centred window half a
+  window later, recorded per table as its ``alignment``.
 - **Keys read back exactly.** Table key columns are written at full
   round-trip precision, so keys read back exactly, and coordinate columns at
   ``%.6g``.
@@ -65,13 +71,17 @@ from psytwill.exceptions import InputError, SpaceError
 from psytwill.relate import sha256_file, side_view
 from psytwill.release import Release
 from psytwill.sidecar import _TABLE_SUFFIXES
+from psytwill.placement import place_at_k_prime
 from psytwill.space import block_view
 
 FAMILY_SCHEMA_VERSION = "1.1"  # Contract B §4.1
 BLOCK_MODALITY = {"V": "visual", "A": "audio", "L": "text"}
 TABLE_NAMES = tuple(s.lstrip("_") for s in _TABLE_SUFFIXES)
-UNPLACED_WHEN = ("the block cannot place this row: its present members cannot determine k directions, "
-                 "or (also counted here) a member holds an `undefinable` null")
+UNPLACED_WHEN = ("past this row's k' (the `k_prime` column): the block places a row at its presence pattern's "
+                 "stable k' (rule 5.4), so a column past it is undefined there; k' 0 = unplaced (no present "
+                 "member can place it, or a member holds an `undefinable` null)")
+#: a source row the block never aligned (a member's table has no row there, or an `undefinable` null)
+UNALIGNED_CLASS = "unaligned"
 
 
 def model_name(name: str, prefix: str = "pspace") -> str:
@@ -103,6 +113,7 @@ class Grain:
     features: list[str]
     key_map: str | None = None
     skip_members: list[str] = field(default_factory=list)
+    causal: bool = False  # read-time causal view (rule 3b.3): needs a time key
 
     def __post_init__(self):
         if self.table and self.table not in TABLE_NAMES:
@@ -111,16 +122,20 @@ class Grain:
                 f"({', '.join(TABLE_NAMES)}); use one of them, or '-' for the base table")
         if self.key[0] != "stimulus_id":
             raise SpaceError(f"a grain's key must start with stimulus_id, not {self.key}")
+        if self.causal and "time" not in self.key:
+            raise SpaceError(f"--causal {self.table or '-'}: the causal view shifts windows along time; "
+                             f"this grain's key {self.key} has none")
 
 
 def parse_grain(spec: Sequence[str], key_maps: dict[str, str],
-                skip: dict[str, list[str]] | None = None) -> Grain:
+                skip: dict[str, list[str]] | None = None, causal: Sequence[str] = ()) -> Grain:
     """``[TABLE, BLOCK, KEY, FEATURES...]`` from the CLI (TABLE '-' = base)."""
     if len(spec) < 4:
         raise SpaceError(f"--grain {' '.join(spec)}: give TABLE BLOCK KEY FEATURES... (TABLE '-' for the base table)")
     table = "" if spec[0] == "-" else spec[0]
     return Grain(table=table, block=spec[1], key=spec[2].split(","), features=list(spec[3:]),
-                 key_map=key_maps.get(spec[0]), skip_members=list((skip or {}).get(spec[0], [])))
+                 key_map=key_maps.get(spec[0]), skip_members=list((skip or {}).get(spec[0], [])),
+                 causal=spec[0] in set(causal))
 
 
 # --------------------------------------------------------------------------
@@ -293,7 +308,10 @@ class GrainResult:
     columns: dict[str, np.ndarray] = field(default_factory=dict)  # model -> n x k (NaN = unplaced)
     leak: dict = field(default_factory=dict)  # model -> guard evidence
     uncovered: list[str] = field(default_factory=list)  # registry ids with no row (--partial-coverage)
-    window_reads: dict = field(default_factory=dict)  # member -> item-mask record (packed units)
+    window_reads: dict = field(default_factory=dict)  # member -> item-mask / causal-shift record
+    k_prime: np.ndarray | None = None  # per row (sorted order): the k' the block placed it at
+    gate_class: np.ndarray | None = None  # per row: its presence pattern's gate class
+    placement: dict = field(default_factory=dict)  # patterns met, contract source, cond_max
 
 
 def _restrict(space, keep: set[str]):
@@ -305,31 +323,41 @@ def _restrict(space, keep: set[str]):
                        n_replicates=space.n_replicates)
 
 
-def _item_masked(fit, grain: Grain, spaces: dict) -> tuple[dict, dict]:
-    """Members read through their item masks, as ``space project`` reads them.
+def _window_read(fit, grain: Grain, spaces: dict) -> tuple[dict, dict]:
+    """Members read through their item masks and, for a causal grain, shifted,
+    as ``space project`` reads them.
 
-    Only a time-keyed grain over tables that record segments (packed units)
-    is masked: a member whose window reads two items is absent from that row.
-    Returns ``({member: absent row labels}, {member: record})``.
+    Only a time-keyed grain is read this way. Over tables that record segments
+    (packed units), a member whose window reads two items is absent from that
+    row. A causal grain (rule 3b.3) moves each centred window's value to
+    t + w/2, and the member is absent where no value lands (the first w/2 of
+    each clip). Returns ``({member: absent row labels}, {member: record})``.
     """
     from psytwill.windows import merged_segments, read_absent
 
     hop = fit.manifest.get("window")
+    if grain.causal:
+        pm = fit.manifest.get("per_member", {})
+        if not hop or not any("window_sec" in e for m in fit.members
+                              for e in ((pm.get(m) or {}).get("labels") or {}).values()):
+            raise SpaceError(f"--causal {grain.table or '-'}: block {grain.block}'s fit records no per-column "
+                             f"window labels (Contract B 1.4, space schema >= 1.17) or no grid step; "
+                             f"refit on refreshed tables")
     if not hop or "time" not in grain.key:
         return {}, {}
     segs = merged_segments(grain.features)
-    if not segs:
+    if not segs and not grain.causal:
         return {}, {}
     absent, record = {}, {}
     for m in list(spaces):
         cols = (fit.manifest.get("per_member", {}).get(m, {}) or {}).get("labels")
         if not cols or m in grain.skip_members:
             continue
-        sp, mask, rec = read_absent(spaces[m], cols, segs, hop)
+        sp, mask, rec = read_absent(spaces[m], cols, segs, hop, causal=grain.causal)
         spaces[m] = sp
         if mask.any():
             absent[m] = {sp.labels[i] for i in np.flatnonzero(mask)}
-        if rec.get("absent_rows"):
+        if rec.get("absent_rows") or rec.get("causal_shifts"):
             record[m] = rec
     return absent, record
 
@@ -353,11 +381,14 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
         feats = list(fit.map.whiteners[m].features)
         spaces[m] = SpaceMatrix(name=m, labels=universe, X=np.full((len(universe), len(feats)), np.nan),
                                 features=feats)
-    absent, reads = _item_masked(fit, grain, spaces)
-    S, placed = fit.project(spaces, absent=absent or None)
+    absent, reads = _window_read(fit, grain, spaces)
+    pl = place_at_k_prime(fit, spaces, absent or None)
     pos = {lab: i for i, lab in enumerate(universe)}
     full = np.full((len(universe), fit.k), np.nan)
-    full[[pos[lab] for lab in placed]] = S
+    kp = np.zeros(len(universe), dtype=int)
+    gc = np.full(len(universe), UNALIGNED_CLASS, dtype=object)
+    at = [pos[lab] for lab in pl.labels]
+    full[at], kp[at], gc[at] = pl.S, pl.k_prime, pl.gate_class
 
     kmap = read_key_map(grain.key_map, grain.key) if grain.key_map else None
     keys = []
@@ -378,7 +409,13 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
         raise SpaceError(f"table {grain.table or '(base)'}: two source rows map to one output key")
     order = sorted(range(len(keys)), key=lambda i: tuple((0, v, "") if isinstance(v, (int, float)) else (1, 0, str(v))
                                                          for v in keys[i]))
-    res = GrainResult(grain=grain, keys=[keys[i] for i in order], src_ids=src_ids, window_reads=reads)
+    res = GrainResult(grain=grain, keys=[keys[i] for i in order], src_ids=src_ids, window_reads=reads,
+                      k_prime=kp[order], gate_class=gc[order],
+                      placement={"rule": "psytwill-space 0.3.0 rules 3b.3, 3e.1, 5.4: each row at its presence "
+                                         "pattern's k_prime_stable",
+                                 "contract": pl.contract_source, "cond_max": pl.cond_max, "k": int(fit.k),
+                                 "n_rows_unaligned": int((gc == UNALIGNED_CLASS).sum()),
+                                 "patterns": pl.patterns})
     full = full[order]
     pre = release.model_prefix
     res.columns[model_name(grain.block, pre)] = full
@@ -470,9 +507,15 @@ def _grain_accounting(r: "GrainResult", prefix: str) -> dict:
     from psytwill.exclusions import accounting
 
     n = len(r.keys)
-    flagged = {f"unplaced_{m}": int((~np.isfinite(X).all(axis=1)).sum()) for m, X in r.columns.items()}
+    flagged = {}
+    for m, X in r.columns.items():
+        fin = np.isfinite(X)
+        flagged[f"unplaced_{m}"] = int((~fin.any(axis=1)).sum()) if X.shape[1] else n
+        if m == model_name(r.grain.block, prefix):  # a relation side is placed whole or not at all
+            flagged[f"below_k_{m}"] = int((fin.any(axis=1) & ~fin.all(axis=1)).sum())
     return accounting(source=n, removed=[], counted={}, kept=n, kept_flagged=flagged,
-                      note="every row the members' tables hold for the set; none removed")
+                      note="every row the members' tables hold for the set; none removed. A row below k is "
+                           "placed at its pattern's k' (columns past it undefined); an unplaced row has none")
 
 
 def write_family(release: Release, results: Sequence[GrainResult], stem: str | Path, *, set_name: str,
@@ -489,9 +532,32 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
 
     rel = release.meta
     output, models = {}, {}
+    kp_model, gc_model = f"{release.model_prefix}_k_prime", f"{release.model_prefix}_gate_class"
+    for r in results:
+        for model in r.columns:
+            if kp_model.startswith(model + "_") or gc_model.startswith(model + "_"):
+                raise SpaceError(f"model {model} would claim the placement columns {kp_model} / {gc_model} "
+                                 f"by prefix (Contract B §4.1); rename the block")
     for r in results:
         g = r.grain
         df = pd.DataFrame(r.keys, columns=g.key)
+        df[kp_model] = r.k_prime
+        df[gc_model] = pd.array(r.gate_class.astype(str), dtype="string")
+        block_model = model_name(g.block, release.model_prefix)
+        for name, means in ((kp_model, "the k' this row's block coordinates were placed at: its presence "
+                                        "pattern's k_prime_stable (rule 5.4); 0 = unplaced"),
+                            (gc_model, "this row's presence pattern: its gate class in the fit's placement "
+                                       "contract, `complete`, `undeclared` (a pattern no class declares), or "
+                                       f"`{UNALIGNED_CLASS}` (the block never aligned the row)")):
+            if name not in models:
+                models[name] = {
+                    "package": "psytwill", "package_version": __version__,
+                    "checkpoint": f"{rel['name']}@{rel['version']}:placement",
+                    "modality": "n/a", "kind": "placement",
+                    **({"dtype": "string"} if name == gc_model else {}),
+                    "count": 1, "description": means, "tables": {}}
+            models[name]["tables"][g.table or "base"] = {"block": g.block, "of_model": block_model,
+                                                         "n_rows": int(len(df))}
         for model, X in r.columns.items():
             df = pd.concat([df, pd.DataFrame(X, columns=_colnames(model, X.shape[1]))], axis=1)
         path = _table_path(stem, g.table)
@@ -533,7 +599,8 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
             models[model]["tables"][g.table or "base"] = {
                 "block": g.block,
                 "n_rows": int(len(X)),
-                "n_unplaced": int((~np.isfinite(X).all(axis=1)).sum()),
+                "n_unplaced": int((~np.isfinite(X).any(axis=1)).sum()) if X.shape[1] else int(len(X)),
+                "n_below_k": int((np.isfinite(X).any(axis=1) & ~np.isfinite(X).all(axis=1)).sum()),
                 "members_absent": list(g.skip_members) if is_block else [],
                 "leak_guard": r.leak[model],
             }
@@ -557,7 +624,9 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
                     "n_source_ids": len(r.src_ids),
                     "members_absent": list(r.grain.skip_members),
                     "registry_uncovered": r.uncovered,
+                    "alignment": "causal" if r.grain.causal else "centred",
                     "window_reads": r.window_reads,
+                    "placement": r.placement,
                     "row_accounting": _grain_accounting(r, release.model_prefix),
                 } for r in results},
             "absent": rel.get("absent", []),

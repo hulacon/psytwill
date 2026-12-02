@@ -341,3 +341,97 @@ def class_keeps(fold_maps, aligned, folds, present: Mapping[str, np.ndarray], co
                   "var_kept_per_fold": [r["var_kept"] for r in pooled],
                   "n_rows_per_fold": [r["n_rows"] for r in pooled]}
     return out
+
+
+# --------------------------------------------------------------------------
+# placing rows at their pattern's k' (rules 3b.3, 3e.1, 5.4)
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Placed:
+    """Rows placed at their own presence pattern's ``k_prime_stable``.
+
+    ``S`` is rows x the block's k; a row's columns past its k' are NaN (a
+    row with k' 0 is unplaced). ``k_prime`` and ``gate_class`` are per row;
+    ``patterns`` lists every presence pattern met, with its rows and k'.
+    """
+
+    S: np.ndarray
+    labels: list[str]
+    k_prime: np.ndarray
+    gate_class: np.ndarray
+    patterns: list[dict]
+    contract_source: str
+    cond_max: float
+
+
+def _pattern_name(contract: dict | None, present: Sequence[str], members: Sequence[str]) -> str:
+    if set(present) == set(members):
+        return "complete"
+    cls = class_of(contract, present) if contract else None
+    return cls["name"] if cls is not None else "undeclared"
+
+
+def place_at_k_prime(fit, spaces: Mapping, absent: Mapping[str, set] | None = None) -> Placed:
+    """Place every row the block aligns at its presence pattern's stable k' (rule 3b.3 / 3e.1).
+
+    A complete row is placed at the block's k exactly as :meth:`BlockFit.project`
+    places it. A row with absent members (gated, item-masked, or before a
+    causal shift's first value) is placed by least squares on its present
+    members at the largest k at which that solve is stable (rule 5.4,
+    :func:`k_prime`), never truncated from a placement at k: least squares is
+    not nested for such rows. Columns past k' are NaN; nothing is filled.
+
+    Presence is read from the whitened concatenation (where the solve reads
+    it), so a legacy whitener's ``structural_fill`` counts as present, as the
+    placement treats it. Gate classes are named from the fit's own placement
+    contract (``manifest["placement"]``); a fit without one gets the contract
+    computed now from its basis and the battery's gates (recorded).
+    """
+    from psytwill.space import _unique_patterns
+
+    k = int(fit.k)
+    bm = fit.map
+    contract = fit.manifest.get("placement")
+    source = "fit manifest"
+    if not contract:
+        contract = placement_contract(bm, k)
+        source = "computed at projection from the fit's basis and the battery's gates (the fit records none)"
+    cond_max = float(contract.get("cond_max") or STABLE_COND_MAX)
+    aligned, labels = fit.aligned(spaces, absent)
+    n = len(labels)
+    members = list(bm.members)
+    if n == 0:
+        return Placed(np.zeros((0, k)), [], np.zeros(0, dtype=int), np.zeros(0, dtype=object), [], source, cond_max)
+    W = bm.concat(aligned)
+    if not np.isnan(W).any():  # BlockMap.scores' complete path, bit for bit
+        S = ((W - bm.block_mean) @ bm.block_components.T)[:, :k]
+        return Placed(S, labels, np.full(n, k), np.full(n, "complete", dtype=object),
+                      [{"absent": [], "gate_class": "complete", "n_rows": n, "k_prime_exists": k,
+                        "k_prime_stable": k, "cond_at_k_prime_stable": 1.0}], source, cond_max)
+    S = bm.scores_from_concat(W, k)
+    bounds = np.cumsum([0] + [int(bm.whiteners[m].rank) for m in members])
+    P = np.column_stack([~np.isnan(W[:, bounds[i]:bounds[i + 1]]).any(axis=1) for i in range(len(members))])
+    pats, inv = _unique_patterns(P)
+    kp_row = np.zeros(n, dtype=int)
+    cls_row = np.empty(n, dtype=object)
+    patterns = []
+    for p, pat in enumerate(pats):
+        rows = np.flatnonzero(inv == p)
+        on = [m for m, v in zip(members, pat) if v]
+        kp = k_prime(bm, on, k, cond_max=cond_max) if on else {"k_prime_exists": 0, "k_prime_stable": 0,
+                                                                 "cond_at_k_prime_stable": None}
+        ks = int(kp["k_prime_stable"])
+        if ks < k:  # re-placed at k', not truncated from k (least squares is not nested)
+            S[rows] = np.nan
+            if ks > 0:
+                S[np.ix_(rows, np.arange(ks))] = bm.scores_from_concat(W[rows], ks)
+        name = _pattern_name(contract, on, members)
+        kp_row[rows] = ks
+        cls_row[rows] = name
+        patterns.append({"absent": [m for m in members if m not in on], "gate_class": name,
+                         "n_rows": int(rows.size), "k_prime_exists": int(kp["k_prime_exists"]),
+                         "k_prime_stable": ks, "cond_at_k_prime_stable": kp["cond_at_k_prime_stable"]})
+    patterns.sort(key=lambda d: (-d["n_rows"], d["absent"]))
+    return Placed(S, labels, kp_row, cls_row, patterns, source, cond_max)

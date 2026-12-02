@@ -2359,10 +2359,11 @@ def _run_release_project(args: argparse.Namespace) -> None:
         if not sep or not members:
             raise SpaceError(f"--skip-member {spec!r}: write it as TABLE=MEMBER[,MEMBER]")
         skip.setdefault(table, []).extend(m for m in members.split(",") if m)
-    grains = [parse_grain(g, key_maps, skip) for g in args.grain]
-    stray = (set(key_maps) | set(skip)) - {g[0] for g in args.grain}
+    causal = list(args.causal or [])
+    grains = [parse_grain(g, key_maps, skip, causal) for g in args.grain]
+    stray = (set(key_maps) | set(skip) | set(causal)) - {g[0] for g in args.grain}
     if stray:
-        raise SpaceError(f"--key-map / --skip-member for table(s) {sorted(stray)} that no --grain writes")
+        raise SpaceError(f"--key-map / --skip-member / --causal for table(s) {sorted(stray)} that no --grain writes")
     reg = Path(args.registry)
     # ids as written: no number parsing (leading zeros) and no NA words ("NA", "null")
     registry = pd.read_csv(reg, sep="\t" if reg.suffix in (".tsv", ".tab") else ",", dtype=str,
@@ -2408,12 +2409,21 @@ def _run_release_project(args: argparse.Namespace) -> None:
     meta = json.loads(side.read_text())
     print(f"psytwill space release project [{rel.label} -> {args.set}]")
     for table, out in meta["output"].items():
-        ms = [f"{m} k={e['count']} ({e['tables'][table]['n_unplaced']} unplaced)" for m, e in meta["models"].items()
-              if table in e["tables"]]
+        ms = [f"{m} k={e['count']} ({e['tables'][table]['n_below_k']} below k, "
+              f"{e['tables'][table]['n_unplaced']} unplaced)" for m, e in meta["models"].items()
+              if table in e["tables"] and e.get("kind") != "placement"]
         print(f"  {table}: {out['rows']} rows; {', '.join(ms)}\n    {out['path']}")
     for m, e in meta["models"].items():
         for table, te in e["tables"].items():
-            print(f"  leak guard {m} [{table}]: {te['leak_guard']['rule']}")
+            if "leak_guard" in te:
+                print(f"  leak guard {m} [{table}]: {te['leak_guard']['rule']}")
+    for table, gr in meta["input"]["grains"].items():
+        pl = gr["placement"]
+        print(f"  {table}: {gr['alignment']}; rows by k' (block k {pl['k']}): "
+              + ", ".join(f"{p['gate_class']}{'' if p['gate_class'] == 'complete' else ' -' + '-'.join(p['absent'])}"
+                          f" {p['n_rows']} at {p['k_prime_stable']}" for p in pl["patterns"][:6])
+              + (f" (+{len(pl['patterns']) - 6} patterns)" if len(pl["patterns"]) > 6 else "")
+              + (f"; {pl['n_rows_unaligned']} unaligned" if pl["n_rows_unaligned"] else ""))
     for table, gr in meta["input"]["grains"].items():
         if gr["members_absent"]:
             print(f"  {table}: members absent by declaration: {', '.join(gr['members_absent'])}")
@@ -3216,6 +3226,11 @@ def build_parser() -> argparse.ArgumentParser:
     rpj.add_argument("--skip-member", action="append", metavar="TABLE=MEMBER[,MEMBER]",
                      help="a block member this set does not carry at all: masked in every row (as an "
                           "`undefined` member is), never filled, and listed in the sidecar")
+    rpj.add_argument("--causal", action="append", metavar="TABLE",
+                     help="read this time-keyed table causally (rule 3b.3; TABLE '-' = the base table): each "
+                          "centred window's value moves to t + w/2, and a member is absent where none lands "
+                          "(the first w/2 of each clip); those rows are placed at their pattern's k', never "
+                          "dropped. Recorded per table as its `alignment`")
     rpj.add_argument("--partial-coverage", action="store_true",
                      help="allow registry stimuli with no row in the input (a film without dialogue has no "
                           "transcript); they are listed in the sidecar instead of refused")
