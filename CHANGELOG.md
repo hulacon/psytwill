@@ -3,6 +3,45 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## 0.87.0 — 2026-12-02
+
+Minor: `release project` places each row at its presence pattern's k′ and
+gains the causal view (psytwill-space 0.3.0 rules 3b.3, 3e.1, 5.4).
+
+### Added
+- **`release project --causal TABLE`** (rule 3b.3). A time-keyed table is
+  read causally, as `space project --causal` reads it: each centred window's
+  value moves to t + w/2, and a member is absent where no value lands (the
+  first w/2 of each clip). Those lead rows are placed at their pattern's k′,
+  never dropped. Each grain records its `alignment` (`centred` or `causal`)
+  and the shifts in `window_reads`. A table without a time key, or a fit
+  without window labels, is refused.
+- **Per-row placement columns.** Every family table carries
+  `<prefix>_k_prime` (the k′ the row's block coordinates were placed at;
+  0 = unplaced) and `<prefix>_gate_class` (the row's presence pattern: its
+  class in the fit's placement contract, `complete`, `undeclared`, or
+  `unaligned`). Each is a model of its own (`kind: placement`; the class
+  column `dtype: string`), so a prefix sweep never reads either as a block
+  dimension.
+- Each grain's sidecar records `placement`: every presence pattern met, with
+  its rows, k′ exists / stable and cond, the contract's source and cond_max.
+
+### Changed
+- **A row with absent members is placed at its pattern's stable k′**
+  (`psytwill.placement.place_at_k_prime`), by least squares on its present
+  members at that k′, not truncated from a placement at k. Columns past k′
+  are NaN, declared in `nulls`. Before, such a row was placed at the block's
+  k whenever the solve existed, however ill-conditioned (rule 5.4's cond
+  bound was not applied), and left unplaced otherwise. Complete rows are
+  unchanged, bit for bit. Relation columns stay NaN on a row below the
+  block's k (rule 7.2).
+- `n_unplaced` now counts rows with no coordinate; the new `n_below_k`
+  counts rows placed at 0 < k′ < k. `row_accounting` flags both
+  (`unplaced_<model>`, `below_k_<block model>`).
+- A fit without a placement contract (space schema before it) gets one
+  computed at projection from its basis and the battery's gates; the
+  sidecar says so.
+
 ## 0.86.0 — 2026-11-30
 
 Minor: the release card, E3 and the remaining release pins (`psytwill.card`),

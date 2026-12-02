@@ -155,7 +155,7 @@ def test_sidecar_pins_the_release_and_records_the_guards(space, family):
     # row arithmetic (rule 3d.3): a projection removes no row; unplaced rows are kept and counted beside
     acc = meta["input"]["grains"]["base"]["row_accounting"]
     assert acc["removed"] == [] and acc["source"] == acc["kept"] == meta["output"]["base"]["rows"]
-    assert set(acc["kept_flagged"]) == {"unplaced_pspace_v", "unplaced_pspace_vl"}
+    assert set(acc["kept_flagged"]) == {"unplaced_pspace_v", "below_k_pspace_v", "unplaced_pspace_vl"}
     assert meta["input"]["grains"]["chunks"]["key_map"]["sha256"]
 
 
@@ -164,9 +164,13 @@ def test_features_reads_the_family_with_no_special_case(family, tmp_path):
     assert main(["features", str(family.parent / "psytwill_space.csv"),
                  str(family.parent / "psytwill_space_chunks.csv"), "-o", str(out)]) == 0
     df = pd.read_parquet(out)
-    assert set(df["model"]) == {"pspace_v", "pspace_l", "pspace_vl"}
+    # the per-row placement columns are models of their own, never a block dimension
+    assert set(df["model"]) == {"pspace_v", "pspace_l", "pspace_vl", "pspace_k_prime", "pspace_gate_class"}
     mod = df.groupby("model")["modality"].first().to_dict()
-    assert mod == {"pspace_v": "visual", "pspace_l": "text", "pspace_vl": "shared"}
+    assert mod == {"pspace_v": "visual", "pspace_l": "text", "pspace_vl": "shared", "pspace_k_prime": "n/a",
+                   "pspace_gate_class": "n/a"}
+    assert df.loc[df["model"] == "pspace_gate_class", "value_str"].notna().all()
+    assert (df.loc[df["model"] == "pspace_k_prime", "value"] >= 1).all()
 
 
 def test_fitted_rows_are_refused(space, tmp_path, capsys):
@@ -202,9 +206,58 @@ def test_unplaced_rows_are_written_as_declared_nan(space, tmp_path):
     img = pd.read_csv(out.parent / "psytwill_space.csv")
     meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
     assert len(img) == N_HELD  # the stimulus keeps its row either way
-    n_nan = int(img.filter(like="pspace_v_").isna().any(axis=1).sum())
-    assert meta["models"]["pspace_v"]["tables"]["base"]["n_unplaced"] == n_nan
-    print(f"unplaced with member a absent: {n_nan}")
+    t = meta["models"]["pspace_v"]["tables"]["base"]
+    block = img.filter(like="pspace_v_")
+    assert t["n_unplaced"] == int(block.isna().all(axis=1).sum())
+    assert t["n_unplaced"] + t["n_below_k"] == int(block.isna().any(axis=1).sum())
+
+
+def test_a_row_with_an_absent_member_is_placed_at_its_patterns_k_prime(space, tmp_path):
+    """Rule 3b.3 / 3e.1: re-placed by least squares at the pattern's stable k', not truncated from k."""
+    from psytwill.placement import k_prime
+    from psytwill.space import load_fit
+
+    df = pd.read_parquet(space["vp"])
+    gone = [f"ext-t-{i:04d}" for i in (3, 7)]
+    vp = tmp_path / "img_partial_features.parquet"
+    df.loc[df["stimulus_id"].isin(gone) & (df["model"] == "a"), "value"] = np.nan  # a absent there (a gate's NaN)
+    df.to_parquet(vp, index=False)
+    # a block at k 4: b alone (whitened rank 2 here) cannot carry it
+    sp = tmp_path / "space"
+    assert main(["space", "fit", "--features", str(space["vp"]), "--block", "V", "--members", "a,b",
+                 "--exclude-ids", str(space["tmp"] / "held.txt"), "-o", str(sp), "--stem", "V4", "--fixed-k", "4",
+                 "--no-criterion", "--n-splits", "3"]) == 0
+    rels = tmp_path / "releases"
+    assert main(["space", "release", "write", "--name", "sp", "--version", "0.1.0", "--blocks", str(sp / "V4.json"),
+                 "--data-root", str(space["tmp"]), "-o", str(rels)]) == 0
+    out = tmp_path / "kp" / "psytwill_space"
+    argv = _argv(space, out, vp=vp, kmap=False)
+    argv[argv.index("--release") + 1] = str(rels / "sp_0.1.0.json")
+    at = argv.index("chunks")
+    del argv[at - 1:at + 4]  # the V grain only
+    assert main(argv) == 0
+    img = pd.read_csv(out.parent / "psytwill_space.csv")
+    meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
+    fit = load_fit(sp / "V4.json")
+    kp = k_prime(fit.map, ["b"], fit.k)["k_prime_stable"]
+    assert fit.k == 4 and 0 < kp < fit.k
+    rows = img["stimulus_id"].isin(["img0004", "img0008"])
+    assert (img.loc[rows, "pspace_k_prime"] == kp).all() and (img.loc[~rows, "pspace_k_prime"] == fit.k).all()
+    assert (img.loc[rows, "pspace_gate_class"] == "undeclared").all()  # a, b name no battery gate
+    assert (img.loc[~rows, "pspace_gate_class"] == "complete").all()
+    cols = sorted(c for c in img.columns if c.startswith("pspace_v_"))
+    assert img.loc[rows, cols[kp:]].isna().all().all() and img.loc[rows, cols[:kp]].notna().all().all()
+    ref = tmp_path / "ref_kp.parquet"
+    assert main(["space", "project", "--features", str(vp), "--key", "stimulus_id", "--k", str(kp),
+                 "--space", str(sp / "V4.json"), "-o", str(ref)]) == 0
+    r = pd.read_parquet(ref).set_index("stimulus_id").loc[gone]
+    np.testing.assert_allclose(img.loc[rows, cols[:kp]].to_numpy(), r.to_numpy()[:, :kp], rtol=1e-5, atol=1e-6)
+    g = meta["input"]["grains"]["base"]
+    assert g["alignment"] == "centred"
+    pats = {tuple(p["absent"]): p for p in g["placement"]["patterns"]}
+    assert pats[("a",)]["n_rows"] == 2 and pats[("a",)]["k_prime_stable"] == kp
+    assert pats[()]["n_rows"] == N_HELD - 2 and pats[()]["k_prime_stable"] == fit.k
+    assert g["row_accounting"]["kept_flagged"]["below_k_pspace_v"] == 2
 
 
 def test_a_later_release_moves_the_earlier_family_aside(space, tmp_path):
@@ -269,7 +322,7 @@ def test_baseline_release_writes_its_own_model_prefix(space, tmp_path, capsys):
     assert any(c.startswith("b0_v_") for c in img.columns) and any(c.startswith("b0_vl_") for c in img.columns)
     assert not any(c.startswith("pspace_") for c in img.columns)
     meta = json.loads((out.parent / "b0.meta.json").read_text())
-    assert set(meta["models"]) == {"b0_v", "b0_vl", "b0_l"}
+    assert set(meta["models"]) == {"b0_v", "b0_vl", "b0_l", "b0_k_prime", "b0_gate_class"}
     capsys.readouterr()
     assert main(["space", "release", "write", "--name", "x", "--version", "0.1.0", "--model-prefix", "B-0",
                  "--blocks", str(sp / "V_t.json"), "-o", str(rels)]) == 1
@@ -391,6 +444,84 @@ def test_packed_units_are_item_masked_as_space_project_masks_them(tmp_path):
                                rtol=1e-5, atol=1e-5)
     meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
     assert meta["input"]["grains"]["base"]["window_reads"]["a"]["item_masked_rows"] == 7 * len(held)
+
+
+def _packed_release(tmp_path, windowed=True):
+    from tests.test_windows import FIT as WFIT, N_UNITS, _packed_table
+
+    table, inputs = _packed_table(tmp_path, windowed=windowed)
+    assert main(["features", str(table), "--refresh-segments", str(inputs)]) == 0
+    held = [f"ext-tc-unit-{u:03d}" for u in range(N_UNITS // 2)]
+    ex = tmp_path / "held.txt"
+    ex.write_text("\n".join(held) + "\n")
+    declare_list(ex)
+    sp = tmp_path / "space"
+    assert main(["space", "fit", "--features", str(table), *WFIT, "--exclude-ids", str(ex),
+                 "-o", str(sp), "--stem", "T_t"]) == 0
+    write_usage(tmp_path)
+    rels = tmp_path / "releases"
+    assert main(["space", "release", "write", "--name", "sp", "--version", "0.1.0", "--blocks",
+                 str(sp / "T_t.json"), "--data-root", str(tmp_path), "-o", str(rels)]) == 0
+    reg = tmp_path / "registry.tsv"
+    pd.DataFrame({"stimulus_id": held}).to_csv(reg, sep="\t", index=False)
+    argv = ["space", "release", "project", "--release", str(rels / "sp_0.1.0.json"), "--set", "toy",
+            "--registry", str(reg), "--grain", "-", "T", "stimulus_id,time", str(table)]
+    return table, sp, held, argv
+
+
+def test_causal_grain_is_shifted_and_its_lead_rows_placed_at_k_prime(tmp_path):
+    """`release project --causal` reads as `space project --causal` does (rule 3b.3): a's centred 4 s
+    window moves 2 s later, a is absent on each unit's first 2 s, and those rows are placed at b's
+    k', never dropped."""
+    from psytwill.placement import k_prime
+    from psytwill.space import load_fit
+    from tests.test_windows import N_BINS
+
+    table, sp, held, argv = _packed_release(tmp_path)
+    out = tmp_path / "store" / "psytwill_space"
+    assert main(argv + ["--causal", "-", "-o", str(out)]) == 0
+    fam = pd.read_csv(out.parent / "psytwill_space.csv")
+    meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
+    g = meta["input"]["grains"]["base"]
+    assert g["alignment"] == "causal"
+    assert g["window_reads"]["a"]["causal_shifts"]["a_00"]["shift_sec"] == 2.0
+    assert g["window_reads"]["a"]["absent_rows"] == 11 * len(held)  # as `space project --causal` counts
+    assert len(fam) == len(held) * N_BINS  # every row kept
+    fit = load_fit(sp / "T_t.json")
+    kp = k_prime(fit.map, ["b"], fit.k)["k_prime_stable"]
+    assert sum(p["n_rows"] for p in g["placement"]["patterns"] if p["absent"] == ["a"]) == 11 * len(held)
+    assert all(p["k_prime_stable"] == kp for p in g["placement"]["patterns"] if p["absent"] == ["a"])
+    lead = fam["time"] < 2.0
+    assert (fam.loc[lead, "pspace_k_prime"] == kp).all()
+    cols = sorted(c for c in fam.columns if c.startswith("pspace_t_"))
+    ref = tmp_path / "ref.parquet"
+    assert main(["space", "project", "--features", str(table), "--key", "stimulus_id,time", "--window", "0.5",
+                 "--space", str(sp / "T_t.json"), "--causal", "-o", str(ref)]) == 0
+    r = pd.read_parquet(ref)
+    r = r.assign(stimulus_id=r["stimulus_id"].astype(str), time=r["time"].astype(float))
+    got = fam[["stimulus_id", "time", "pspace_k_prime"]].merge(r, on=["stimulus_id", "time"], how="left")
+    full = (got["pspace_k_prime"] == fit.k).to_numpy()
+    np.testing.assert_allclose(fam.loc[full, cols].to_numpy(),
+                               got.loc[full, sorted(c for c in r.columns if c.startswith("T_"))].to_numpy(),
+                               rtol=1e-5, atol=1e-5)
+    centred = tmp_path / "centred" / "psytwill_space"
+    assert main(argv + ["-o", str(centred)]) == 0
+    c = pd.read_csv(centred.parent / "psytwill_space.csv")
+    assert json.loads((centred.parent / "psytwill_space.meta.json").read_text())["input"]["grains"]["base"][
+        "alignment"] == "centred"
+    assert not np.allclose(c[cols].to_numpy()[~lead.to_numpy()], fam[cols].to_numpy()[~lead.to_numpy()],
+                           equal_nan=True)  # the view changes values, not only the lead rows
+
+
+def test_causal_is_refused_where_it_cannot_apply(tmp_path, capsys):
+    """(A fit without window labels never reaches it: `release write` refuses an undeclared window.)"""
+    table, sp, held, argv = _packed_release(tmp_path)
+    assert main(argv + ["--causal", "chunks", "-o", str(tmp_path / "b" / "f")]) == 1
+    assert "that no --grain writes" in capsys.readouterr().err
+    bad = argv[:argv.index("--grain")] + ["--grain", "-", "T", "stimulus_id", str(table), "--causal", "-",
+                                          "-o", str(tmp_path / "c" / "f")]
+    assert main(bad) == 1
+    assert "has none" in capsys.readouterr().err
 
 
 def test_a_key_map_onto_numeric_looking_registry_ids(space, tmp_path):
