@@ -1044,3 +1044,146 @@ def test_aggregate_lists_a_sources_units_once_for_all_its_tables(tmp_path, monke
     for table in ("main", "frames", "events"):
         assert f"INCOMPLETE c/audio/{table}: units done per model gist 1/2" in out
     assert len(calls) - n_before == 3  # _filtered, _dir_stems, and the check once (was once per table)
+
+
+# ---- probe heads on a stored backbone (battery 0.6, rule 6.12) --------------------------------
+
+_CKPT = {"vitl14": "ViT-L-14/openai", "context_affect": "ViT-L-14/openai+context_affect_v1",
+         "aesthetics": "ViT-L-14/openai+sac+logos+ava1-l14-linearMSE", "clip": "ViT-B-32/laion2b_s34b_b79k"}
+
+
+def test_every_viz2psy_v_source_stores_the_backbone_before_its_first_head():
+    from psytwill.battery import BATTERY
+
+    for s in extract.build_sources():
+        heads = [m for m in s.models if m in BATTERY and BATTERY[m].backbone == "vitl14"]
+        if s.package != "viz2psy":
+            assert "vitl14" not in s.models and not heads
+            continue
+        assert heads, s.key
+        assert s.models.count("vitl14") == 1
+        assert s.models.index("vitl14") < min(s.models.index(h) for h in heads), s.key
+
+
+def _head_unit(tmp_path):
+    unit = extract.Unit(id="u0", out_dir=tmp_path / "durable" / "c" / "features" / "u0",
+                        inputs=[str(tmp_path / "brick.hdf5")], extra=["--start", "0", "--end", "3"])
+    src = extract.Source("c", "image", "viz2psy", "", ["clip", "vitl14", "aesthetics", "context_affect"],
+                         "synthetic", lambda: [unit])
+    return src, unit
+
+
+def test_a_head_is_applied_to_its_units_backbone_table(tmp_path):
+    src, unit = _head_unit(tmp_path)
+    cmd = extract.command_for(src, unit, "context_affect")
+    assert cmd[1:] == ["-m", "viz2psy.cli", "head", "context_affect", str(unit.out_dir / "vitl14.csv"),
+                       "-o", str(unit.out_dir / "context_affect.csv"), "--quiet"]
+    assert "head" not in extract.command_for(src, unit, "vitl14")  # the backbone is scored itself
+    # a source that stores no backbone scores the head on images, as before
+    bare = extract.Source("c", "image", "viz2psy", "", ["aesthetics"], "synthetic", lambda: [unit])
+    assert "head" not in extract.command_for(bare, unit, "aesthetics")
+
+
+def _write_cell(out_dir, model, rows="stimulus_id,x\na,1\n", backbone_sha=None):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{model}.csv").write_text(rows)
+    meta = {"schema_version": "1.3", "extractor": "viz2psy", "input": {"type": "hdf5_brick"},
+            "models": {model: {"checkpoint": _CKPT[model]}}}
+    if backbone_sha is not None:
+        meta["backbone"] = {"model": "vitl14", "sha256": backbone_sha}
+    (out_dir / f"{model}.meta.json").write_text(__import__("json").dumps(meta))
+
+
+def test_a_head_from_a_backbone_is_done_only_while_that_table_is_unchanged(tmp_path):
+    import hashlib
+
+    src, unit = _head_unit(tmp_path)
+    _write_cell(unit.out_dir, "vitl14", rows="stimulus_id,vitl14_000\na,0.1\n")
+    sha = hashlib.sha256((unit.out_dir / "vitl14.csv").read_bytes()).hexdigest()
+    _write_cell(unit.out_dir, "context_affect", backbone_sha=sha)
+    stem = extract.stem_for(src, unit, "context_affect")
+    assert extract.is_done(stem, src, unit)
+    # the backbone is rewritten (same value, re-serialised): the head no longer describes it
+    (unit.out_dir / "vitl14.csv").write_text("stimulus_id,vitl14_000\na,0.10\n")
+    assert not extract.is_done(stem, src, unit)
+    assert extract.is_done(extract.stem_for(src, unit, "vitl14"), src, unit)  # the backbone itself stays done
+    (unit.out_dir / "vitl14.csv").unlink()
+    assert not extract.is_done(stem, src, unit)
+
+
+def test_a_head_scored_on_images_is_carried(tmp_path):
+    src, unit = _head_unit(tmp_path)
+    _write_cell(unit.out_dir, "aesthetics")  # an 0.2.x cell: no backbone block, no vitl14 table
+    assert extract.is_done(extract.stem_for(src, unit, "aesthetics"), src, unit)
+
+
+class _FakeViz2psy:
+    """Writes each call's output and a clean sidecar (heads record the backbone's sha)."""
+
+    def __init__(self, fail=()):
+        self.calls, self.fail = [], set(fail)
+
+    def __call__(self, cmd, **kw):
+        import hashlib
+
+        out = Path(cmd[cmd.index("-o") + 1])
+        is_head = cmd[3] == "head"
+        model = cmd[4] if is_head else cmd[3]
+        self.calls.append(("head" if is_head else "score", model))
+        if model in self.fail:
+            return types.SimpleNamespace(returncode=1)
+        sha = hashlib.sha256(Path(cmd[5]).read_bytes()).hexdigest() if is_head else None
+        _write_cell(out.parent, model, backbone_sha=sha)
+        return types.SimpleNamespace(returncode=0)
+
+
+def _head_run(tmp_path, monkeypatch, fake):
+    src, unit = _head_unit(tmp_path)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path / "durable", pass_=lambda: None),
+                        raising=False)
+    monkeypatch.setattr(extract, "gpu_names", lambda: [])
+    (tmp_path / "brick.hdf5").write_text("")
+    monkeypatch.setattr(extract.subprocess, "run", fake)
+    return src, unit
+
+
+def test_run_scores_the_backbone_then_applies_the_heads(tmp_path, monkeypatch):
+    fake = _FakeViz2psy()
+    src, unit = _head_run(tmp_path, monkeypatch, fake)
+    args = _run_args(corpus="c", source="image", with_attached=True)
+    assert extract.cmd_run(args) == 0
+    assert fake.calls == [("score", "clip"), ("score", "vitl14"), ("head", "aesthetics"),
+                          ("head", "context_affect")]
+    assert all(extract.is_done(extract.stem_for(src, unit, m), src, unit) for m in src.models)
+
+
+def test_a_head_is_skipped_while_its_backbone_is_not_done(tmp_path, monkeypatch, capsys):
+    fake = _FakeViz2psy(fail={"vitl14"})
+    _head_run(tmp_path, monkeypatch, fake)
+    assert extract.cmd_run(_run_args(corpus="c", source="image")) == 1
+    assert ("head", "aesthetics") not in fake.calls
+    out = capsys.readouterr().out
+    assert "aesthetics[u0] SKIP: its backbone vitl14 is not done" in out
+
+
+def test_a_head_alone_is_a_cpu_job_over_a_stored_backbone(tmp_path, monkeypatch):
+    fake = _FakeViz2psy()
+    _head_run(tmp_path, monkeypatch, fake)
+    assert extract.cmd_run(_run_args(corpus="c", source="image", model="vitl14")) == 0
+    fake.calls.clear()
+    assert extract.cmd_run(_run_args(corpus="c", source="image", model="context_affect")) == 0
+    assert fake.calls == [("head", "context_affect")]
+
+
+def test_backbones_are_not_aggregated(tmp_path, monkeypatch):
+    src, unit = _head_unit(tmp_path)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path / "durable"), raising=False)
+    monkeypatch.setattr(extract, "is_done", lambda *a: True)
+    monkeypatch.setattr(extract._dir_stems, "cache", {}, raising=False)
+    for m in src.models:
+        unit.out_dir.mkdir(parents=True, exist_ok=True)
+        (unit.out_dir / f"{m}.csv").write_text(f"stimulus_id,{m}_0\na,1\n")
+    _, _, units_of = extract.aggregate_groups(_attached_args(with_attached=True))
+    assert set(units_of[("c", "image", "main")]) == {"clip", "aesthetics", "context_affect"}

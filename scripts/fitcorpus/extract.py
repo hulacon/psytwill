@@ -47,6 +47,17 @@ and the word2psy transcript families are sliced onto each recording by its
 sidecars gain a `carried_from` block. Every other aud2psy member is left for
 `run` to extract per recording, reading the carried tables.
 
+Probe heads (battery ``backbone``, psytwill-space 0.3.0 rule 6.12) run on CPU
+from their backbone's stored table: every viz2psy source declares the
+backbone (``vitl14``) just before the first head on it, so a pass cell's
+``*`` extracts it, and a head cell runs ``viz2psy head <model>
+<unit>/vitl14.csv``. A head cell is skipped while its unit's backbone is not
+done, and a head written from a backbone table is done only while that
+table's sha256 equals the one its sidecar records (a head scored on images,
+with no ``backbone`` block, is carried as before). Adding a head later is a
+CPU job: ``run --corpus C --model <head>`` over units whose backbone exists.
+Backbones are extraction caches, never aggregated into group tables.
+
 Producers run first; a consumer's manifest row names its unit's stored
 diarize turns / transcribe words (aud2psy >= 0.24.0). `--unit-slice A:B`
 takes units [A, B) of a corpus, for array tasks over items:
@@ -85,7 +96,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from psytwill.battery import BATTERY, check_sidecar
+from psytwill.battery import BACKBONES, BATTERY, check_sidecar
 from psytwill.fitcorpus import CORPORA, EXT_PREFIX, ext_id
 from psytwill.passmanifest import PassManifest, load_pass
 from psytwill.staging import ONE_RECORDING_LAYOUTS
@@ -107,6 +118,24 @@ NSD_TOTAL = 73000
 # members: excluded by kind, so a new captioner cannot leak into stills.
 V_MODELS = [m.model for m in BATTERY.values() if m.extractor == "viz2psy" and m.kind != "text"]
 A_MODELS = [m.model for m in BATTERY.values() if m.extractor == "aud2psy"]
+
+
+def with_backbones(models: list[str]) -> list[str]:
+    """``models`` with each backbone a head reads inserted just before its first head
+    (the backbone's cell must be done before a head can read its table)."""
+    out: list[str] = []
+    for m in models:
+        bb = BATTERY[m].backbone if m in BATTERY else None
+        if bb and bb not in out:
+            out.append(bb)
+        out.append(m)
+    return out
+
+
+def backbone_of(src: "Source", model: str) -> str | None:
+    """The backbone ``model`` is applied from in ``src``, or None (scored itself)."""
+    bb = BATTERY[model].backbone if model in BATTERY else None
+    return bb if bb and bb in src.models else None
 L_MODELS = [m.model for m in BATTERY.values() if m.extractor == "word2psy"]
 
 # Frame captions from a prompted VLM (viz2psy caption_vlm; psytwill-space
@@ -564,7 +593,7 @@ def _caption_units(corpus: str, ctype: str) -> list[Unit]:
 def build_sources() -> list[Source]:
     S: list[Source] = []
     S.append(Source(
-        "nsd", "image", "viz2psy", "", [m for m in V_MODELS if m != "motion"],
+        "nsd", "image", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
         f"73,000 NSD images read from the hdf5 brick in {NSD_TOTAL // NSD_UNIT} shards of {NSD_UNIT:,}; "
         "BLIP captioning skipped (COCO human captions are the L input)",
         _nsd_units,
@@ -579,7 +608,7 @@ def build_sources() -> list[Source]:
         what = ("Blender open movies (CC-BY, whole films)" if corpus == "blender"
                 else f"staged CNeuroMod {corpus} segments")
         S.append(Source(
-            corpus, "frames", "viz2psy", "", V_MODELS + [CAPTION_VLM],
+            corpus, "frames", "viz2psy", "", with_backbones(V_MODELS + [CAPTION_VLM]),
             f"{what}, frames every {GRID_HOP} s "
             f"({CAPTION_VLM} only on {CAPTION_VLM_GPU or 'any GPU'})",
             lambda c=corpus: _video_units(c),
@@ -603,7 +632,7 @@ def build_sources() -> list[Source]:
             depends=f"{corpus}/audio/transcribe",
         ))
     S.append(Source(
-        "ava", "frames", "viz2psy", "", list(V_MODELS),
+        "ava", "frames", "viz2psy", "", with_backbones(list(V_MODELS)),
         f"AVA films, minutes 15-30, frames every {GRID_HOP} s through the framing table "
         f"(motion included; no {CAPTION_VLM})",
         lambda: _ava_units("video"),
@@ -648,14 +677,14 @@ def build_sources() -> list[Source]:
                 depends="inputs",
             ))
     S.append(Source(
-        "avcaps", "frames", "viz2psy", "", [m for m in V_MODELS if m != "motion"],
+        "avcaps", "frames", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
         f"AVCaps frames every {GRID_HOP} s via viz2psy's video sampler, staged as PNG and scored "
         "as images ~1,000 per call (motion is video-only and belongs to D, not V); "
         "0.1.0 / l-hub, unframed: superseded by avcaps/video",
         _avcaps_frame_units,
     ))
     S.append(Source(
-        "avcaps", "video", "viz2psy", "", [m for m in V_MODELS if m != "motion"],
+        "avcaps", "video", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
         f"AVCaps clips through viz2psy's video path, framing table applied, frames every "
         f"{GRID_HOP} s, {AVCAPS_VIDEO_UNIT} clips per call (viz2psy >= 0.20.0 video sets; "
         "motion left out as for the stills)",
@@ -698,9 +727,46 @@ def is_done(stem: Path, src: Source | None = None, unit: Unit | None = None) -> 
         return False
     if check_sidecar(sidecar, source=str(meta)):
         return False
+    if not backbone_current(sidecar, stem):
+        return False
     if src is not None and unit is not None and is_video_cell(src, unit):
         return framing_current(sidecar, unit)
     return True
+
+
+_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def file_sha256(path: Path) -> str | None:
+    """sha256 of ``path`` (None if absent), cached per (path, size, mtime) for this process."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key not in _SHA_CACHE:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        _SHA_CACHE[key] = h.hexdigest()
+    return _SHA_CACHE[key]
+
+
+def backbone_current(sidecar: dict, stem: Path) -> bool:
+    """A head written from a stored backbone (`viz2psy head`; its sidecar's ``backbone``
+    block) is current only while the backbone table beside it has the sha256 it read.
+    A cell with no ``backbone`` block was scored on images and is not judged here."""
+    block = sidecar.get("backbone")
+    if not block:
+        return True
+    model = block.get("model")
+    if model not in BACKBONES or not block.get("sha256"):
+        return False
+    heads = list(sidecar.get("models") or {})
+    # the cell's source prefix, read off its own stem (`<prefix><head>.csv`)
+    prefix = stem.stem[:-len(heads[0])] if len(heads) == 1 and stem.stem.endswith(heads[0]) else ""
+    return file_sha256(stem.parent / f"{prefix}{model}.csv") == block["sha256"]
 
 
 def framing_current(sidecar: dict, unit: Unit) -> bool:
@@ -776,6 +842,9 @@ def pass_problem(src: Source, unit: Unit, model: str) -> str | None:
 
 def command_for(src: Source, unit: Unit, model: str) -> list[str]:
     stem = stem_for(src, unit, model)
+    bb = backbone_of(src, model)
+    if bb:  # a head: applied on CPU to the unit's stored backbone table
+        return [PY, "-m", "viz2psy.cli", "head", model, str(stem_for(src, unit, bb)), "-o", str(stem), "--quiet"]
     if src.package == "viz2psy":
         cmd = [PY, "-m", "viz2psy.cli", model, *unit.inputs,
                "-o", str(stem), "--batch-size", str(VIZ_BATCH.get(model, 64)), "--no-viz", "--quiet"]
@@ -1181,6 +1250,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             # built lazily so a unit's audio and transcript run in one job; a curated
             # transcript is stage.py's, never stood in for by the ASR
             _ensure_transcript_input(src.corpus, unit, force=args.redo)
+        bb = backbone_of(src, model)
+        if bb and not is_done(stem_for(src, unit, bb), src, unit):
+            print(f"  [{i}/{len(todo)}] {label} SKIP: its backbone {bb} is not done in {unit.out_dir}")
+            n_fail += 1
+            failures.append(f"{label} (backbone {bb} not done)")
+            continue
         missing = [p for p in unit.inputs if not Path(p).exists()]
         if missing:
             print(f"  [{i}/{len(todo)}] {label} SKIP: input missing: {missing[0]}"
@@ -1313,6 +1388,8 @@ def aggregate_groups(args: argparse.Namespace) -> tuple[dict[tuple[str, str, str
     skipped: list[tuple[Path, str]] = []
     units_of: dict[tuple[str, str, str], dict[str, set[Path]]] = {}
     for src, unit, model in _filtered(args):
+        if model in BACKBONES:  # an extraction cache for its heads, not a feature table
+            continue
         if not is_done(stem_for(src, unit, model), src, unit):
             continue
         for table, path in family_tables(src, unit, model).items():

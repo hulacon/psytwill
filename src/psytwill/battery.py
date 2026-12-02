@@ -29,6 +29,15 @@ sides — the stimfeat-campaign lesson):
   in both directions (nothing in the battery the package no longer ships,
   nothing shipped that the battery has not admitted or explicitly excluded)?
 
+**Backbones and probe heads** (battery 0.6). A *backbone* (:data:`BACKBONES`,
+e.g. ``vitl14``) is a frozen network's raw embedding, stored once so that the
+*heads* reading it (``BatteryModel.backbone``) are applied on CPU from the
+stored table (``viz2psy head``) rather than re-running the network per head
+(psytwill-space 0.3.0 rule 6.12: a probe costs a CPU fit, not a GPU pass). A
+backbone is pinned like a member, so its sidecars pass :func:`check_sidecar`,
+but it is no feature space: never a block member, never attached, never in a
+group table.
+
 **Attached models** (battery 0.4). A model with ``attached=True`` is pinned like
 any other, so its tables may sit in group tables and pass :func:`check_sidecar`.
 It is never a block member: ``space fit`` leaves it out of a block's default
@@ -56,8 +65,11 @@ from psytwill.exceptions import BatteryError
 #: 0.5 (2026-11-28): presence gates (`GATES`, `BatteryModel.gates`) for the
 #: placement contract, audited against emitted presence (`speech` implies `sone`, not
 #: `voiced`; egemaps has its own `egemaps_voiced`); no model, pin or inventory changes.
-BATTERY_VERSION = "0.5"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
-BATTERY_CLAMPED_ON = "2026-11-13"
+#: 0.6 (2026-12-02): backbones (`BACKBONES`: vitl14) and `BatteryModel.backbone` on the
+#: probe heads that read one (rule 6.12); re-clamped against the releases current that
+#: day. No member, pin or inventory changes.
+BATTERY_VERSION = "0.6"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
+BATTERY_CLAMPED_ON = "2026-12-02"
 
 #: Extractor versions the battery was clamped against. Outputs already in
 #: the mmmdata store span earlier versions of the same checkpoints (aud2psy
@@ -73,9 +85,12 @@ BATTERY_CLAMPED_ON = "2026-11-13"
 #: older than the releases that first ship those models. Battery 0.5 changed
 #: no model, pin or inventory, so the clamp date (and these versions) stand;
 #: a release dated after the clamp (aud2psy 0.24.0) is deliberately not named.
+#:
+#: 2026-12-02 (battery 0.6): re-clamped on the day viz2psy 0.24.0 ships `viz2psy
+#: head`; aud2psy 0.24.0 (2026-11-14) is the release current that day.
 EXTRACTOR_VERSIONS: dict[str, str] = {
-    "viz2psy": "0.23.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2, 0.18.0 in 0.3 (caption_vlm)
-    "aud2psy": "0.23.0",  # 0.17.0 through battery 0.3
+    "viz2psy": "0.24.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2, 0.18.0 in 0.3, 0.23.0 in 0.4-0.5
+    "aud2psy": "0.24.0",  # 0.17.0 through battery 0.3, 0.23.0 in 0.4-0.5
     "word2psy": "0.14.0",  # 0.9.0 through battery 0.3
 }
 
@@ -186,6 +201,10 @@ class BatteryModel:
     #: detector (psytwill-space 0.3.0 rule 5.4). () = ungated. A split member's
     #: own gates are in :data:`SPLIT_MEMBER_GATES`
     gates: tuple[str, ...] = ()
+    #: the backbone (a name in :data:`BACKBONES`) this model is a head on: its
+    #: columns are a function of that backbone's stored embedding alone, so it is
+    #: applied on CPU from the stored table (`viz2psy head`). None = scored itself.
+    backbone: str | None = None
 
     @property
     def prefixes(self) -> tuple[str, ...]:
@@ -210,7 +229,8 @@ BATTERY: dict[str, BatteryModel] = {
     for m in (
         # ---- viz2psy 0.18.0 (16) ------------------------------------------
         _m("aesthetics", "viz2psy", "visual", "profile", 1,
-           "ViT-L-14/openai+sac+logos+ava1-l14-linearMSE"),
+           "ViT-L-14/openai+sac+logos+ava1-l14-linearMSE", backbone="vitl14",
+           notes="an MLP head on vitl14 (viz2psy >= 0.24.0 applies it from the stored table)"),
         _m("caption", "viz2psy", "visual", "text", None,
            "Salesforce/blip-image-captioning-large",
            notes="caption_text (dtype string); the word2psy cap: source"),
@@ -221,7 +241,7 @@ BATTERY: dict[str, BatteryModel] = {
                  "types: extract every cell on one (H100)"),
         _m("clip", "viz2psy", "visual", "embedding", 512, _CLIP),
         _m("context_affect", "viz2psy", "visual", "profile", 2, "ViT-L-14/openai+context_affect_v1",
-           attached=True, notes="attached: VEATIC valence / arousal probe on CLIP ViT-L-14 "
+           attached=True, backbone="vitl14", notes="attached: VEATIC valence / arousal probe on CLIP ViT-L-14 "
                                 "(viz2psy >= 0.22.0)"),
         _m("depth", "viz2psy", "visual", "profile", 6,
            "depth-anything/Depth-Anything-V2-Small-hf",
@@ -233,7 +253,7 @@ BATTERY: dict[str, BatteryModel] = {
         _m("emonet", "viz2psy", "visual", "profile", 20,
            "emonet-pytorch/osf-amdju"),
         _m("experiential", "viz2psy", "visual", "profile", 59, "ViT-L-14/openai+experiential_v1",
-           attached=True, notes="attached: Binder experiential attributes, image probe on CLIP "
+           attached=True, backbone="vitl14", notes="attached: Binder experiential attributes, image probe on CLIP "
                                 "ViT-L-14 (viz2psy >= 0.23.0)"),
         _m("faces", "viz2psy", "visual", "profile", 5,
            "opencv_zoo/face_detection_yunet_2023mar", gates=("two_faces",),
@@ -320,6 +340,26 @@ BATTERY: dict[str, BatteryModel] = {
 }
 
 
+#: Backbones (battery 0.6): a frozen network's raw embedding, stored once per
+#: source unit so the heads on it (``BatteryModel.backbone``) run on CPU. Pinned
+#: like members (so their sidecars pass :func:`check_sidecar`), never block
+#: members, never attached, never aggregated into group tables.
+BACKBONES: dict[str, BatteryModel] = {
+    m.model: m
+    for m in (
+        _m("vitl14", "viz2psy", "visual", "embedding", 768, "ViT-L-14/openai",
+           notes="L2-normalised CLIP ViT-L-14 (OpenAI) embedding of the squashed image, the "
+                 "input aesthetics, context_affect and experiential read; an extraction "
+                 "cache for their heads, not a feature space"),
+    )
+}
+
+
+def heads_on(backbone: str, battery: Mapping[str, BatteryModel] | None = None) -> list[str]:
+    """Battery models that are heads on ``backbone``, in battery order."""
+    return [m.model for m in (BATTERY if battery is None else battery).values() if m.backbone == backbone]
+
+
 #: Models an extractor ships that the battery deliberately does NOT admit,
 #: each with its reason. :func:`check_registry` counts them as accounted for,
 #: so declining a model is a recorded decision rather than a red test; a
@@ -330,8 +370,6 @@ NOT_ADMITTED: dict[str, dict[str, str]] = {
                  "(mmmdata-agents workbench functional-space, 2026-09-28). Not a "
                  "psytwill-space member: admission would add it to V at the next fit, "
                  "where dinov2/clip/places/gist already cover it (Ben 2026-10-01).",
-        "vitl14": "the raw CLIP ViT-L-14 embedding the attached heads read (context_affect, "
-                  "experiential, aesthetics); an extraction cache, not a feature space of its own.",
     },
     "aud2psy": {
         "phonetics": "candidate A member (articulatory features from a CTC phone "
@@ -342,13 +380,35 @@ NOT_ADMITTED: dict[str, dict[str, str]] = {
 
 
 def _validate(battery: Mapping[str, BatteryModel],
-              not_admitted: Mapping[str, Mapping[str, str]] = NOT_ADMITTED) -> None:
+              not_admitted: Mapping[str, Mapping[str, str]] = NOT_ADMITTED,
+              backbones: Mapping[str, BatteryModel] = BACKBONES) -> None:
     for ext, models in not_admitted.items():
         if ext not in EXTRACTOR_VERSIONS:
             raise BatteryError(f"NOT_ADMITTED names unknown extractor {ext!r}")
         both = sorted(m for m in models if m in battery and battery[m].extractor == ext)
         if both:
             raise BatteryError(f"{ext} model(s) {both} are both admitted and NOT_ADMITTED")
+        both = sorted(m for m in models if m in backbones)
+        if both:
+            raise BatteryError(f"{ext} model(s) {both} are both backbones and NOT_ADMITTED")
+    for b in backbones.values():
+        if b.model in battery:
+            raise BatteryError(f"{b.model} is both a backbone and a battery member")
+        if b.attached or b.gates or b.backbone or b.kind != "embedding" or b.checkpoint is None:
+            raise BatteryError(f"backbone {b.model}: a backbone is an ungated learned embedding, "
+                               "never attached, not itself a head")
+    for m in battery.values():
+        if m.backbone is None:
+            continue
+        bb = backbones.get(m.backbone)
+        if bb is None:
+            raise BatteryError(f"{m.model}: backbone {m.backbone!r} is not in BACKBONES")
+        if bb.extractor != m.extractor:
+            raise BatteryError(f"{m.model}: a head runs in its backbone's extractor ({bb.extractor}), "
+                               f"not {m.extractor}")
+        if not (m.checkpoint or "").startswith(bb.checkpoint + "+"):
+            raise BatteryError(f"{m.model}: checkpoint {m.checkpoint!r} does not name its backbone "
+                               f"{bb.checkpoint!r} (`<backbone>+<head>`)")
     for g in GATES.values():
         bad = [h for h in g.implies if h not in GATES]
         if bad:
@@ -359,7 +419,7 @@ def _validate(battery: Mapping[str, BatteryModel],
         if bad:
             raise BatteryError(f"{name}: unknown gate(s) {bad}")
     owners: dict[str, str] = {}
-    for m in battery.values():
+    for m in [*battery.values(), *backbones.values()]:
         if m.extractor not in EXTRACTOR_VERSIONS:
             raise BatteryError(f"{m.model}: unknown extractor {m.extractor!r}")
         if m.modality not in MODALITIES or m.kind not in KINDS:
@@ -410,6 +470,12 @@ def model_gates(model: str) -> tuple[str, ...]:
 _validate(BATTERY)
 
 
+def pinned_model(name: str, battery: Mapping[str, BatteryModel] = BATTERY,
+                 backbones: Mapping[str, BatteryModel] = BACKBONES) -> BatteryModel | None:
+    """The pin for ``name``: a battery member, else a backbone, else None."""
+    return battery.get(name) or backbones.get(name)
+
+
 def tie_groups(battery: Mapping[str, BatteryModel] = BATTERY) -> dict[str, tuple[str, ...]]:
     """Models sharing one checkpoint string — the cross-modal guarantees.
 
@@ -443,6 +509,7 @@ def to_records(battery: Mapping[str, BatteryModel] = BATTERY) -> list[dict[str, 
                 "notes": m.notes,
                 "attached": m.attached,
                 "gates": list(m.gates),
+                "backbone": m.backbone,
             }
         )
     return rows
@@ -470,7 +537,7 @@ def _check_one(sidecar: Mapping[str, Any], source: str, battery: Mapping[str, Ba
     extractor = sidecar.get("extractor")
     models = sidecar.get("models") or {}
     for name, entry in models.items():
-        pinned = battery.get(name)
+        pinned = pinned_model(name, battery)
         if pinned is None and is_release_model(extractor, entry):
             continue
         if pinned is None:
@@ -561,16 +628,18 @@ def check_registry(
     *,
     battery: Mapping[str, BatteryModel] = BATTERY,
     not_admitted: Mapping[str, Mapping[str, str]] = NOT_ADMITTED,
+    backbones: Mapping[str, BatteryModel] = BACKBONES,
 ) -> tuple[set[str], set[str]]:
     """Two-sided registry cross-check for one extractor.
 
     Returns ``(missing_from_battery, missing_from_registry)``: models the
-    package ships that the battery has neither admitted nor listed in
-    ``not_admitted``, and battery models the package no longer ships. Both
+    package ships that the battery has neither admitted, pinned as a backbone
+    nor listed in ``not_admitted``, and battery models or backbones the
+    package no longer ships. Both
     empty means the clamp and the package agree.
     """
     if extractor not in EXTRACTOR_VERSIONS:
         raise BatteryError(f"unknown extractor {extractor!r}; battery covers {sorted(EXTRACTOR_VERSIONS)}")
     live = set(registry_names)
-    pinned = {m.model for m in battery.values() if m.extractor == extractor}
+    pinned = {m.model for m in [*battery.values(), *backbones.values()] if m.extractor == extractor}
     return live - pinned - set(not_admitted.get(extractor, {})), pinned - live

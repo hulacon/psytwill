@@ -3,7 +3,39 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
-## 0.88.0 — 2026-12-02
+## 0.89.0 — 2026-12-02
+
+Minor: the probe family (psytwill-space 0.3.0 rule 6.12). A probe head reads a
+stored backbone table on CPU instead of re-running the backbone per head, so
+adding a probe costs a CPU pass, not a GPU one. Battery 0.6.
+
+### Added
+- **Backbones** (`battery.BACKBONES`: `vitl14`, CLIP ViT-L-14 / OpenAI, 768).
+  A backbone is pinned like a member, so its sidecars pass `check_sidecar` and
+  `check_registry` counts it in both directions, but it is never a block
+  member, never attached and never aggregated. `vitl14` leaves `NOT_ADMITTED`.
+- **`BatteryModel.backbone`**: the backbone a model is a head on
+  (`aesthetics`, `context_affect`, `experiential` read `vitl14`). Validation
+  refuses a head on an unknown backbone, in another extractor, or whose
+  checkpoint does not read `<backbone>+<head>`. `battery.heads_on()`;
+  `psytwill battery` lists each backbone and its heads; `to_records` carries
+  `backbone`.
+- **`fitcorpus/extract.py` stores the backbone and applies heads from it.**
+  - Every viz2psy source declares `vitl14` just before its first head, so a
+    pass cell's `*` extracts it.
+  - A head cell runs `viz2psy head <model> <unit>/vitl14.csv` (viz2psy >=
+    0.24.0) and is skipped while that table is not done.
+  - A head written from a backbone is done only while the table's sha256
+    equals the one its sidecar records. A head scored on images (no
+    `backbone` block) is carried as before.
+  - `run --model <head>` is a CPU-only job over units whose backbone exists.
+  - Backbones are never aggregated into group tables.
+
+### Changed
+- **Battery 0.6, re-clamped 2026-12-02** against the releases current that
+  day: viz2psy 0.24.0 (the first with `viz2psy head`), aud2psy 0.24.0,
+  word2psy 0.14.0. No member, pin, gate or inventory changes.
+
 
 Minor: projected families are labelled, and a release's store tables are
 archived instead of overwritten (psytwill-space 0.3.0 rule 8 / 8.4).

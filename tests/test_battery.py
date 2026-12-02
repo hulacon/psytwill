@@ -5,6 +5,7 @@ import json
 import pytest
 
 from psytwill.battery import (
+    BACKBONES,
     BATTERY,
     BATTERY_CLAMPED_ON,
     BATTERY_VERSION,
@@ -13,6 +14,7 @@ from psytwill.battery import (
     BatteryModel,
     _validate,
     check_registry,
+    heads_on,
     check_sidecar,
     models_seen,
     tie_groups,
@@ -183,7 +185,7 @@ class TestCheckRegistry:
         assert check_registry("word2psy", live2) == ({"pos_tags"}, {"wordform"})
 
     def test_not_admitted_model_is_accounted_for(self):
-        live = {m.model for m in BATTERY.values() if m.extractor == "viz2psy"} | {"vgg19"}
+        live = {m.model for m in BATTERY.values() if m.extractor == "viz2psy"} | {"vgg19", "vitl14"}
         assert check_registry("viz2psy", live) == (set(), set())
         assert check_registry("viz2psy", live, not_admitted={}) == ({"vgg19"}, set())
         # another extractor's exclusion does not excuse it
@@ -216,17 +218,20 @@ class TestCli:
         assert len(rows) == 52
 
     def test_extractor_versions_are_those_released_by_the_clamp_date(self, capsys):
-        # the releases current on BATTERY_CLAMPED_ON: the first to ship every
-        # attached model, and none released after the clamp
-        assert BATTERY_CLAMPED_ON == "2026-11-13"
-        assert EXTRACTOR_VERSIONS == {"viz2psy": "0.23.0", "aud2psy": "0.23.0", "word2psy": "0.14.0"}
+        # the releases current on BATTERY_CLAMPED_ON (battery 0.6): viz2psy 0.24.0
+        # is the first to ship `viz2psy head`, and none released after the clamp
+        assert BATTERY_CLAMPED_ON == "2026-12-02"
+        assert EXTRACTOR_VERSIONS == {"viz2psy": "0.24.0", "aud2psy": "0.24.0", "word2psy": "0.14.0"}
         assert main(["battery"]) == 0
-        header = capsys.readouterr().out.splitlines()[0]
-        assert header.endswith("viz2psy 0.23.0, aud2psy 0.23.0, word2psy 0.14.0")
+        out = capsys.readouterr().out.splitlines()
+        assert out[0].endswith("viz2psy 0.24.0, aud2psy 0.24.0, word2psy 0.14.0")
+        assert out[-1].startswith("backbone vitl14 (viz2psy, 768, ViT-L-14/openai)")
+        assert out[-1].endswith("aesthetics, context_affect, experiential")
         assert main(["battery", "--json"]) == 0
         rows = {r["model"]: r for r in json.loads(capsys.readouterr().out)}
-        assert rows["experiential"]["extractor_version"] == "0.23.0"
-        assert rows["tonal"]["extractor_version"] == "0.23.0"
+        assert rows["experiential"]["extractor_version"] == "0.24.0"
+        assert rows["experiential"]["backbone"] == "vitl14"
+        assert rows["tonal"]["extractor_version"] == "0.24.0"
         assert rows["lexical_norms_experiential"]["extractor_version"] == "0.14.0"
 
     def test_check_files(self, tmp_path, capsys):
@@ -289,3 +294,42 @@ def test_release_checkpoint_refuses_a_trailing_newline():
 
     assert is_release_model("psytwill", {"checkpoint": "sp@0.1.0:V_t"})
     assert not is_release_model("psytwill", {"checkpoint": "sp@0.1.0:V_t\n"})
+
+
+class TestBackbones:
+    """Battery 0.6: a backbone is pinned like a member but is never one (rule 6.12)."""
+
+    def test_vitl14_is_a_backbone_not_a_member(self):
+        assert set(BACKBONES) == {"vitl14"}
+        assert "vitl14" not in BATTERY
+        assert heads_on("vitl14") == ["aesthetics", "context_affect", "experiential"]
+
+    def test_its_sidecar_passes_and_a_drifted_one_does_not(self):
+        assert check_sidecar(_sidecar("vitl14", "ViT-L-14/openai")) == []
+        out = check_sidecar(_sidecar("vitl14", "ViT-L-14/laion2b_s32b_b82k"))
+        assert len(out) == 1 and "checkpoint_mismatch vitl14" in out[0]
+
+    def test_registry_counts_it_both_ways(self):
+        live = {m.model for m in BATTERY.values() if m.extractor == "viz2psy"} | {"vgg19", "vitl14"}
+        assert check_registry("viz2psy", live) == (set(), set())
+        assert check_registry("viz2psy", live - {"vitl14"}) == (set(), {"vitl14"})
+        assert check_registry("viz2psy", live, backbones={}) == ({"vitl14"}, set())
+
+    def test_a_head_on_an_unknown_backbone_is_refused(self):
+        bad = dict(BATTERY)
+        bad["probe_x"] = BatteryModel("probe_x", "viz2psy", "visual", "profile", 1,
+                                      "ViT-L-14/openai+x_v1", backbone="dinov2_cache")
+        with pytest.raises(BatteryError, match="not in BACKBONES"):
+            _validate(bad)
+
+    def test_a_head_checkpoint_names_its_backbone(self):
+        bad = dict(BATTERY)
+        bad["probe_x"] = BatteryModel("probe_x", "viz2psy", "visual", "profile", 1, "x_v1", backbone="vitl14")
+        with pytest.raises(BatteryError, match="does not name its backbone"):
+            _validate(bad)
+
+    def test_a_backbone_cannot_also_be_a_member_or_not_admitted(self):
+        with pytest.raises(BatteryError, match="both a backbone and a battery member"):
+            _validate({**BATTERY, "vitl14": BACKBONES["vitl14"]})
+        with pytest.raises(BatteryError, match="both backbones and NOT_ADMITTED"):
+            _validate(BATTERY, {"viz2psy": {"vitl14": "x"}})
