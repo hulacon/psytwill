@@ -183,6 +183,9 @@ def _run_features(args: argparse.Namespace) -> None:
             f"{entry['n_feature_columns']} feature cols{note}"
         )
     print(f"  {summary['meta_path']}")
+    if summary.get("archived_previous"):
+        a = summary["archived_previous"]
+        print(f"  archived the previous table ({a['release']}) to {a['path']} (SHA256SUMS checked)")
     if args.segments_dir:
         from psytwill.windows import record_table_segments
 

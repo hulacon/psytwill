@@ -135,7 +135,7 @@ def test_family_reproduces_space_and_relate_project(space, family):
 
 def test_sidecar_pins_the_release_and_records_the_guards(space, family):
     meta = json.loads((family.parent / "psytwill_space.meta.json").read_text())
-    assert meta["schema_version"] == "1.1" and meta["extractor"] == "psytwill"
+    assert meta["schema_version"] == "1.4" and meta["extractor"] == "psytwill"
     assert meta["input"]["release_version"] == "0.1.0"
     v, vl = meta["models"]["pspace_v"], meta["models"]["pspace_vl"]
     assert v["checkpoint"] == "sp@0.1.0:V_t" and v["modality"] == "visual" and list(v["tables"]) == ["base"]
@@ -171,6 +171,55 @@ def test_features_reads_the_family_with_no_special_case(family, tmp_path):
                    "pspace_gate_class": "n/a"}
     assert df.loc[df["model"] == "pspace_gate_class", "value_str"].notna().all()
     assert (df.loc[df["model"] == "pspace_k_prime", "value"] >= 1).all()
+    # the family's labels reach the store table
+    labels = json.loads(out.with_suffix(".meta.json").read_text())["model_labels"]
+    assert labels["pspace_v"]["default"]["derivation"] == "embedding"
+    assert labels["pspace_k_prime"]["default"]["derivation"] == "bookkeeping"
+
+
+def test_every_family_column_is_labelled(space, family):
+    """Contract B 1.2: every model carries labels a strict reader accepts; untimed blocks declare no window;
+    each table has a BIDS-style column sidecar naming every non-key column."""
+    from psytwill.labels import read_model_labels, resolve
+
+    meta = json.loads((family.parent / "psytwill_space.meta.json").read_text())
+    for name, entry in meta["models"].items():
+        lab = read_model_labels(meta, name)
+        cols = [c for t in meta["output"].values() for c in t["columns"] if c == name or c.startswith(name + "_")]
+        res = resolve(lab, cols, model=name)
+        assert {e["derivation"] for e in res.values()} == (
+            {"bookkeeping"} if entry["kind"] == "placement" else {"embedding"})
+        assert all(e["interpretability"] == "opaque" and "window_sec" not in e for e in res.values())
+    assert "full k" in meta["models"]["pspace_vl"]["labels"]["default"]["Description"]
+    assert "full k" in meta["models"]["pspace_vl"]["nulls"]["pspace_vl_000"]["when"]
+    for tname, key in (("base", ["stimulus_id"]), ("chunks", ["stimulus_id", "chunk_idx"])):
+        o = meta["output"][tname]
+        side = json.loads(Path(o["columns_json"]).read_text())
+        assert list(side) == [c for c in o["columns"] if c not in key]
+        assert Path(o["columns_json"]).name == Path(o["path"]).with_suffix(".json").name
+
+
+def test_block_window_labels_takes_the_widest_member_window():
+    from psytwill.exceptions import SpaceError
+    from psytwill.release_project import block_window_labels
+
+    def man(*wins, key="stimulus_id,time"):
+        return {"block": "A", "key": key, "members": [f"m{i}" for i in range(len(wins))],
+                "member_features": {f"m{i}": ["c"] for i in range(len(wins))},
+                "per_member": {f"m{i}": {"labels": {"c": w}} for i, w in enumerate(wins)}}
+
+    c10, c2 = {"window_sec": 10.0, "window_align": "centred"}, {"window_sec": 2.0, "window_align": "centred"}
+    grid, event = {"window_sec": "grid"}, {"window_sec": "event"}
+    assert block_window_labels(man(c2, c10, grid), causal=False) == {"window_sec": 10.0, "window_align": "centred"}
+    assert block_window_labels(man(c2, c10, grid), causal=True) == {"window_sec": 10.0, "window_align": "trailing"}
+    assert block_window_labels(man(c2, event), causal=True) == {"window_sec": "event"}
+    assert block_window_labels(man(grid, grid), causal=False) == {"window_sec": "grid"}
+    assert block_window_labels(man(c10, {}), causal=False) == {}  # one undeclared column: undeclared
+    assert block_window_labels(man(c10, key="stimulus_id"), causal=False) == {}  # untimed block
+    trailing = {"window_sec": 8.0, "window_align": "trailing"}
+    with pytest.raises(SpaceError, match="centred and trailing"):
+        block_window_labels(man(c10, trailing), causal=False)
+    assert block_window_labels(man(c10, trailing), causal=True)["window_align"] == "trailing"
 
 
 def test_fitted_rows_are_refused(space, tmp_path, capsys):
@@ -268,6 +317,7 @@ def test_a_later_release_moves_the_earlier_family_aside(space, tmp_path):
     assert main(_argv(space, out, version="0.2.0")) == 0
     old = out.parent / "psytwill_space_0.1.0"
     assert (old / "psytwill_space.meta.json").exists() and (old / "psytwill_space_chunks.csv").exists()
+    assert (old / "psytwill_space.json").exists() and (old / "psytwill_space_chunks.json").exists()
     meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
     assert meta["input"]["release_version"] == "0.2.0" and meta["input"]["archived_previous"] == str(old)
 
@@ -493,6 +543,11 @@ def test_causal_grain_is_shifted_and_its_lead_rows_placed_at_k_prime(tmp_path):
     assert all(p["k_prime_stable"] == kp for p in g["placement"]["patterns"] if p["absent"] == ["a"])
     lead = fam["time"] < 2.0
     assert (fam.loc[lead, "pspace_k_prime"] == kp).all()
+    # the widest member window (a: 4 s centred; b: grid), read trailing on a causal table
+    want = {"window_sec": 4.0, "window_align": "trailing"}
+    for name in ("pspace_t", "pspace_k_prime", "pspace_gate_class"):
+        assert {k: meta["models"][name]["labels"]["default"].get(k) for k in want} == want
+    assert meta["models"]["pspace_t"]["window_sec"] == 4.0
     cols = sorted(c for c in fam.columns if c.startswith("pspace_t_"))
     ref = tmp_path / "ref.parquet"
     assert main(["space", "project", "--features", str(table), "--key", "stimulus_id,time", "--window", "0.5",
@@ -507,8 +562,9 @@ def test_causal_grain_is_shifted_and_its_lead_rows_placed_at_k_prime(tmp_path):
     centred = tmp_path / "centred" / "psytwill_space"
     assert main(argv + ["-o", str(centred)]) == 0
     c = pd.read_csv(centred.parent / "psytwill_space.csv")
-    assert json.loads((centred.parent / "psytwill_space.meta.json").read_text())["input"]["grains"]["base"][
-        "alignment"] == "centred"
+    cmeta = json.loads((centred.parent / "psytwill_space.meta.json").read_text())
+    assert cmeta["input"]["grains"]["base"]["alignment"] == "centred"
+    assert cmeta["models"]["pspace_t"]["labels"]["default"]["window_align"] == "centred"
     assert not np.allclose(c[cols].to_numpy()[~lead.to_numpy()], fam[cols].to_numpy()[~lead.to_numpy()],
                            equal_nan=True)  # the view changes values, not only the lead rows
 
@@ -623,3 +679,56 @@ def test_csv_key_columns_round_trip_and_coordinates_keep_six_digits(space, tmp_p
     assert len(coord) and all(v == "%.6g" % float(v) for v in coord)
     chunks = pd.read_csv(out.parent / "fam_chunks.csv", dtype=str, keep_default_na=False)
     assert chunks["chunk_idx"].str.fullmatch(r"\d+").all()  # integer keys stay integers
+
+
+def test_features_archives_a_store_table_built_from_another_release(space, tmp_path, capsys):
+    """Rule 8.4: rebuilding a store table from a new release first copies the old one to
+    _archive/<release>_<version>/ with a checked SHA256SUMS; the same release archives nothing."""
+    import hashlib
+
+    fams = {}
+    for version in ("0.1.0", "0.2.0"):
+        out = tmp_path / version / "psytwill_space"
+        assert main(_argv(space, out, version=version)) == 0
+        fams[version] = [str(out.parent / "psytwill_space.csv"), str(out.parent / "psytwill_space_chunks.csv")]
+    store = tmp_path / "store" / "toy_psytwill_space_features.parquet"
+    assert main(["features", *fams["0.1.0"], "-o", str(store)]) == 0
+    assert main(["features", *fams["0.1.0"], "-o", str(store)]) == 0  # same release: rebuilt in place
+    assert not (store.parent / "_archive").exists()
+    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (store, store.with_suffix(".meta.json"))}
+    capsys.readouterr()
+    assert main(["features", *fams["0.2.0"], "-o", str(store)]) == 0
+    assert "archived the previous table (sp@0.1.0)" in capsys.readouterr().out
+    arch = store.parent / "_archive" / "sp_0.1.0"
+    sums = dict(reversed(line.split()) for line in (arch / "SHA256SUMS").read_text().splitlines())
+    assert sums == before
+    assert {f: hashlib.sha256((arch / f).read_bytes()).hexdigest() for f in sums} == before
+    meta = json.loads(store.with_suffix(".meta.json").read_text())
+    assert meta["archived_previous"]["release"] == "sp@0.1.0" and meta["archived_previous"]["path"] == str(arch)
+    assert {m["checkpoint"].split(":")[0] for e in meta["inputs"] for m in e["models"].values()} == {"sp@0.2.0"}
+    # an archive holding other bytes under the same name is never overwritten
+    assert main(["features", *fams["0.1.0"], "-o", str(store)]) == 0  # 0.2.0 -> _archive/sp_0.2.0
+    (arch / store.name).write_bytes(b"not the table")
+    assert main(["features", *fams["0.2.0"], "-o", str(store)]) == 1
+    assert "already archived with other bytes" in capsys.readouterr().err
+
+
+def test_extractor_groups_and_mixed_tables_are_not_archived(tmp_path):
+    from psytwill.exceptions import SpaceError
+    from psytwill.features import archive_previous_release
+
+    out = tmp_path / "g_features.parquet"
+    out.write_bytes(b"x")
+
+    def meta(*cps, extractor="psytwill"):
+        out.with_suffix(".meta.json").write_text(json.dumps(
+            {"inputs": [{"extractor": extractor, "models": {f"m{i}": {"checkpoint": c} for i, c in enumerate(cps)}}]}))
+
+    meta("ViT-B-32/laion2b_s34b_b79k", extractor="viz2psy")  # an extractor group
+    assert archive_previous_release(out, {("sp", "0.2.0")}) is None
+    meta("sp@0.1.0:V_t", "sp@0.1.0:placement")
+    assert archive_previous_release(out, {("sp", "0.1.0")}) is None  # same release
+    meta("sp@0.1.0:V_t", "sp@0.2.0:L_t")
+    with pytest.raises(SpaceError, match="several releases"):
+        archive_previous_release(out, {("sp", "0.3.0")})
+    assert not (tmp_path / "_archive").exists()
