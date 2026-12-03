@@ -39,4 +39,11 @@ resolved labels, and `circular_with` for columns derived from another
 member's checkpoint. `space release write` writes the labels table and column
 dictionary beside the release.
 
+### psytwill-space rules
+
+[docs/space-rules.md](docs/space-rules.md) holds the numbered rules a
+psytwill-space fit, projection and release follow (from 0.3.0). The code cites
+them by number ("rule 5.4"): what each member declares, what each check reads,
+the declared defaults, and the command that carries each rule out.
+
 *Under construction.*

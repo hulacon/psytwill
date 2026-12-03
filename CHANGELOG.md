@@ -3,6 +3,13 @@
 Releases before 0.47.0 are recorded in the commit history (`git log`), one
 commit per version.
 
+## Unreleased
+
+### Docs
+- **`docs/space-rules.md`**: the psytwill-space rules (from 0.3.0), numbered as
+  the code cites them (`rule 5.4`, `rules 6.1-6.10`), each with its declared
+  default and the command or module that carries it out. Linked from the README.
+
 ## 0.89.0 — 2026-12-02
 
 Minor: the probe family (psytwill-space 0.3.0 rule 6.12). A probe head reads a
