@@ -518,6 +518,7 @@ def _at_least_one(text: str) -> int:
 
 def _run_battery(args: argparse.Namespace) -> None:
     from psytwill.battery import (
+        BACKBONES,
         BATTERY,
         BATTERY_CLAMPED_ON,
         BATTERY_VERSION,
@@ -570,6 +571,10 @@ def _run_battery(args: argparse.Namespace) -> None:
             f"{r['model']:16} {r['extractor']:9} {r['modality']:8} {r['kind']:9} "
             f"{dim:>5}  {r['checkpoint'] or '(analytic)'}"
         )
+    for b in BACKBONES.values():
+        heads = sorted(m.model for m in BATTERY.values() if m.backbone == b.model)
+        print(f"backbone {b.model} ({b.extractor}, {b.dim}, {b.checkpoint}): stored once, its heads "
+              f"applied on CPU: {', '.join(heads) or 'none'}")
 
 
 
