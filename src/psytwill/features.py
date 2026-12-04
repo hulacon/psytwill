@@ -353,11 +353,27 @@ def _assert_framing(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     undeclared: a table of only those is legacy and passes, but it cannot be
     mixed with a declared one (a partial re-extraction). Stills are never
     compared (no bars, square pixels).
+
+    The framing tables the inputs were framed under are recorded, not compared
+    (rule 3a.4): ``framing_table_sha256s`` lists every one, sorted, and
+    ``framing_table_sha256`` keeps the single sha when there is one (else
+    ``None``). Each input's own sha stays in its ``inputs`` entry.
     """
     first: tuple[dict[str, Any], str] | None = None
     for entry in entries:
         first = _check_framing(first, entry)
-    return None if first is None else dict(first[0])
+    return None if first is None else _record_tables(dict(first[0]), entries)
+
+
+def _record_tables(rule: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """``rule`` with the framing-table shas of every video input in ``entries``."""
+    if "framing_table_sha256" not in rule:  # legacy (undeclared) rule: no table to record
+        return rule
+    shas = sorted({e["framing"].get("framing_table_sha256") for e in entries
+                   if framing_rule_key(e.get("framing")) is not None} - {None})
+    rule["framing_table_sha256"] = shas[0] if len(shas) == 1 else None
+    rule["framing_table_sha256s"] = shas
+    return rule
 
 
 def _check_framing(first: tuple[dict[str, Any], str] | None,

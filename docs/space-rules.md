@@ -50,7 +50,7 @@ number it judges, not by code.
 | 3a.1 | Stage 0, the active picture: square the pixels (SAR), then crop bars with **one box per file**, from a framing table written before extraction. A file missing from the table is a loud error. | detector ≥ 1 frame/s + luma threshold; every box removing > 30 % of a frame is reviewed on a contact sheet, as is every file of the consumer's own stimuli | viz2psy `--framing-table` |
 | 3a.2 | The framing recipe: crop bars by the table's box, square the pixels, squash the active picture to the model's input, give spatial models the whole active picture, score decoded frames directly, apply the long-axis rule to portrait video. | — | viz2psy |
 | 3a.3 | Every V / D cell declares stage 0. Stills pass the same reader with an identity box. | — | sidecar `input.framing` |
-| 3a.4 | Fit ↔ projection parity on framing compares `stage0_version` + recipe + **that file's box**. The framing table's version and sha are recorded, not compared. | — | `psytwill.parity` (box check) |
+| 3a.4 | Fit ↔ projection parity on framing compares `stage0_version` + recipe + **that file's box**. The framing table's version and sha are recorded, not compared. | — | `psytwill.parity` (box check); `psytwill.features` and `space fit` compare stage 0 only and record the table shas (`input_framing.framing_table_sha256s`) |
 
 ### 3b. Windows, edges, alignment (A)
 

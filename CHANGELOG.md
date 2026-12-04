@@ -10,6 +10,27 @@ commit per version.
   the code cites them (`rule 5.4`, `rules 6.1-6.10`), each with its declared
   default and the command or module that carries it out. Linked from the README.
 
+## 0.91.0 — 2026-12-04
+
+Minor: the framing table's sha256 is recorded, not compared (space rule 3a.4).
+
+### Changed
+- **`sidecar.FRAMING_RULE_KEYS`** is now `stage0` + `stage0_version`. The
+  table sha moves to the new `FRAMING_RECORDED_KEYS`: `input_framing_rule`
+  still reads it, and `framing_rule_key` no longer compares it. So
+  `build_features` stacks, and `space fit` / `space project` load together,
+  video inputs framed under different framing tables (a table extended with
+  a new corpus's rows, or a corpus framed under its own reviewed table). A
+  different stage 0 or stage-0 version is still refused, as is mixing a
+  declared input with a pre-0.17.0 one. Rule 3a.4 already said this, and the
+  fit-corpus driver's `framing_current` and `psytwill.parity` already worked
+  this way. Whether a file's box matches its table row is their per-file
+  check, not this one.
+- **A features table's `input_framing`** gains `framing_table_sha256s`, every
+  table its video inputs were framed under, sorted. `framing_table_sha256`
+  keeps the single sha when there is one and is `null` when there are several.
+  Each input's own sha is still in its `inputs` entry.
+
 ## 0.90.0 — 2026-12-03
 
 Minor: version floors in the battery. Battery 0.7.

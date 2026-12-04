@@ -3,7 +3,9 @@
 viz2psy >= 0.17.0 records stage 0 of the framing rule in ``input.framing``
 (Contract B 1.3). A features table refuses to mix video inputs whose rule
 differs, records the shared rule as ``input_framing``, and the space loader
-refuses member tables whose rules differ.
+refuses member tables whose rules differ. The framing table's sha256 is
+recorded, not compared (space rule 3a.4): inputs framed under different tables
+stack and fit together.
 """
 
 import json
@@ -20,9 +22,9 @@ from psytwill.sidecar import input_framing_rule
 CLIP_CKPT = "ViT-B-32/laion2b_s34b_b79k"
 
 
-def stage0(sha="a" * 64, kind="framing table"):
+def stage0(sha="a" * 64, kind="framing table", version="1"):
     return {"frame_source": "raw decode", "frame_cache": "memory", "stage0": kind,
-            "stage0_version": "1", "framing_table_sha256": sha,
+            "stage0_version": version, "framing_table_sha256": sha,
             "crop": {"left": 0, "right": 0, "top": 60, "bottom": 60}, "active_wh": [640, 360]}
 
 
@@ -76,11 +78,30 @@ def test_same_rule_stacks_and_is_recorded(tmp_path):
     a, b = video_input(tmp_path, "a", stage0()), video_input(tmp_path, "b", stage0())
     out = build_features([a, b], tmp_path / "f.csv")
     assert out["meta"]["input_framing"]["framing_table_sha256"] == "a" * 64
+    assert out["meta"]["input_framing"]["framing_table_sha256s"] == ["a" * 64]
     assert group_framing(tmp_path / "f.csv")["stage0"] == "framing table"
 
 
-def test_different_tables_refused(tmp_path):
-    a, b = video_input(tmp_path, "a", stage0()), video_input(tmp_path, "b", stage0(sha="b" * 64))
+def test_different_tables_stack_and_both_are_recorded(tmp_path):
+    """Rule 3a.4: a table extended with a new corpus's rows (or one table per
+    corpus) frames the files it shares with the old one the same way."""
+    a, b = video_input(tmp_path, "a", stage0(sha="b" * 64)), video_input(tmp_path, "b", stage0())
+    out = build_features([a, b], tmp_path / "f.csv")
+    rule = out["meta"]["input_framing"]
+    assert rule["stage0"] == "framing table" and rule["stage0_version"] == "1"
+    assert rule["framing_table_sha256"] is None
+    assert rule["framing_table_sha256s"] == ["a" * 64, "b" * 64]
+    assert {e["framing"]["framing_table_sha256"] for e in out["meta"]["inputs"]} == {"a" * 64, "b" * 64}
+
+
+def test_different_stage0_version_refused(tmp_path):
+    a, b = video_input(tmp_path, "a", stage0()), video_input(tmp_path, "b", stage0(version="2"))
+    with pytest.raises(SpaceError, match="framing mismatch"):
+        build_features([a, b], tmp_path / "f.csv")
+
+
+def test_different_stage0_refused(tmp_path):
+    a, b = video_input(tmp_path, "a", stage0()), video_input(tmp_path, "b", stage0(kind="letterbox"))
     with pytest.raises(SpaceError, match="framing mismatch"):
         build_features([a, b], tmp_path / "f.csv")
 
@@ -120,9 +141,17 @@ def test_tables_same_rule_pass(tmp_path):
 
 def test_tables_different_rule_refused(tmp_path):
     t1 = _table(tmp_path, "t1", video_input(tmp_path, "a", stage0()))
-    t2 = _table(tmp_path, "t2", video_input(tmp_path, "b", stage0(sha="b" * 64)))
+    t2 = _table(tmp_path, "t2", video_input(tmp_path, "b", stage0(version="2")))
     with pytest.raises(SpaceError, match="across member tables"):
         _assert_tables_framing([t1, t2])
+
+
+def test_tables_framed_under_different_tables_pass(tmp_path):
+    """Rule 3a.4 across member tables: one corpus framed under its own table."""
+    t1 = _table(tmp_path, "t1", video_input(tmp_path, "a", stage0()))
+    t2 = _table(tmp_path, "t2", video_input(tmp_path, "b", stage0(sha="b" * 64)),
+                video_input(tmp_path, "c", stage0(sha="c" * 64)))
+    _assert_tables_framing([t1, t2])
 
 
 def test_tables_declared_and_legacy_refused(tmp_path):
