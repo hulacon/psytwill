@@ -92,6 +92,11 @@ while no fit, which reads only the fit store, can see it. The splits are
 speaker-disjoint from train-clean-100 by LibriSpeech's design, so the
 `ext-librispeech-spk<N>-<k>` ids cannot collide with the fit units'.
 
+Held-out Clotho (`--split validation`, the AL gate): staged alone into a
+`HELDOUT` root the same way, ids `val-<hash>`; a validation clip that also ships
+in development is dropped, as eval's is. Without `--split`, clotho stages the
+fit root's development + evaluation, never into a `HELDOUT` root.
+
 Roots as in extract.py (flags win over env; nothing is guessed):
     --durable-root / $PSYTWILL_FITCORPUS_DURABLE
     --scratch-root / $PSYTWILL_FITCORPUS_SCRATCH
@@ -274,17 +279,22 @@ LIBRISPEECH_SPLITS = (LIBRISPEECH_FIT_SPLIT, "dev-clean", "dev-other", "test-cle
 HELDOUT_MARKER = "HELDOUT"  # a file at a held-out durable root
 
 
-def check_heldout_root(corpus: str, split: str, durable_root: Path) -> None:
-    """A held-out split stages only into a marked root; the fit split never does."""
-    if corpus != "librispeech":
+def check_heldout_root(corpus: str, split: str | None, durable_root: Path) -> None:
+    """A held-out split stages only into a marked root; a fit-root staging never does.
+    ``split`` None is the corpus's default (librispeech train-clean-100, clotho dev + eval)."""
+    if corpus == "librispeech":
+        held = (split or LIBRISPEECH_FIT_SPLIT) != LIBRISPEECH_FIT_SPLIT
+    elif corpus == "clotho":
+        held = split is not None
+    else:
         return
     marked = (durable_root / HELDOUT_MARKER).is_file()
-    if split != LIBRISPEECH_FIT_SPLIT and not marked:
-        sys.exit(f"ERROR: librispeech {split} is held out; stage it into a separate durable root "
+    if held and not marked:
+        sys.exit(f"ERROR: {corpus} {split} is held out; stage it into a separate durable root "
                  f"holding a {HELDOUT_MARKER} file, never the fit store ({durable_root})")
-    if split == LIBRISPEECH_FIT_SPLIT and marked:
+    if not held and marked:
         sys.exit(f"ERROR: {durable_root} is a held-out root ({HELDOUT_MARKER}); "
-                 f"the fit split {split} does not belong there")
+                 f"the fit split {split or 'default'} does not belong there")
 
 
 def _numbered_dirs(d: Path) -> list[Path]:
@@ -298,7 +308,7 @@ def pilot_groups(groups: list, max_groups: int) -> list:
 
 
 def adapt_librispeech(args) -> tuple[int, list[tuple[str, list]], object]:
-    split = getattr(args, "split", LIBRISPEECH_FIT_SPLIT)
+    split = getattr(args, "split", None) or LIBRISPEECH_FIT_SPLIT
     root = args.scratch_root / "librispeech" / split / "LibriSpeech" / split
     if not root.is_dir():
         sys.exit(f"ERROR: {root} missing — fetch.py librispeech --subset {split}, then untar the archive in place")
@@ -465,11 +475,25 @@ def adapt_twp(args) -> tuple[int, list[tuple[str, list]], object]:
     return RATES["twp-unpresented"], plans, lambda seg, sr: ffmpeg_decode(Path(seg.extra["path"]), sr)
 
 
+#: the fit root's splits (fit dev, D eval), staged together by default
 CLOTHO_SPLITS = {"development": "dev", "evaluation": "eval"}
+#: held-out splits, each staged alone (`--split`) into a HELDOUT root
+CLOTHO_HELDOUT_SPLITS = {"validation": "val"}
+
+
+def clotho_splits(args) -> dict[str, str]:
+    """The splits one Clotho staging run covers: the fit root's pair, or one held-out split."""
+    split = getattr(args, "split", None)
+    if split is None:
+        return CLOTHO_SPLITS
+    if split not in CLOTHO_HELDOUT_SPLITS:
+        sys.exit(f"ERROR: clotho --split is one of {sorted(CLOTHO_HELDOUT_SPLITS)} (held out); "
+                 f"leave it out to stage {' + '.join(CLOTHO_SPLITS)}")
+    return {split: CLOTHO_HELDOUT_SPLITS[split]}
 
 
 def clotho_native(tag: str, file_name: str) -> str:
-    """``<dev|eval>-`` + 10 hex of sha1(file_name).
+    """``<dev|eval|val>-`` + 10 hex of sha1(file_name).
 
     Slugged names collide (names that differ only in case or punctuation, e.g.
     a "Car Wash" and a "car_wash" file) and Freesound ``sound_id`` is "Not
@@ -488,25 +512,25 @@ def _clotho_rows(root: Path, kind: str, split: str) -> list[dict]:
         return list(csv.DictReader(f))
 
 
-def _clotho_clips(root: Path):
-    """(tag, native, file_name, row) per kept clip; eval clips whose file name
-    also ships in development are dropped, so eval stays held out."""
-    dev_names: set[str] = set()
-    for split, tag in CLOTHO_SPLITS.items():
+def _clotho_clips(root: Path, splits: dict[str, str] = CLOTHO_SPLITS):
+    """(split, tag, native, file_name, row) per kept clip; a non-development clip
+    whose file name also ships in development is dropped, so it stays held out
+    (development's metadata is read for that even when it is not staged)."""
+    dev_names = {r["file_name"] for r in _clotho_rows(root, "metadata", "development")}
+    for split, tag in splits.items():
         for r in _clotho_rows(root, "metadata", split):
             fn = r["file_name"]
-            if tag == "dev":
-                dev_names.add(fn)
-            elif fn in dev_names:
-                print(f"  clotho: {fn!r} ships in development AND evaluation — dropped from eval")
+            if tag != "dev" and fn in dev_names:
+                print(f"  clotho: {fn!r} ships in development AND {split} — dropped from {tag}")
                 continue
             yield split, tag, clotho_native(tag, fn), fn, r
 
 
 def adapt_clotho(args) -> tuple[int, list[tuple[str, list]], object]:
     root = args.scratch_root / "clotho"
-    plans: dict[str, list] = {tag: [] for tag in CLOTHO_SPLITS.values()}
-    for split, tag, native, fn, r in _clotho_clips(root):
+    splits = clotho_splits(args)
+    plans: dict[str, list] = {tag: [] for tag in splits.values()}
+    for split, tag, native, fn, r in _clotho_clips(root, splits):
         path = root / split / fn
         if not path.exists():
             sys.exit(f"ERROR: {path} listed in metadata but missing — re-run fetch.py clotho")
@@ -725,8 +749,9 @@ def caption_rows(corpus: str, args) -> list[dict]:
     rows = []
     if corpus == "clotho":
         root = args.scratch_root / "clotho"
-        kept = {(split, fn): native for split, _, native, fn, _ in _clotho_clips(root)}
-        for split in CLOTHO_SPLITS:
+        splits = clotho_splits(args)
+        kept = {(split, fn): native for split, _, native, fn, _ in _clotho_clips(root, splits)}
+        for split in splits:
             for r in _clotho_rows(root, "captions", split):
                 native = kept.get((split, r["file_name"]))
                 if native is None:
@@ -1028,8 +1053,9 @@ def main() -> int:
     ap.add_argument("--durable-root", default=os.environ.get("PSYTWILL_FITCORPUS_DURABLE"))
     ap.add_argument("--scratch-root", default=os.environ.get("PSYTWILL_FITCORPUS_SCRATCH"))
     ap.add_argument("--twp-root", default=None, help="<bids>/stimuli (twp-unpresented only)")
-    ap.add_argument("--split", choices=LIBRISPEECH_SPLITS, default=LIBRISPEECH_FIT_SPLIT,
-                    help="librispeech only: the subset to stage; a held-out split needs a durable "
+    ap.add_argument("--split", choices=[*LIBRISPEECH_SPLITS, *CLOTHO_HELDOUT_SPLITS], default=None,
+                    help=f"librispeech: the subset (default {LIBRISPEECH_FIT_SPLIT}); clotho: one held-out "
+                         f"split (default {' + '.join(CLOTHO_SPLITS)}). A held-out split needs a durable "
                          f"root holding a {HELDOUT_MARKER} file")
     ap.add_argument("--restage-from", default=None, metavar="OLD_DURABLE",
                     help="re-stage the packed staging of this corpus under OLD_DURABLE one unit per recording, "
@@ -1058,8 +1084,12 @@ def main() -> int:
         setattr(args, name, Path(v))
     if args.twp_root:
         args.twp_root = Path(args.twp_root)
-    if args.split != LIBRISPEECH_FIT_SPLIT and args.corpus != "librispeech":
-        sys.exit("ERROR: --split applies to librispeech only")
+    if args.split is not None:
+        allowed = {"librispeech": LIBRISPEECH_SPLITS, "clotho": tuple(CLOTHO_HELDOUT_SPLITS)}.get(args.corpus, ())
+        if args.split not in allowed:
+            sys.exit(f"ERROR: --split {args.split} does not apply to {args.corpus}")
+    if args.corpus == "librispeech" and args.split is None:
+        args.split = LIBRISPEECH_FIT_SPLIT
     if not args.restage_from:  # restage checks both roots' markers agree, whatever the split
         check_heldout_root(args.corpus, args.split, args.durable_root)
     if args.frames:

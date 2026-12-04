@@ -317,7 +317,7 @@ CORPORA: dict[str, CorpusSpec] = {
             serves="A<->L (audio-only captions: annotators heard the clip, saw nothing)",
             notes="Clotho v2.1, Zenodo 4783391; captions non-commercial, audio "
                   "per-clip Freesound CC; research use, never redistributed. "
-                  "Native id = '<dev|eval>-' + 10 hex of sha1(file_name): file "
+                  "Native id = '<dev|eval|val>-' + 10 hex of sha1(file_name): file "
                   "names collide once slugged. One clip ships in both splits "
                   "(drop it from eval). Ratified 2026-10-09 (l-hub)",
             licence="captions non-commercial; audio Creative Commons per Freesound clip; research use",
