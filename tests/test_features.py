@@ -793,7 +793,15 @@ def _reference_input_checks(entries):
                     f"{entry['path']} with {describe_framing(rule)}. One features table cannot mix "
                     "video inputs framed differently; re-extract them all with the same "
                     "`viz2psy --framing-table`.")
-        return None if first is None else dict(first[0])
+        if first is None:
+            return None
+        rule = dict(first[0])
+        if "framing_table_sha256" in rule:  # the table shas are recorded, not compared (rule 3a.4)
+            shas = sorted({e["framing"].get("framing_table_sha256") for e in es
+                           if framing_rule_key(e.get("framing")) is not None} - {None})
+            rule["framing_table_sha256"] = shas[0] if len(shas) == 1 else None
+            rule["framing_table_sha256s"] = shas
+        return rule
 
     held = []
     for entry in entries:
@@ -826,7 +834,8 @@ def _random_entries(rng, n):
     video = [None, {"frame_source": "still image", "stage0": "x"},
              {"stage0": "undeclared", "stage0_version": None, "framing_table_sha256": None},
              {"stage0": "letterbox", "stage0_version": 1, "framing_table_sha256": "a" * 64},
-             {"stage0": "letterbox", "stage0_version": 2, "framing_table_sha256": "a" * 64}]
+             {"stage0": "letterbox", "stage0_version": 2, "framing_table_sha256": "a" * 64},
+             {"stage0": "letterbox", "stage0_version": 1, "framing_table_sha256": "b" * 64}]
     out = []
     for i in range(n):
         models = {}

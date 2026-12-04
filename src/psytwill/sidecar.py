@@ -141,7 +141,14 @@ def model_checkpoint(sidecar: dict[str, Any] | None, space_name: str) -> str | N
 #: The parts of an extractor sidecar's ``input.framing`` that define the
 #: framing *rule* (viz2psy >= 0.17.0, Contract B 1.3). Per-file values (the
 #: crop box, sizes) legitimately differ between inputs; the rule must not.
-FRAMING_RULE_KEYS = ("stage0", "stage0_version", "framing_table_sha256")
+FRAMING_RULE_KEYS = ("stage0", "stage0_version")
+#: Read with the rule and recorded, never compared (space rule 3a.4): two
+#: framing tables that give a file the same box frame it the same way, so
+#: inputs framed under different tables (a table extended with a new corpus's
+#: rows, or one table per corpus) stack and fit together. Whether each file's
+#: box matches its table row is the extraction driver's check
+#: (``extract.py framing_current``) and parity's (``psytwill.parity``).
+FRAMING_RECORDED_KEYS = ("framing_table_sha256",)
 STILL_FRAME_SOURCE = "still image"
 UNDECLARED = "undeclared"
 #: viz2psy input types read from video: one file, or a video set (viz2psy
@@ -157,7 +164,8 @@ def input_framing_rule(sidecar: dict[str, Any] | None) -> dict[str, Any] | None:
     * a video input written before stage 0 existed (no ``input.framing.stage0``):
       ``{"stage0": "undeclared"}``, so it cannot be mixed with a declared one;
     * a video input with stage 0 (one file or a video set, whose rule is
-      recorded once): ``frame_source`` + :data:`FRAMING_RULE_KEYS`;
+      recorded once): ``frame_source`` + :data:`FRAMING_RULE_KEYS` +
+      :data:`FRAMING_RECORDED_KEYS`;
     * anything else (no ``input``, a non-visual extractor): ``None``.
     """
     inp = (sidecar or {}).get("input")
@@ -170,11 +178,13 @@ def input_framing_rule(sidecar: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     if "stage0" not in fr:
         return {"frame_source": fr.get("frame_source"), "stage0": UNDECLARED}
-    return {"frame_source": fr.get("frame_source"), **{k: fr.get(k) for k in FRAMING_RULE_KEYS}}
+    return {"frame_source": fr.get("frame_source"),
+            **{k: fr.get(k) for k in (*FRAMING_RULE_KEYS, *FRAMING_RECORDED_KEYS)}}
 
 
 def framing_rule_key(rule: dict[str, Any] | None) -> tuple | None:
-    """What two video inputs must share; ``None`` for stills and non-visual inputs."""
+    """What two video inputs must share; ``None`` for stills and non-visual inputs.
+    The framing table's sha256 is not part of it (rule 3a.4)."""
     if rule is None or rule.get("frame_source") == STILL_FRAME_SOURCE:
         return None
     return tuple(rule.get(k) for k in FRAMING_RULE_KEYS)
