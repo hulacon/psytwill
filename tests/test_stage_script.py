@@ -69,6 +69,50 @@ class TestClothoClips:
         assert len(clips) == 4
 
 
+class TestClothoHeldOut:
+    @pytest.fixture
+    def with_validation(self, clotho_root):
+        names = ["Wind.wav", "Car Wash.wav"]  # Car Wash also ships in development
+        _write_csv(clotho_root / "clotho_metadata_validation.csv",
+                   [{"file_name": n, "sound_id": "1"} for n in names])
+        _write_csv(clotho_root / "clotho_captions_validation.csv",
+                   [{"file_name": n, **{f"caption_{k}": f"{n} caption {k}" for k in range(1, 6)}}
+                    for n in names])
+        return clotho_root
+
+    def test_validation_alone_with_dev_copies_dropped(self, tmp_path, with_validation):
+        args = _args(tmp_path, split="validation")
+        clips = list(stage._clotho_clips(with_validation, stage.clotho_splits(args)))
+        assert [(tag, fn) for _, tag, _, fn, _ in clips] == [("val", "Wind.wav")]
+        assert clips[0][2] == stage.clotho_native("val", "Wind.wav")
+        rows = stage.caption_rows("clotho", args)
+        assert len(rows) == 5 and {r["split"] for r in rows} == {"validation"}
+
+    def test_default_is_the_fit_roots_pair(self, tmp_path, with_validation):
+        assert stage.clotho_splits(_args(tmp_path)) == stage.CLOTHO_SPLITS
+        assert len(stage.caption_rows("clotho", _args(tmp_path))) == 4 * 5
+
+    def test_a_fit_split_is_not_a_split_option(self, tmp_path):
+        with pytest.raises(SystemExit, match="held out"):
+            stage.clotho_splits(_args(tmp_path, split="development"))
+
+    def test_heldout_marker_rules(self, tmp_path):
+        root = tmp_path / "durable"
+        root.mkdir()
+        with pytest.raises(SystemExit, match="held out"):
+            stage.check_heldout_root("clotho", "validation", root)
+        stage.check_heldout_root("clotho", None, root)
+        (root / stage.HELDOUT_MARKER).write_text("")
+        stage.check_heldout_root("clotho", "validation", root)
+        with pytest.raises(SystemExit, match="held-out root"):
+            stage.check_heldout_root("clotho", None, root)
+
+    def test_registry_gate_split_is_stageable(self):
+        from psytwill.fitcorpus import CORPORA
+        held = {r.split for r in CORPORA["clotho"].roles if r.kind == "gate"}
+        assert held <= set(stage.CLOTHO_HELDOUT_SPLITS)
+
+
 class TestCaptions:
     def test_clotho_rows_follow_kept_clips(self, tmp_path, clotho_root):
         rows = stage.caption_rows("clotho", _args(tmp_path))

@@ -6,6 +6,11 @@ commit per version.
 ## Unreleased
 
 ### Added
+- **Clotho validation, held out.** `stage.py clotho --split validation` stages the AL gate
+  split alone into a durable root holding a `HELDOUT` marker (ids `ext-clotho-val-<hash>`),
+  as the LibriSpeech held-out splits are. A validation clip that also ships in development is
+  dropped, as eval's is. Without `--split`, clotho stages the fit root's development + evaluation
+  as before, and never into a `HELDOUT` root.
 - **LibriSpeech dev splits in the fit-corpus scripts.** `stage.py --split` takes
   `dev-clean` and `dev-other`, and `fetch.py librispeech --subset` takes `dev-other`
   (it already took `dev-clean`). They are staged like test-clean / test-other: only
