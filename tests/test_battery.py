@@ -13,6 +13,7 @@ from psytwill.battery import (
     NESTED_PREFIX_EXCEPTIONS,
     BatteryModel,
     _validate,
+    version_key,
     check_registry,
     heads_on,
     check_sidecar,
@@ -333,3 +334,48 @@ class TestBackbones:
             _validate({**BATTERY, "vitl14": BACKBONES["vitl14"]})
         with pytest.raises(BatteryError, match="both backbones and NOT_ADMITTED"):
             _validate(BATTERY, {"viz2psy": {"vitl14": "x"}})
+
+
+class TestVersionFloor:
+    """Battery 0.7: a floor catches a semantics change under an unchanged checkpoint."""
+
+    CKPT = "opencv_zoo/face_detection_yunet_2023mar"
+
+    def _faces(self, version, **top):
+        return {**_sidecar("faces", self.CKPT), "extractor_version": version, **top}
+
+    def test_faces_carries_the_rule_3c1_floor(self):
+        assert BATTERY["faces"].min_version == "0.21.0"
+        assert {m.model for m in BATTERY.values() if m.min_version} == {"faces"}
+        assert [r["min_version"] for r in to_records() if r["model"] == "faces"] == ["0.21.0"]
+
+    @pytest.mark.parametrize("version", ["0.21.0", "0.21", "0.24.0", "0.21.0.dev3", "1.0.0"])
+    def test_at_or_above_the_floor_is_clean(self, version):
+        assert check_sidecar(self._faces(version)) == []
+
+    @pytest.mark.parametrize("version", ["0.9.1", "0.12.0", "0.20.9", None, "", "unknown"])
+    def test_below_or_unknown_is_a_violation(self, version):
+        out = check_sidecar(self._faces(version), source="u/faces.meta.json")
+        assert out == [f"u/faces.meta.json: version_below_floor faces emitted by viz2psy {version!r}, "
+                       "floor 0.21.0"]
+
+    def test_group_inputs_are_checked_per_input(self):
+        new = {"path": "a/faces.csv", "extractor": "viz2psy", "extractor_version": "0.23.0",
+               "models": {"faces": {"checkpoint": self.CKPT}}}
+        old = {**new, "path": "b/faces.csv", "extractor_version": "0.9.1"}
+        out = check_sidecar({"table": "features", "inputs": [new, old]}, source="g")
+        assert [line.split()[:2] for line in out] == [["g#b/faces.csv:", "version_below_floor"]]
+
+    def test_a_model_without_a_floor_ignores_the_version(self):
+        assert check_sidecar({**_sidecar("gist", None), "extractor_version": "0.1.0"}) == []
+
+    def test_version_key(self):
+        assert version_key("0.21.0") == (0, 21, 0)
+        assert version_key(" 0.9.1rc2") == (0, 9, 1)
+        assert version_key("v1") is None and version_key(None) is None
+
+    def test_validate_refuses_a_bad_or_too_high_floor(self):
+        from dataclasses import replace
+        for bad, msg in (("x.y", "is not a version"), ("9.0.0", "above the clamp")):
+            with pytest.raises(BatteryError, match=msg):
+                _validate({**BATTERY, "faces": replace(BATTERY["faces"], min_version=bad)})

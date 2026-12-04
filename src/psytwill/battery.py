@@ -22,7 +22,8 @@ sides — the stimfeat-campaign lesson):
 
 - :func:`check_sidecar` — does an emitted sidecar (a §4.1 ``<stem>.meta.json``
   or a psytwill group ``*_features.meta.json``) name only battery models, at
-  the pinned checkpoints and prefixes? Runs over an mmmdata store *and* over
+  the pinned checkpoints and prefixes, and at or above a model's version floor
+  (``min_version``, battery 0.7) where one is declared? Runs over an mmmdata store *and* over
   fit-corpus features: external extraction that drifts from the pin is
   refused before it can found a block.
 - :func:`check_registry` — does a live extractor registry match the battery
@@ -68,7 +69,11 @@ from psytwill.exceptions import BatteryError
 #: 0.6 (2026-12-02): backbones (`BACKBONES`: vitl14) and `BatteryModel.backbone` on the
 #: probe heads that read one (rule 6.12); re-clamped against the releases current that
 #: day. No member, pin or inventory changes.
-BATTERY_VERSION = "0.6"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
+#: 0.7 (2026-12-03): version floors (`BatteryModel.min_version`). `faces` >= viz2psy 0.21.0,
+#: where YuNet moved to a 540 px short side at score >= 0.8 under the same checkpoint
+#: string (psytwill-space 0.3.0 rule 3c.1, one detector per gate). Older faces sidecars
+#: now fail `check_sidecar` (`version_below_floor`), so the fit-corpus driver re-runs them.
+BATTERY_VERSION = "0.7"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
 BATTERY_CLAMPED_ON = "2026-12-02"
 
 #: Extractor versions the battery was clamped against. Outputs already in
@@ -205,6 +210,12 @@ class BatteryModel:
     #: columns are a function of that backbone's stored embedding alone, so it is
     #: applied on CPU from the stored table (`viz2psy head`). None = scored itself.
     backbone: str | None = None
+    #: the oldest extractor version whose output this pin accepts. Set when a model's
+    #: emitted semantics changed under an unchanged checkpoint string (a detector's
+    #: threshold or input size), so the checkpoint check alone cannot tell the two
+    #: apart: an older sidecar, or one that records no version, is a
+    #: ``version_below_floor`` violation. None = any version the checkpoint matches.
+    min_version: str | None = None
 
     @property
     def prefixes(self) -> tuple[str, ...]:
@@ -256,8 +267,10 @@ BATTERY: dict[str, BatteryModel] = {
            attached=True, backbone="vitl14", notes="attached: Binder experiential attributes, image probe on CLIP "
                                 "ViT-L-14 (viz2psy >= 0.23.0)"),
         _m("faces", "viz2psy", "visual", "profile", 5,
-           "opencv_zoo/face_detection_yunet_2023mar", gates=("two_faces",),
-           notes="presence-gated (NaN without a face); real-photo domain"),
+           "opencv_zoo/face_detection_yunet_2023mar", gates=("two_faces",), min_version="0.21.0",
+           notes="presence-gated (NaN without a face); real-photo domain. Floor 0.21.0: "
+                 "earlier viz2psy ran YuNet at score >= 0.9 on the native size, "
+                 "under the same checkpoint (battery 0.7)"),
         _m("gist", "viz2psy", "visual", "embedding", 512, None),
         _m("llstat", "viz2psy", "visual", "profile", 17, None),
         _m("motion", "viz2psy", "visual", "profile", 7, None, window_sec="grid", gates=("motion_energy",),
@@ -379,6 +392,23 @@ NOT_ADMITTED: dict[str, dict[str, str]] = {
 }
 
 
+_VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def version_key(value: Any) -> tuple[int, ...] | None:
+    """The numeric release of a version string (``"0.21.0"``, ``"0.21.0.dev3"`` -> (0, 21, 0)),
+    or None when ``value`` does not start with one."""
+    m = _VERSION_RE.match(str(value).strip()) if value is not None else None
+    return tuple(int(x) for x in m.group().split(".")) if m else None
+
+
+def _vcmp(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+    """Compare two version keys, padding the shorter with zeros (0.21 == 0.21.0)."""
+    n = max(len(a), len(b))
+    a, b = a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
 def _validate(battery: Mapping[str, BatteryModel],
               not_admitted: Mapping[str, Mapping[str, str]] = NOT_ADMITTED,
               backbones: Mapping[str, BatteryModel] = BACKBONES) -> None:
@@ -409,6 +439,15 @@ def _validate(battery: Mapping[str, BatteryModel],
         if not (m.checkpoint or "").startswith(bb.checkpoint + "+"):
             raise BatteryError(f"{m.model}: checkpoint {m.checkpoint!r} does not name its backbone "
                                f"{bb.checkpoint!r} (`<backbone>+<head>`)")
+    for m in [*battery.values(), *backbones.values()]:
+        if m.min_version is None:
+            continue
+        floor = version_key(m.min_version)
+        if floor is None:
+            raise BatteryError(f"{m.model}: min_version {m.min_version!r} is not a version")
+        if _vcmp(floor, version_key(EXTRACTOR_VERSIONS[m.extractor])) > 0:
+            raise BatteryError(f"{m.model}: min_version {m.min_version} is above the clamp "
+                               f"({m.extractor} {EXTRACTOR_VERSIONS[m.extractor]})")
     for g in GATES.values():
         bad = [h for h in g.implies if h not in GATES]
         if bad:
@@ -510,6 +549,7 @@ def to_records(battery: Mapping[str, BatteryModel] = BATTERY) -> list[dict[str, 
                 "attached": m.attached,
                 "gates": list(m.gates),
                 "backbone": m.backbone,
+                "min_version": m.min_version,
             }
         )
     return rows
@@ -565,6 +605,14 @@ def _check_one(sidecar: Mapping[str, Any], source: str, battery: Mapping[str, Ba
                 f"{source}: checkpoint_mismatch {name} found {found!r}, "
                 f"pinned {pinned.checkpoint!r}"
             )
+        if pinned.min_version is not None:
+            found_v = sidecar.get("extractor_version")
+            key = version_key(found_v)
+            if key is None or _vcmp(key, version_key(pinned.min_version)) < 0:
+                out.append(
+                    f"{source}: version_below_floor {name} emitted by "
+                    f"{extractor or pinned.extractor} {found_v!r}, floor {pinned.min_version}"
+                )
         declared = entry.get("prefixes")
         if isinstance(declared, (str, bytes)) or (declared is not None and not isinstance(declared, Iterable)):
             out.append(f"{source}: prefix_mismatch {name} declared {declared!r} (not a list), "
@@ -591,7 +639,7 @@ def check_sidecar(
     its own ``extractor`` and ``models``). Each violation is one line naming
     the source, the kind (``unknown_model`` / ``extractor_missing`` /
     ``extractor_mismatch`` / ``malformed_entry`` / ``checkpoint_mismatch`` /
-    ``prefix_mismatch``), and the model.
+    ``version_below_floor`` / ``prefix_mismatch``), and the model.
 
     ``extractor_missing`` fires only on an entry that declares a
     ``schema_version`` (a §4.1 sidecar, or a group input summarised from

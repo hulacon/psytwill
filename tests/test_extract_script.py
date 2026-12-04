@@ -1197,3 +1197,19 @@ def test_the_cli_takes_a_backbone_as_a_model(tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(sys, "argv", ["extract.py", "--durable-root", str(tmp_path), "plan", flag, "vitl14"])
         assert extract.main() == 0
     assert "c/image" in capsys.readouterr().out
+
+
+def test_a_faces_cell_below_the_battery_floor_is_todo(tmp_path):
+    # battery 0.7: same YuNet checkpoint, but viz2psy < 0.21.0 ran another detector (rule 3c.1)
+    import json
+
+    unit = extract.Unit("u000", tmp_path / "u000", inputs=[str(tmp_path / "brick.hdf5")])
+    src = extract.Source("c", "image", "viz2psy", "", ["faces"], "synthetic", lambda: [unit])
+    stem = extract.stem_for(src, unit, "faces")
+    unit.out_dir.mkdir(parents=True)
+    (unit.out_dir / "faces.csv").write_text("stimulus_id,faces_count\na,1\n")
+    meta = {"schema_version": "1.2", "extractor": "viz2psy", "input": {"type": "hdf5_brick"},
+            "models": {"faces": {"checkpoint": "opencv_zoo/face_detection_yunet_2023mar"}}}
+    for version, done in (("0.9.1", False), ("0.12.0", False), (None, False), ("0.21.0", True), ("0.24.0", True)):
+        (unit.out_dir / "faces.meta.json").write_text(json.dumps({**meta, "extractor_version": version}))
+        assert extract.is_done(stem, src, unit) is done, version

@@ -10,6 +10,25 @@ commit per version.
   the code cites them (`rule 5.4`, `rules 6.1-6.10`), each with its declared
   default and the command or module that carries it out. Linked from the README.
 
+## 0.90.0 — 2026-12-03
+
+Minor: version floors in the battery. Battery 0.7.
+
+### Added
+- **`BatteryModel.min_version`**: the oldest extractor version whose output a
+  pin accepts. It is for a model whose output changed while its checkpoint
+  string did not, which the checkpoint check cannot see. `check_sidecar` reports
+  an older sidecar, or one that records no `extractor_version`, as
+  `version_below_floor`. Group sidecars are checked input by input. `_validate`
+  refuses a floor that is not a version or is above the clamp. `to_records`
+  carries `min_version`; `battery.version_key()` parses a version.
+- **`faces` floor: viz2psy 0.21.0.** From 0.21.0 YuNet detects at a 540 px
+  short side with score >= 0.8 (psytwill-space rule 3c.1, one detector per
+  gate). Before that it ran at score >= 0.9 on the native size, under the same
+  checkpoint. Faces sidecars older than 0.21.0 now fail the check, so
+  `fitcorpus/extract.py` counts them as todo and `verify` lists them. The
+  earlier done-check passed them because the checkpoint matched.
+
 ## 0.89.0 — 2026-12-02
 
 Minor: the probe family (psytwill-space 0.3.0 rule 6.12). A probe head reads a
