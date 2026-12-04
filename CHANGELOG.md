@@ -5,6 +5,13 @@ commit per version.
 
 ## Unreleased
 
+### Added
+- **LibriSpeech dev splits in the fit-corpus scripts.** `stage.py --split` takes
+  `dev-clean` and `dev-other`, and `fetch.py librispeech --subset` takes `dev-other`
+  (it already took `dev-clean`). They are staged like test-clean / test-other: only
+  into a durable root holding a `HELDOUT` marker. The registry already declares them
+  (ALs gate dev-other, bar dev-clean).
+
 ### Docs
 - **`docs/space-rules.md`**: the psytwill-space rules (from 0.3.0), numbered as
   the code cites them (`rule 5.4`, `rules 6.1-6.10`), each with its declared

@@ -83,7 +83,8 @@ first, so the new staging takes its place:
 `mv <durable>/C <durable>/_packed-<tag>/C`, then `stage.py C --restage-from
 <durable>/_packed-<tag>`, then `extract.py carry --corpus C`.
 
-Held-out LibriSpeech (`--split test-clean` / `test-other`): staged exactly as
+Held-out LibriSpeech (`--split dev-clean` / `dev-other` / `test-clean` /
+`test-other`): staged exactly as
 the fit split, but only into a durable root that holds a `HELDOUT` marker file,
 and the fit split never into one. A held-out root is laid out like the fit
 store, so extract.py runs on it unchanged (point its --durable-root there),
@@ -267,7 +268,9 @@ def probe_map(fn, paths) -> list:
 # ---------------------------------------------------------------------------
 
 LIBRISPEECH_FIT_SPLIT = "train-clean-100"
-LIBRISPEECH_SPLITS = (LIBRISPEECH_FIT_SPLIT, "test-clean", "test-other")
+#: every held-out split is staged the same way; their roles (gate, bar, dev) are
+#: the registry's (`psytwill.fitcorpus`), not this script's
+LIBRISPEECH_SPLITS = (LIBRISPEECH_FIT_SPLIT, "dev-clean", "dev-other", "test-clean", "test-other")
 HELDOUT_MARKER = "HELDOUT"  # a file at a held-out durable root
 
 

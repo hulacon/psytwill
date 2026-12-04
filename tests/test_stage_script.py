@@ -172,6 +172,15 @@ class TestLibrispeechSplits:
         (root / stage.HELDOUT_MARKER).write_text("")
         stage.check_heldout_root("librispeech", "test-other", root)
 
+    @pytest.mark.parametrize("split", ["dev-clean", "dev-other", "test-clean", "test-other"])
+    def test_every_registered_held_out_split_is_stageable_and_held_out(self, tmp_path, split):
+        from psytwill.fitcorpus import CORPORA
+        held = {r.split for r in CORPORA["librispeech"].roles if r.kind != "fit"}
+        assert split in held and split in stage.LIBRISPEECH_SPLITS
+        (tmp_path / "durable").mkdir()
+        with pytest.raises(SystemExit, match="held out"):
+            stage.check_heldout_root("librispeech", split, tmp_path / "durable")
+
     def test_fit_split_refused_in_a_held_out_root(self, tmp_path):
         root = tmp_path / "durable"
         root.mkdir()
