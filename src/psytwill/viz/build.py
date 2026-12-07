@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import shutil
 import warnings
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -32,10 +34,23 @@ TEMPLATE = "template_movies.html"
 
 def _relative_media_root(out_dir: Path, films_dir: Path) -> str:
     """POSIX relative path from the bundle to the films directory."""
-    import os
-
     rel = os.path.relpath(films_dir.resolve(), out_dir.resolve())
     return str(PurePosixPath(*Path(rel).parts))
+
+
+def _replace_text(path: Path, text: str) -> None:
+    """Write *text* to a temporary file and rename it over *path*. A bundle
+    file can be hard-linked into another tree (a shared copy of the dataset),
+    and writing in place would change that copy too. An existing file's
+    permissions are kept."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _script_json(value) -> str:
@@ -135,8 +150,7 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
                                           registry_rows.get(slug),
                                           media=media,
                                           projections=proj_by_slug.get(slug))
-        (data_dir / f"{slug}.js").write_text(movies_mod.payload_js(payload),
-                                             encoding="utf-8")
+        _replace_text(data_dir / f"{slug}.js", movies_mod.payload_js(payload))
         index.append({"slug": slug, "title": payload["title"],
                       "style": payload["style"],
                       "duration": payload["duration"],
@@ -150,7 +164,7 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
     page = render_page(template, index, _relative_media_root(out_dir, films_dir),
                        __version__)
     page_path = out_dir / "index.html"
-    page_path.write_text(page, encoding="utf-8")
+    _replace_text(page_path, page)
 
     meta = {
         "generator": f"psytwill viz movies {__version__}",
@@ -162,6 +176,5 @@ def build_movies_bundle(features_dir: Path, films_dir: Path,
         "family_tables": sorted(p.name.removesuffix("_features.parquet")
                                 for _, _, p in family_tables),
     }
-    (out_dir / "viewer.meta.json").write_text(
-        json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    _replace_text(out_dir / "viewer.meta.json", json.dumps(meta, indent=2) + "\n")
     return page_path
