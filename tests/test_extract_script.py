@@ -949,6 +949,13 @@ def _every_source_tree(tmp_path):
             f"u{k:03d},ext-{c}-u{k:03d},/nowhere/{c}/u{k:03d}.wav\n" for k in range(3)))
         for ctype in extract.CAPTION_TYPES.get(c, ()):
             (d / "captions" / f"{ctype}-000.csv").write_text("stimulus_id,caption\n")
+    for c in extract.STAGED_STILLS:
+        (durable / c / "inputs").mkdir(parents=True, exist_ok=True)
+        (durable / c / "inputs" / "images.csv").write_text(f"unit,path\nu000,/nowhere/ext-{c}-a.png\n")
+    for c in set(extract.CAPTION_TYPES) - set(staged):
+        (durable / c / "inputs" / "captions").mkdir(parents=True, exist_ok=True)
+        for ctype in extract.CAPTION_TYPES[c]:
+            (durable / c / "inputs" / "captions" / f"{ctype}-000.csv").write_text("stimulus_id,caption\n")
     fr = durable / "avcaps" / "inputs" / "frames"
     fr.mkdir(parents=True)
     (durable / "avcaps" / "inputs" / "frames_units.csv").write_text("unit\n64x48-000\n")
@@ -1213,3 +1220,43 @@ def test_a_faces_cell_below_the_battery_floor_is_todo(tmp_path):
     for version, done in (("0.9.1", False), ("0.12.0", False), (None, False), ("0.21.0", True), ("0.24.0", True)):
         (unit.out_dir / "faces.meta.json").write_text(json.dumps({**meta, "extractor_version": version}))
         assert extract.is_done(stem, src, unit) is done, version
+
+
+# ---- 0.3.0 read sets, registers and TVC ---------------------------------------------------------
+
+def test_the_pass_cells_of_the_owed_corpora_have_sources():
+    keys = {s.key: s for s in extract.build_sources()}
+    for key, package in {"coco/image": "viz2psy", "coco/humancap": "word2psy", "peterson/image": "viz2psy",
+                         "giordano/audio": "aud2psy", "envisounds/audio": "aud2psy",
+                         "song-describer/audio": "aud2psy", "song-describer/audiocap": "word2psy",
+                         "paraspeechcaps/audio": "aud2psy", "paraspeechcaps/audiocap": "word2psy",
+                         "tvc/caption": "word2psy"}.items():
+        assert keys[key].package == package
+    assert keys["coco/image"].models == keys["nsd/image"].models == keys["peterson/image"].models
+    assert keys["coco/humancap"].prefix == keys["nsd/humancap"].prefix
+    # names and prefixes of the caption sources extracted before are unchanged
+    assert {k: keys[k].prefix for k in ("clotho/audiocap", "avcaps/audiocap", "avcaps/visualcap",
+                                        "avcaps/audio_visualcap")} == {
+        "clotho/audiocap": "audiocap_", "avcaps/audiocap": "audiocap_", "avcaps/visualcap": "viscap_",
+        "avcaps/audio_visualcap": "avcap_"}
+
+
+def test_stills_are_scored_per_unit_by_file(tmp_path, monkeypatch):
+    d = tmp_path / "coco" / "inputs"
+    d.mkdir(parents=True)
+    (d / "images.csv").write_text("unit,stimulus_id,path\nu000,a,/x/a.png\nu000,b,/x/b.png\nu001,c,/x/c.png\n")
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path), raising=False)
+    src = next(s for s in extract.build_sources() if s.key == "coco/image")
+    units = src.units()
+    assert [(u.id, u.inputs) for u in units] == [("u000", ["/x/a.png", "/x/b.png"]), ("u001", ["/x/c.png"])]
+    cmd = extract.command_for(src, units[0], "dinov2")
+    assert cmd[3:6] == ["dinov2", "/x/a.png", "/x/b.png"] and "--framing-table" not in cmd
+
+
+def test_caption_shards_hold_whole_stimuli():
+    ids = ["a"] * 3 + ["b"] * 3 + ["c"] * 9 + ["d"]
+    assert extract.caption_shards(ids, 6, whole=True) == [(0, 6), (6, 15), (15, 16)]
+    assert extract.caption_shards(ids, 6, whole=False) == [(0, 6), (6, 12), (12, 16)]
+    assert extract.caption_shards([], 6, whole=True) == []
+    with pytest.raises(ValueError, match="not contiguous"):
+        extract.caption_shards(["a", "b", "a"], 6, whole=True)

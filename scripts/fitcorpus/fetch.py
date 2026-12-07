@@ -61,6 +61,7 @@ TRANSFER_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSL
 COCO_ANNOTATIONS_URL = (
     "http://images.cocodataset.org/annotations/annotations_trainval2017.zip"
 )
+COCO_IMAGE_URL = "http://images.cocodataset.org/{split}/{name}"
 COCO_CAPTION_MEMBERS = (
     "annotations/captions_train2017.json",
     "annotations/captions_val2017.json",
@@ -680,6 +681,46 @@ def fetch_vidor(scratch_root: Path) -> Path:
     return corpus_dir
 
 
+def fetch_coco(scratch_root: Path, draw_table: Path) -> Path:
+    """The pinned draws' images, ``coco/<split>2017/<id>.jpg`` (every draw in the table). COCO publishes
+    no per-image digest: each file is checked against its Content-Length here, its size at staging."""
+    import csv
+    from concurrent.futures import ThreadPoolExecutor
+
+    corpus_dir = scratch_root / "coco"
+    with draw_table.open(newline="") as f:
+        want = [(r["coco_split"], f"{int(r['coco_id']):012d}.jpg") for r in csv.DictReader(f)]
+    files = [corpus_dir / split / name for split, name in want]
+    if manifest_ok(corpus_dir) and all(p.is_file() for p in files):
+        print(f"coco already present and verified at {corpus_dir}")
+        return corpus_dir
+    for split in {s for s, _ in want}:
+        (corpus_dir / split).mkdir(parents=True, exist_ok=True)
+
+    def one(item: tuple[str, str]) -> None:
+        dest = corpus_dir / item[0] / item[1]
+        for i in range(1, 6):
+            if dest.exists():
+                return
+            try:
+                with urllib.request.urlopen(COCO_IMAGE_URL.format(split=item[0], name=item[1]), timeout=TIMEOUT) as r:
+                    data, size = r.read(), int(r.headers["Content-Length"])
+                if len(data) == size:
+                    tmp = dest.with_name(dest.name + ".part")
+                    tmp.write_bytes(data)
+                    tmp.replace(dest)
+                    return
+            except TRANSFER_ERRORS as exc:
+                print(f"  {item[1]}: {exc!r}", flush=True)
+            time.sleep(2 ** i)
+        raise SystemExit(f"coco {item[1]}: failed after 5 attempts; rerun (kept files are skipped)")
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(one, want))
+    write_manifest(corpus_dir, files)
+    print(f"coco ready: {len(files)} images under {corpus_dir}")
+    return corpus_dir
+
+
 class RangeFile(io.RawIOBase):
     """A remote file read by HTTP range, so ``zipfile`` can pull single members."""
 
@@ -845,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
         "--clotho-splits", default=",".join(CLOTHO_DEFAULT_SPLITS),
         help=f"comma-separated clotho splits (default: {','.join(CLOTHO_DEFAULT_SPLITS)})",
     )
+    parser.add_argument("--draw-table", type=Path, default=None, help="coco: the pinned draws (draw.py coco)")
     args = parser.parse_args(argv)
 
     # Import late so --list/--help work without the package installed.
@@ -855,7 +897,7 @@ def main(argv: list[str] | None = None) -> int:
                 "gigaspeech": fetch_gigaspeech, "narratives": fetch_narratives,
                 "clotho": None, "avcaps": fetch_avcaps, "blender": None,
                 "song-describer": fetch_song_describer, "semeval-2022": fetch_semeval_2022,
-                "vidor": fetch_vidor, "paraspeechcaps": fetch_paraspeechcaps,
+                "coco": None, "vidor": fetch_vidor, "paraspeechcaps": fetch_paraspeechcaps,
                 **{c: partial(fetch_github_corpus, c) for c in GITHUB_CORPORA}}
     if args.list or not args.corpus:
         for key, spec in sorted(CORPORA.items()):
@@ -875,6 +917,11 @@ def main(argv: list[str] | None = None) -> int:
         fetch_librispeech(resolve_root(
             args.scratch_root, "PSYTWILL_FITCORPUS_SCRATCH", "scratch"),
             args.subset)
+        return 0
+    if args.corpus == "coco":
+        if args.draw_table is None:
+            raise SystemExit("coco fetches a pinned draw: pass --draw-table (draw.py coco writes it)")
+        fetch_coco(resolve_root(args.scratch_root, "PSYTWILL_FITCORPUS_SCRATCH", "scratch"), args.draw_table)
         return 0
     if args.corpus == "blender":
         fetch_blender(resolve_root(

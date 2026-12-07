@@ -6,6 +6,19 @@ commit per version.
 ## Unreleased
 
 ### Added
+- **Fit-corpus scripts for the 0.3.0 read sets, registers and TVC.**
+  - `fetch.py`: Song Describer, VidOR, Peterson et al. 2018, TVC, SemEval-2022 Task 8 (pair tables),
+    SemEval-2026 Task 4, the Expresso / EARS recordings ParaSpeechCaps cites (EARS by HTTP range, Expresso
+    streamed once), and a pinned COCO draw. Each source is pinned to a record, revision or commit and checked
+    against its published digest where there is one.
+  - `draw.py coco`: disjoint draws of COCO images outside the fit set, stratified on the joint supercategory
+    flags; refuses a draw off the fit set's prevalences and never overwrites a written one.
+  - `stage.py`: `giordano`, `envisounds`, `song-describer`, `paraspeechcaps` (one recording per unit, captions
+    where they exist), `coco` and `peterson` (stills: central square at 425 px, the V fit grain), `tvc`
+    (captions keyed by episode, so grouped folds keep an episode together). A corpus with no fit or register
+    role is staged only into a `HELDOUT` root.
+  - `extract.py`: the matching `image`, `audio`, `audiocap`, `humancap` and `caption` sources. Caption shards of
+    the new corpora never split one stimulus.
 - **Clotho validation, held out.** `stage.py clotho --split validation` stages the AL gate
   split alone into a durable root holding a `HELDOUT` marker (ids `ext-clotho-val-<hash>`),
   as the LibriSpeech held-out splits are. A validation clip that also ships in development is

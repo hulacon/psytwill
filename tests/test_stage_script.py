@@ -1144,3 +1144,141 @@ def test_media_durations_of_real_mp4s_match_serially_and_in_parallel(tmp_path):
     assert stage.probe_map(stage.media_duration, paths) == serial
     with pytest.raises(subprocess.CalledProcessError):
         stage.probe_map(stage.media_duration, paths + [tmp_path / "missing.mp4"])
+
+
+# ---- 0.3.0 read sets, registers and TVC ---------------------------------------------------------
+
+class TestReadSetRoots:
+    @pytest.mark.parametrize("corpus", ["coco", "peterson", "giordano", "envisounds"])
+    def test_a_read_set_needs_a_marked_root(self, tmp_path, corpus):
+        with pytest.raises(SystemExit, match="held out"):
+            stage.check_heldout_root(corpus, None, tmp_path)
+        (tmp_path / "HELDOUT").touch()
+        stage.check_heldout_root(corpus, None, tmp_path)
+
+    @pytest.mark.parametrize("corpus", ["tvc", "song-describer", "paraspeechcaps", "fma"])
+    def test_fit_and_register_corpora_stage_into_the_fit_store(self, tmp_path, corpus):
+        stage.check_heldout_root(corpus, None, tmp_path)
+
+
+def _wav(path: Path, y, sr=8000):
+    sf = pytest.importorskip("soundfile")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(path), np.asarray(y, dtype="float32"), sr)
+
+
+class TestEnvisounds:
+    def _tree(self, tmp_path, n_cat=53):
+        root = tmp_path / "scratch" / "envisounds" / "audio_files"
+        for c in range(n_cat):
+            for k in range(1, 11):
+                tag = "new" if (c, k) == (0, 4) else ""
+                _wav(root / "x" / f"Cat{c:02d}_{k:02d}{tag}_MONO.wav", np.zeros(80))
+
+    def test_ids_follow_the_ratings_keys(self, tmp_path):
+        self._tree(tmp_path)
+        _, [(_, groups)], _ = stage.adapt_envisounds(_args(tmp_path))
+        ids = [g for g, _ in groups]
+        assert len(set(ids)) == 530 and "cat00-04" in ids  # the replaced recording keeps its number
+        assert sum(segs[0].extra["replaced"] for _, segs in groups) == 1
+
+    def test_an_incomplete_grid_is_refused(self, tmp_path):
+        self._tree(tmp_path, n_cat=52)
+        with pytest.raises(SystemExit, match="52 categories"):
+            stage.adapt_envisounds(_args(tmp_path))
+
+
+class TestParaSpeechCaps:
+    REL = "audio_48khz/conversational_vad_segmented/ex04-ex03/fast/ex04-ex03_fast_001_channel2_segment_1.50_2.25.wav"
+
+    def test_a_vad_segment_is_cut_from_its_channel(self, tmp_path):
+        cut = stage.psc_cut("expresso", self.REL)
+        assert cut == {"file": "audio_48khz/conversational/ex04-ex03/fast/ex04-ex03_fast_001.wav",
+                       "channel": 1, "start": 1.5, "end": 2.25}
+        y = np.zeros((8000 * 4, 2))
+        y[:, 0], y[8000 * 3 // 2:8000 * 9 // 4, 1] = .25, .5
+        _wav(tmp_path / "r.wav", y)
+        cut.pop("file")
+        got = stage.psc_decode(stage.Segment(segment="s", group="s", duration=.75,
+                                             extra={"path": str(tmp_path / "r.wav"), **cut}), 8000)
+        assert len(got) == 6000 and np.allclose(got, .5, atol=1e-3)
+
+    def test_other_files_are_whole(self):
+        assert stage.psc_cut("ears", "p001/emo_awe_freeform.wav") == {"file": "p001/emo_awe_freeform.wav"}
+
+    def test_a_segment_past_the_recording_is_refused(self, tmp_path):
+        _wav(tmp_path / "r.wav", np.zeros((8000, 2)))
+        with pytest.raises(SystemExit, match="cannot cut"):
+            stage.psc_decode(stage.Segment(segment="s", group="s", duration=1, extra={
+                "path": str(tmp_path / "r.wav"), "channel": 0, "start": .5, "end": 1.5}), 8000)
+
+    def test_native_ids_name_source_and_split(self):
+        stage.ext_id("paraspeechcaps", stage.psc_native("expresso", "dev", self.REL))
+        assert stage.psc_native("ears", "holdout", "a").startswith("ears-holdout-")
+
+
+class TestTvc:
+    @pytest.fixture
+    def args(self, tmp_path):
+        d = tmp_path / "scratch" / "tvc" / "data"
+        d.mkdir(parents=True)
+        vids = ["friends_s01e02_seg01_clip_00", "friends_s01e04_seg01_clip_00", "friends_s02e12-13_seg01_clip_00",
+                "friends_s09e23-24_seg02_clip_33", "s04e04_seg02_clip_12", "castle_s04e20_seg02_clip_13",
+                "friends_s01e02_seg02_clip_01"]
+        (d / "tvc_train_release.jsonl").write_text("".join(json.dumps(
+            {"vid_name": v, "ts": [k, k + 1], "descs": [{"desc": f"{v} a ", "desc_id": 2 * k, "type": "v"},
+                                                       {"desc": f"{v} b", "desc_id": 2 * k + 1, "type": "t"}]}) + "\n"
+            for k, v in enumerate(vids)))
+        (tmp_path / "fit.txt").write_text("s01e02\ns02e12\n")
+        return _args(tmp_path, friends_fit_episodes=tmp_path / "fit.txt")
+
+    def test_rows_are_keyed_by_episode_and_brain_episodes_are_held(self, args):
+        rows = stage.caption_rows("tvc", args)
+        ids = [r["stimulus_id"] for r in rows]
+        assert set(ids) == {"ext-tvc-friends-s01e02", "ext-tvc-friends-s09e23-24", "ext-tvc-bbt-s04e04",
+                            "ext-tvc-castle-s04e20"}  # s01e04 is not a fit episode; e13 of the double is not either
+        assert ids.count("ext-tvc-friends-s01e02") == 4 and ids == sorted(ids)
+        assert all(r["caption"] == r["caption"].strip() for r in rows)
+
+    def test_an_unreadable_friends_name_is_an_error(self):
+        with pytest.raises(SystemExit, match="cannot read"):
+            stage.tvc_held("friends_special", {"s01e02"})
+
+
+class TestStills:
+    def test_the_central_square_at_nsd_size(self):
+        pytest.importorskip("cv2")
+        img = np.zeros((425, 625, 3), dtype=np.uint8)
+        img[:, 100:525] = 200
+        got = stage.square_still(img)
+        assert got.shape == (425, 425, 3) and (got == 200).all()
+        assert stage.square_still(np.full((480, 640, 3), 7, dtype=np.uint8)).shape == (425, 425, 3)
+
+    def test_coco_draw_stages_images_and_captions(self, tmp_path, monkeypatch):
+        pytest.importorskip("cv2")
+        Image = pytest.importorskip("PIL.Image")
+        (tmp_path / "scratch" / "coco" / "val2017").mkdir(parents=True)
+        for i in (7, 8):
+            Image.new("RGB", (64, 48), (i, 0, 0)).save(tmp_path / "scratch" / "coco" / "val2017" / f"{i:012d}.jpg")
+        (tmp_path / "coco.csv").write_text("draw,coco_id,coco_split,width,height\ndraw-1,7,val2017,64,48\n"
+                                           "draw-2,8,val2017,64,48\n")
+        for split in ("train2017", "val2017"):
+            (tmp_path / f"captions_{split}.json").write_text(json.dumps({"annotations": [
+                {"id": 2, "image_id": 7, "caption": "second "}, {"id": 1, "image_id": 7, "caption": "first"}]
+                if split == "val2017" else []}))
+        (tmp_path / "durable").mkdir()
+        (tmp_path / "durable" / "HELDOUT").touch()
+        argv = ["stage.py", "coco", "--split", "draw-1", "--draw-table", str(tmp_path / "coco.csv"), "--coco-captions",
+                str(tmp_path), "--durable-root", str(tmp_path / "durable"), "--scratch-root", str(tmp_path / "scratch")]
+        monkeypatch.setattr(sys, "argv", argv)
+        assert stage.main() == 0
+        rows = stage._read_csv(tmp_path / "durable" / "coco" / "inputs" / "images.csv")
+        assert [(r["unit"], r["stimulus_id"]) for r in rows] == [("u000", "ext-coco-000000000007")]
+        assert Path(rows[0]["path"]).stem == rows[0]["stimulus_id"]
+        with Image.open(rows[0]["path"]) as im:
+            assert im.size == (425, 425)
+        caps = stage._read_csv(tmp_path / "durable" / "coco" / "inputs" / "captions.csv")
+        assert [c["caption"] for c in caps] == ["first", "second"]
+        monkeypatch.setattr(sys, "argv", [a for a in argv if a not in ("--split", "draw-1")])
+        with pytest.raises(SystemExit, match="needs --split"):
+            stage.main()
