@@ -11,7 +11,20 @@ its share of the fit set; a pattern the pool cannot fill is taken whole and the 
 others. Every draw's prevalence of every supercategory must then lie within ``--tolerance`` of the fit set's,
 or nothing is written.
 
-Writes ``<out>/coco.csv`` (draw, coco_id, coco_split, width, height) and ``<out>/coco.json`` (rule, seed,
+    draw.py probe VIDEO_DIR --out probe.csv [--exclude-ids FILE] [--workers N]
+    draw.py match --pool P.csv --reference R.csv --on duration:10 [--on speech_share:5] --range duration:22:90
+                  --n 400 --out vidor.csv [--seed 0] [--tolerance 0.02]
+
+`probe`: one row per video under a directory: video_id (the file stem), path, duration, has_audio, mean_volume
+(ffmpeg volumedetect, dB).
+
+`match`: ``--n`` pool items whose joint distribution over quantile bins of the ``--on`` columns follows the
+reference's. Both tables are first cut to every ``--range`` (a blank or missing value is outside it). Bin edges
+are the reference's quantiles (``column:bins``; tied edges merge, so a column with many zeros keeps a zero bin).
+Every marginal bin share must then lie within ``--tolerance`` of the reference's, or nothing is written. The
+pool's rows are copied whole; ``<out>.json`` records the rule, seed, edges, shares and input sha256s.
+
+`coco` writes ``<out>/coco.csv`` (draw, coco_id, coco_split, width, height) and ``<out>/coco.json`` (rule, seed,
 counts, per-draw prevalence differences, sha256 of the table and the inputs). A written draw is never
 overwritten: it is what "pinned" means.
 """
@@ -22,8 +35,11 @@ import argparse
 import csv
 import hashlib
 import json
+import re
+import subprocess
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -141,6 +157,97 @@ def draw_coco(args) -> int:
     return 0
 
 
+VIDEO_SUFFIXES = {".mkv", ".mp4", ".mov", ".avi", ".webm", ".m4v"}
+
+
+def probe_video(path: Path) -> dict:
+    row = {"video_id": path.stem, "path": str(path), "duration": "", "has_audio": 0, "mean_volume": ""}
+    p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json",
+                        str(path)], capture_output=True, text=True)
+    info = json.loads(p.stdout or "{}")
+    if "duration" in info.get("format", {}):
+        row["duration"] = f"{float(info['format']['duration']):.3f}"
+    if any(s.get("codec_type") == "audio" for s in info.get("streams", [])):
+        row["has_audio"] = 1
+        q = subprocess.run(["ffmpeg", "-nostdin", "-i", str(path), "-vn", "-af", "volumedetect", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        m = re.search(r"mean_volume: (-?[\d.]+) dB", q.stderr)
+        row["mean_volume"] = m[1] if m else ""
+    return row
+
+
+def cmd_probe(args) -> int:
+    skip = set(args.exclude_ids.read_text().split()) if args.exclude_ids else set()
+    videos = sorted((p for p in args.directory.rglob("*") if p.suffix.lower() in VIDEO_SUFFIXES and p.stem not in skip),
+                    key=lambda p: p.stem)
+    if len({p.stem for p in videos}) != len(videos):
+        sys.exit("ERROR: two videos share a file stem")
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        rows = list(ex.map(probe_video, videos))
+    if not rows:
+        sys.exit(f"ERROR: no video under {args.directory}")
+    _write_rows(args.out, rows)
+    print(f"probed {len(rows)} videos ({sum(r['has_audio'] for r in rows)} with audio) -> {args.out}")
+    return 0
+
+
+def _read_rows(path: Path) -> list[dict]:
+    with path.open(newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _write_rows(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _in_range(row: dict, ranges: list[tuple[str, float, float]]) -> bool:
+    return all(row[c] not in ("", None) and a <= float(row[c]) <= b for c, a, b in ranges)
+
+
+def cmd_match(args) -> int:
+    rec_path = args.out.with_name(args.out.name + ".json")
+    if args.out.exists() or rec_path.exists():
+        sys.exit(f"ERROR: {args.out} is already pinned; a draw is never overwritten")
+    on = [(c, int(k)) for c, _, k in (x.rpartition(":") for x in args.on)]
+    ranges = [(c, float(a), float(b)) for c, a, b in (x.rsplit(":", 2) for x in args.range)]
+    pool = [r for r in _read_rows(args.pool) if _in_range(r, ranges)]
+    ref = [r for r in _read_rows(args.reference) if _in_range(r, ranges)]
+    if not ref:
+        sys.exit("ERROR: no reference row is inside the ranges")
+    edges = {}
+    for c, k in on:  # interior edges; a value equal to an edge goes to the bin below it
+        edges[c] = np.unique(np.quantile([float(r[c]) for r in ref], np.linspace(0, 1, k + 1)[1:-1]))
+
+    def cell(r: dict) -> tuple:
+        return tuple(int(np.searchsorted(edges[c], float(r[c]), side="left")) for c, _ in on)
+    cells = dict(enumerate(map(cell, pool)))
+    target = Counter(map(cell, ref))
+    picked = stratified_draws(cells, target, args.n, 1, args.seed)[0]
+    shares, worst = {}, 0.0
+    for j, (c, _) in enumerate(on):
+        a, b = (np.bincount([x[j] for x in xs], minlength=len(edges[c]) + 1) / len(xs)
+                for xs in ([cells[i] for i in picked], list(map(cell, ref))))
+        shares[c] = {"edges": edges[c].tolist(), "draw": a.round(4).tolist(), "reference": b.round(4).tolist()}
+        worst = max(worst, float(np.abs(a - b).max()))
+    print(f"match: {args.n} of {len(pool)} in range, against {len(ref)} reference rows; largest marginal bin "
+          f"difference {worst:.4f} (tolerance {args.tolerance})")
+    if worst > args.tolerance:
+        sys.exit("ERROR: the draw misses the tolerance; nothing written")
+    _write_rows(args.out, [pool[i] for i in picked])
+    rec_path.write_text(json.dumps({
+        "rule": "pool rows stratified on joint quantile bins of the reference", "on": args.on, "range": args.range,
+        "seed": args.seed, "n": args.n, "pool_in_range": len(pool), "reference_in_range": len(ref),
+        "tolerance": args.tolerance, "max_abs_bin_diff": worst, "bins": shares, "numpy": np.__version__,
+        "table_sha256": sha256(args.out),
+        "inputs": {str(p): sha256(p) for p in (args.pool, args.reference)}}, indent=1) + "\n")
+    print(f"pinned {args.out} (sha256 {sha256(args.out)[:12]})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="corpus", required=True)
@@ -153,6 +260,22 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--seed", type=int, default=0)
     c.add_argument("--tolerance", type=float, default=0.02)
     c.set_defaults(fn=draw_coco)
+    p = sub.add_parser("probe")
+    p.add_argument("directory", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--exclude-ids", type=Path, default=None, help="video ids to leave out, one per line")
+    p.add_argument("--workers", type=int, default=8)
+    p.set_defaults(fn=cmd_probe)
+    m = sub.add_parser("match")
+    m.add_argument("--pool", type=Path, required=True)
+    m.add_argument("--reference", type=Path, required=True)
+    m.add_argument("--on", action="append", required=True, metavar="COLUMN:BINS")
+    m.add_argument("--range", action="append", default=[], metavar="COLUMN:MIN:MAX")
+    m.add_argument("--n", type=int, required=True)
+    m.add_argument("--out", type=Path, required=True)
+    m.add_argument("--seed", type=int, default=0)
+    m.add_argument("--tolerance", type=float, default=0.02)
+    m.set_defaults(fn=cmd_match)
     args = ap.parse_args(argv)
     return args.fn(args)
 

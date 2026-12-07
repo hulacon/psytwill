@@ -971,6 +971,8 @@ def _every_source_tree(tmp_path):
         d.mkdir(parents=True)
         (annex / corpus).touch()
         os.symlink(annex / corpus, d / f"{corpus}_s01e01a.mkv")
+    (media / "vidor").mkdir(parents=True)
+    (media / "vidor" / "1001.mp4").touch()
     (media / "blender").mkdir(parents=True)
     (media / "blender" / "big-buck-bunny.mkv").touch()
     for kind, suffix in (("video", ".mkv"), ("audio", ".flac")):
@@ -1251,6 +1253,20 @@ def test_stills_are_scored_per_unit_by_file(tmp_path, monkeypatch):
     assert [(u.id, u.inputs) for u in units] == [("u000", ["/x/a.png", "/x/b.png"]), ("u001", ["/x/c.png"])]
     cmd = extract.command_for(src, units[0], "dinov2")
     assert cmd[3:6] == ["dinov2", "/x/a.png", "/x/b.png"] and "--framing-table" not in cmd
+
+
+def test_vidor_is_scored_like_avcaps_video(tmp_path, monkeypatch):
+    (tmp_path / "media" / "vidor").mkdir(parents=True)
+    for k in range(101):
+        (tmp_path / "media" / "vidor" / f"{1000 + k}.mp4").touch()
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path, media=tmp_path / "media"),
+                        raising=False)
+    keys = {s.key: s for s in extract.build_sources()}
+    units = keys["vidor/video"].units()
+    assert [(u.id, len(u.inputs)) for u in units] == [("draw-000", 100), ("draw-001", 1)]
+    assert units[0].extra == ["--id-pattern", "ext-vidor-{stem}"]
+    assert keys["vidor/video"].models == keys["avcaps/video"].models
+    assert extract.is_video_cell(keys["vidor/video"], units[0])
 
 
 def test_caption_shards_hold_whole_stimuli():

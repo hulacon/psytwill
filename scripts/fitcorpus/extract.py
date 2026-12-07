@@ -524,6 +524,7 @@ STAGED_CLIPS |= {
     "giordano": "Giordano et al. 2010 environmental sounds, as rated, one sound per unit",
     "envisounds": "EnviSounds environmental sounds, one sound per unit",
     "song-describer": "Song Describer ~2-min music excerpts, one track per unit",
+    "vidor": "soundtracks of a pinned VidOR draw (clips outside AVCaps), one clip per unit",
     "paraspeechcaps": "ParaSpeechCaps Expresso + EARS utterances (dev + holdout), one utterance per unit",
 }
 CAPTION_SHARD = 5000  # caption rows per word2psy call
@@ -625,6 +626,23 @@ def _avcaps_video_units() -> list[Unit]:
             out.append(Unit(id=uid, out_dir=ROOTS.durable / "avcaps" / "features" / "video" / uid,
                             inputs=[str(p) for p in chunk],
                             extra=["--id-pattern", f"{EXT_PREFIX}avcaps-{{stem}}"]))
+    return out
+
+
+def _vidor_video_units() -> list[Unit]:
+    """The pinned VidOR draw (``stage.py vidor --media-root``), through the same video path as avcaps."""
+    d = ROOTS.media / "vidor" if ROOTS.media is not None else None
+    if d is None or not d.is_dir():
+        return []
+    clips = sorted((p for p in d.iterdir() if p.suffix.lower() in VIDEO_SUFFIXES and p.is_file()), key=lambda p: p.stem)
+    out = []
+    for k in range(0, len(clips), AVCAPS_VIDEO_UNIT):
+        chunk = clips[k:k + AVCAPS_VIDEO_UNIT]
+        for p in chunk:
+            ext_id("vidor", p.stem)
+        uid = f"draw-{k // AVCAPS_VIDEO_UNIT:03d}"
+        out.append(Unit(id=uid, out_dir=ROOTS.durable / "vidor" / "features" / "video" / uid,
+                        inputs=[str(p) for p in chunk], extra=["--id-pattern", f"{EXT_PREFIX}vidor-{{stem}}"]))
     return out
 
 
@@ -745,6 +763,12 @@ def build_sources() -> list[Source]:
         f"{GRID_HOP} s, {AVCAPS_VIDEO_UNIT} clips per call (viz2psy >= 0.20.0 video sets; "
         "motion left out as for the stills)",
         _avcaps_video_units,
+    ))
+    S.append(Source(
+        "vidor", "video", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
+        f"the pinned VidOR draw, as avcaps/video: framing table applied, frames every {GRID_HOP} s, "
+        f"{AVCAPS_VIDEO_UNIT} clips per call",
+        _vidor_video_units,
     ))
     return S
 

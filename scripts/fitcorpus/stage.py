@@ -27,6 +27,8 @@ the unit's `stimulus_id` is the clip's, and the caption tables join on it.
     stage.py song-describer | paraspeechcaps ...   (captioned registers; also captions.csv)
     stage.py coco --split draw-1 --draw-table D/coco.csv --coco-captions DIR ...   (stills + captions)
     stage.py peterson         ...   (stills)
+    stage.py vidor --draw-table T.csv [--media-root M] ...   (soundtracks of a pinned draw; with
+                                    --media-root also copies its videos to M/vidor, where extract.py reads them)
     stage.py tvc --friends-fit-episodes FILE ...   (captions only)
     stage.py fma --per-item   ...   (into a root already staged per item, the 0.2.x name for per recording)
     stage.py librispeech --restage-from OLD_DURABLE --durable-root NEW --scratch-root NEW_SCRATCH
@@ -150,7 +152,7 @@ GAP = 0.5
 # (LibriSpeech, GigaSpeech), music 44.1 kHz, the twp recordings 24 kHz.
 RATES = {"librispeech": 16000, "gigaspeech": 16000, "fma": 44100,
          "musopen": 44100, "twp-unpresented": 24000, "clotho": 44100, "avcaps": 44100,
-         "giordano": 44100, "envisounds": 44100, "song-describer": 44100, "paraspeechcaps": 48000}
+         "giordano": 44100, "envisounds": 44100, "song-describer": 44100, "paraspeechcaps": 48000, "vidor": 44100}
 
 # Silence between packed files. 0.5 s keeps one empty frame between files,
 # which is enough when files are pooled at frame level. Corpora pooled per
@@ -166,7 +168,7 @@ LAYOUT_FILE = "layout.json"  # in <durable>/<corpus>/inputs/; absent = packed
 RECORDING_MAP = "recording_map.csv"  # in <durable>/<corpus>/inputs/ of a re-staged root
 #: Corpora whose group key is already the clip's native id: the unit id is the
 #: key itself, so the unit's stimulus_id is the clip's (captions join on it).
-CLIP_ID_CORPORA = ("clotho", "avcaps", "giordano", "envisounds", "song-describer", "paraspeechcaps")
+CLIP_ID_CORPORA = ("clotho", "avcaps", "giordano", "envisounds", "song-describer", "paraspeechcaps", "vidor")
 DECIDED = "rule C, one file per recording: psytwill-space 0.3.0 class 3b, DECIDED 2026-11-25"
 
 
@@ -719,7 +721,42 @@ def adapt_paraspeechcaps(args) -> tuple[int, list[tuple[str, list]], object]:
     return RATES["paraspeechcaps"], list(plans.items()), psc_decode
 
 
-ADAPTERS = {"giordano": adapt_giordano, "envisounds": adapt_envisounds, "song-describer": adapt_song_describer,
+def adapt_vidor(args) -> tuple[int, list[tuple[str, list]], object]:
+    """The soundtracks of a pinned draw (draw.py match: video_id, path), decoded as avcaps's are."""
+    rows = sorted(_read_csv(args.draw_table), key=lambda r: r["video_id"])
+    paths = [Path(r["path"]) for r in rows]
+    missing = [p for p in paths if not p.is_file()]
+    if missing:
+        sys.exit(f"ERROR: vidor: {len(missing)} drawn videos missing, e.g. {missing[0]}")
+    groups = [(r["video_id"], [Segment(segment=r["video_id"], group=r["video_id"], duration=d,
+                                       extra={"path": str(p), "split": "draw"})])
+              for r, p, d in zip(rows, paths, probe_map(media_duration, paths))]
+    return RATES["vidor"], [("", groups)], lambda seg, sr: ffmpeg_decode(Path(seg.extra["path"]), sr)
+
+
+def copy_vidor_media(args) -> None:
+    """The drawn videos under ``<media root>/vidor/`` (the paths a framing table keys on); refuses a
+    directory holding any other video, since extract.py takes every video there as the draw."""
+    import shutil
+
+    rows = _read_csv(args.draw_table)
+    dest = args.media_root / "vidor"
+    dest.mkdir(parents=True, exist_ok=True)
+    names = {Path(r["path"]).name for r in rows}
+    extra = sorted(p.name for p in dest.iterdir() if p.name not in names and not p.name.endswith(".part"))
+    if extra:
+        sys.exit(f"ERROR: {dest} holds {len(extra)} files outside the draw, e.g. {extra[0]}")
+    for r in rows:
+        src, out = Path(r["path"]), dest / Path(r["path"]).name
+        if out.exists() and out.stat().st_size == src.stat().st_size:
+            continue
+        tmp = out.with_name(out.name + ".part")
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, out)
+    print(f"vidor: {len(rows)} drawn videos under {dest}")
+
+
+ADAPTERS = {"vidor": adapt_vidor, "giordano": adapt_giordano, "envisounds": adapt_envisounds, "song-describer": adapt_song_describer,
             "paraspeechcaps": adapt_paraspeechcaps, "librispeech": adapt_librispeech, "gigaspeech": adapt_gigaspeech, "fma": adapt_fma,
             "musopen": adapt_musopen, "twp-unpresented": adapt_twp, "clotho": adapt_clotho,
             "avcaps": adapt_avcaps}
@@ -1364,7 +1401,9 @@ def main() -> int:
                     help=f"librispeech: the subset (default {LIBRISPEECH_FIT_SPLIT}); clotho: one held-out "
                          f"split (default {' + '.join(CLOTHO_SPLITS)}). A held-out split needs a durable "
                          f"root holding a {HELDOUT_MARKER} file")
-    ap.add_argument("--draw-table", type=Path, default=None, help="coco: the pinned draws (draw.py coco)")
+    ap.add_argument("--draw-table", type=Path, default=None, help="the pinned draw: coco (draw.py coco), vidor (draw.py match)")
+    ap.add_argument("--media-root", type=Path, default=None,
+                    help="vidor: also copy the drawn videos to <media root>/vidor")
     ap.add_argument("--coco-captions", type=Path, default=None,
                     help="coco: directory of captions_{train,val}2017.json (fetch.py coco-captions)")
     ap.add_argument("--friends-fit-episodes", type=Path, default=None,
@@ -1402,7 +1441,8 @@ def main() -> int:
                    "coco": COCO_DRAWS}.get(args.corpus, ())
         if args.split not in allowed:
             sys.exit(f"ERROR: --split {args.split} does not apply to {args.corpus}")
-    needs = {"coco": ("split", "draw_table", "coco_captions"), "tvc": ("friends_fit_episodes",)}
+    needs = {"coco": ("split", "draw_table", "coco_captions"), "tvc": ("friends_fit_episodes",),
+             "vidor": ("draw_table",)}
     for name in needs.get(args.corpus, ()):
         if getattr(args, name) is None:
             sys.exit(f"ERROR: {args.corpus} needs --{name.replace('_', '-')}")
@@ -1430,6 +1470,8 @@ def main() -> int:
     if args.corpus in IMAGE_CORPORA:
         stage_stills(args.corpus, args)
         return 0
+    if args.corpus == "vidor" and args.media_root and not args.dry_run:
+        copy_vidor_media(args)
     rows = stage_narratives(args) if args.corpus == "narratives" else stage_recordings(args.corpus, args)
     if rows and not args.dry_run:
         write_manifest(args.corpus, rows, args)
