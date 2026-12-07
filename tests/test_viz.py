@@ -104,6 +104,24 @@ def films_dir(tmp_path):
     return root
 
 
+def test_rebuild_leaves_hard_linked_copies_alone(features_dir, films_dir, tmp_path):
+    out, shared = tmp_path / "bundle", tmp_path / "shared"
+    build_movies_bundle(features_dir, films_dir, out_dir=out, projections={})
+    files = sorted(p for p in out.rglob("*") if p.is_file())
+    for p in files:
+        p.write_text("old")
+        p.chmod(0o664)
+        link = shared / p.relative_to(out)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.link(p, link)
+    build_movies_bundle(features_dir, films_dir, out_dir=out, projections={})
+    assert sorted(p for p in out.rglob("*") if p.is_file()) == files
+    for p in files:
+        assert p.read_text() != "old"
+        assert p.stat().st_mode & 0o777 == 0o664
+        assert (shared / p.relative_to(out)).read_text() == "old"
+
+
 def test_scalar_features_excludes_embeddings_and_grid_cells(features_dir):
     names = M.scalar_features(features_dir / "movies_frames_features.parquet")
     assert "motion_energy" in names and "caption_text" in names

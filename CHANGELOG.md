@@ -17,6 +17,10 @@ commit per version.
   into a durable root holding a `HELDOUT` marker. The registry already declares them
   (ALs gate dev-other, bar dev-clean).
 
+### Fixed
+- **`viz movies` replaces its files instead of writing into them.** A rebuild no longer
+  changes copies of the bundle that are hard-linked into another tree.
+
 ### Docs
 - **`docs/space-rules.md`**: the psytwill-space rules (from 0.3.0), numbered as
   the code cites them (`rule 5.4`, `rules 6.1-6.10`), each with its declared
