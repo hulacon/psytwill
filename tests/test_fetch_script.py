@@ -258,3 +258,97 @@ def test_narratives_reports_stories_it_could_not_fetch(tmp_path, monkeypatch, ca
     with pytest.raises(SystemExit, match="1 of 1 stories missing"):
         fetch.fetch_narratives(tmp_path)
     assert "story_audio.wav: no URL recorded" in capsys.readouterr().out
+
+
+def _git_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+class TestGithubCorpus:
+    def _tree(self, tmp_path, monkeypatch, bad=()):
+        src = tmp_path / "src"
+        (src / "images").mkdir(parents=True)
+        with zipfile.ZipFile(src / "images" / "fruits.zip", "w") as z:
+            z.writestr("fruits/a.png", "pixels")
+        (src / "README.md").write_text("hello")
+        (src / "other.txt").write_text("not wanted")
+        tree = [{"path": p.relative_to(src).as_posix(), "type": "blob", "size": p.stat().st_size,
+                 "sha": "0" * 40 if p.name in bad else _git_id(p.read_bytes())}
+                for p in src.rglob("*") if p.is_file()]
+        monkeypatch.setattr(fetch, "_get_json", lambda url: {"tree": tree, "truncated": False})
+        monkeypatch.setattr(fetch, "GITHUB_RAW", src.as_uri() + "/{path}")
+        monkeypatch.setattr(fetch, "GITHUB_CORPORA", {"peterson": ("o/r", "c" * 40, ("images/", "README.md"))})
+        monkeypatch.setattr(fetch.time, "sleep", lambda s: None)
+
+    def test_wanted_files_are_verified_and_zips_unpacked(self, tmp_path, monkeypatch, capsys):
+        self._tree(tmp_path, monkeypatch)
+        out = fetch.fetch_github_corpus("peterson", tmp_path / "scratch")
+        assert (out / "images" / "fruits" / "a.png").read_text() == "pixels"
+        assert not (out / "other.txt").exists()
+        fetch.fetch_github_corpus("peterson", tmp_path / "scratch")
+        assert "already present" in capsys.readouterr().out
+
+    def test_a_file_that_is_not_the_commits_is_refused(self, tmp_path, monkeypatch):
+        self._tree(tmp_path, monkeypatch, bad=("README.md",))
+        with pytest.raises(SystemExit, match="README.md: failed"):
+            fetch.fetch_github_corpus("peterson", tmp_path / "scratch")
+
+    def test_a_path_the_commit_lacks_is_refused(self, tmp_path, monkeypatch):
+        self._tree(tmp_path, monkeypatch)
+        with pytest.raises(SystemExit, match="no such path"):
+            fetch.github_files("o/r", "c" * 40, ("data/",))
+
+
+class TestParaSpeechCapsMedia:
+    def test_a_segment_path_names_its_stereo_recording(self):
+        rel = ("audio_48khz/conversational_vad_segmented/ex04-ex03/fast/"
+               "ex04-ex03_fast_001_channel1_segment_132.52_138.81.wav")
+        assert fetch.psc_media("expresso", rel) == "audio_48khz/conversational/ex04-ex03/fast/ex04-ex03_fast_001.wav"
+
+    def test_shipped_files_keep_their_path(self):
+        assert fetch.psc_media("ears", "p001/emo_awe_freeform.wav") == "p001/emo_awe_freeform.wav"
+        assert fetch.psc_media("expresso", "audio_48khz/read/ex01/happy/base/x.wav").endswith("base/x.wav")
+
+    def test_zip_members_are_read_by_range(self, tmp_path, monkeypatch):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("p001/a.wav", b"a" * 5000)
+            z.writestr("p001/b.wav", b"b" * 5000)
+        blob, asked = buf.getvalue(), []
+
+        def get(self, a, b):
+            asked.append((a, b))
+            return blob[a:b + 1], len(blob)
+        monkeypatch.setattr(fetch.RangeFile, "_get", get)
+        fetch._fetch_ears(tmp_path, {"p001/b.wav"})
+        assert (tmp_path / "p001" / "b.wav").read_bytes() == b"b" * 5000
+        assert not (tmp_path / "p001" / "a.wav").exists()
+        asked.clear()
+        fetch._fetch_ears(tmp_path, {"p001/b.wav"})  # present: nothing asked
+        assert asked == []
+        with pytest.raises(SystemExit, match="1 missing"):
+            fetch._fetch_ears(tmp_path, {"p001/c.wav"})
+
+    def _tar(self, tmp_path, monkeypatch):
+        import tarfile
+        t = tmp_path / "expresso.tar"
+        with tarfile.open(t, "w") as tar:
+            for name in ("a", "b"):
+                info = tarfile.TarInfo(f"expresso/audio_48khz/read/{name}.wav")
+                info.size = 10
+                tar.addfile(info, io.BytesIO(name.encode() * 10))
+        monkeypatch.setattr(fetch, "EXPRESSO_URL", t.as_uri())
+        monkeypatch.setattr(fetch, "EXPRESSO_BYTES", t.stat().st_size)
+
+    def test_the_tar_is_streamed_for_the_cited_files(self, tmp_path, monkeypatch):
+        self._tar(tmp_path, monkeypatch)
+        fetch._fetch_expresso(tmp_path / "x", {"audio_48khz/read/b.wav"})
+        assert [p.name for p in (tmp_path / "x").rglob("*.wav")] == ["b.wav"]
+        with pytest.raises(SystemExit, match="1 cited files missing"):
+            fetch._fetch_expresso(tmp_path / "x", {"audio_48khz/read/c.wav"})
+
+    def test_a_changed_tar_is_refused(self, tmp_path, monkeypatch):
+        self._tar(tmp_path, monkeypatch)
+        monkeypatch.setattr(fetch, "EXPRESSO_BYTES", 1)
+        with pytest.raises(SystemExit, match="the file changed"):
+            fetch._fetch_expresso(tmp_path / "x", {"audio_48khz/read/b.wav"})
