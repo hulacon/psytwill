@@ -520,9 +520,57 @@ STAGED_CLIPS = {
     "clotho": "Freesound clips with audio-only captions (dev + eval), packed with a 10 s gap",
     "avcaps": "AVCaps soundtracks (VidOR clips), packed with a 10 s gap",
 }
+STAGED_CLIPS |= {
+    "giordano": "Giordano et al. 2010 environmental sounds, as rated, one sound per unit",
+    "envisounds": "EnviSounds environmental sounds, one sound per unit",
+    "song-describer": "Song Describer ~2-min music excerpts, one track per unit",
+    "paraspeechcaps": "ParaSpeechCaps Expresso + EARS utterances (dev + holdout), one utterance per unit",
+}
 CAPTION_SHARD = 5000  # caption rows per word2psy call
-CAPTION_TYPES = {"clotho": ("audio",), "avcaps": ("audio", "visual", "audio_visual")}
-_CAPTION_PREFIX = {"audio": "audiocap_", "visual": "viscap_", "audio_visual": "avcap_"}
+CAPTION_TYPES = {"clotho": ("audio",), "avcaps": ("audio", "visual", "audio_visual"),
+                 "song-describer": ("audio",), "paraspeechcaps": ("audio",), "coco": ("human",), "tvc": ("caption",)}
+#: caption type -> (source name, file prefix)
+_CAPTION_SOURCE = {"audio": ("audiocap", "audiocap_"), "visual": ("visualcap", "viscap_"),
+                   "audio_visual": ("audio_visualcap", "avcap_"), "human": ("humancap", "humancap_"),
+                   "caption": ("caption", "caption_")}
+#: Corpora whose shards may split one stimulus's captions (they were sharded every
+#: CAPTION_SHARD rows, and their extracted shards stay as they are). Elsewhere a shard holds whole stimuli, so (stimulus_id, chunk_idx) is unique per corpus.
+_SPLIT_SHARDS = ("clotho", "avcaps")
+
+
+def caption_shards(ids: list[str], size: int, whole: bool) -> list[tuple[int, int]]:
+    """Row ranges of at most ``size`` rows; ``whole`` never splits a run of one id (a longer run is its
+    own shard)."""
+    if not whole:
+        return [(k, min(k + size, len(ids))) for k in range(0, len(ids), size)]
+    starts = [k for k in range(len(ids)) if k == 0 or ids[k] != ids[k - 1]]
+    if len(starts) != len(set(ids)):
+        raise ValueError("captions of one stimulus are not contiguous")
+    out: list[tuple[int, int]] = []
+    for a, b in zip(starts, [*starts[1:], len(ids)]):
+        if out and b - out[-1][0] <= size:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
+
+
+# Stills staged by stage.py (coco, peterson): 425 px PNG named by stimulus id.
+STAGED_STILLS = {
+    "coco": "COCO images outside NSD (one pinned draw per root), central square at 425 px",
+    "peterson": "Peterson et al. 2018 similarity images (six sets of 120) at 425 px",
+}
+
+
+def _still_units(corpus: str) -> list[Unit]:
+    manifest = ROOTS.durable / corpus / "inputs" / "images.csv"
+    if not manifest.exists():
+        return []
+    paths: dict[str, list[str]] = {}
+    with open(manifest, newline="") as f:
+        for row in csv.DictReader(f):
+            paths.setdefault(row["unit"], []).append(row["path"])
+    return [Unit(id=u, out_dir=ROOTS.durable / corpus / "features" / u, inputs=p) for u, p in paths.items()]
 
 
 def _avcaps_frame_units() -> list[Unit]:
@@ -669,10 +717,18 @@ def build_sources() -> list[Source]:
             f"{what}; {GRID_HOP} s hop; diarize/transcribe run before the models that read their tables",
             lambda c=corpus: _staged_units(c),
         ))
-        for ctype in CAPTION_TYPES[corpus]:
+    for corpus, what in STAGED_STILLS.items():
+        S.append(Source(
+            corpus, "image", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]), what,
+            lambda c=corpus: _still_units(c),
+        ))
+    for corpus, ctypes in CAPTION_TYPES.items():
+        for ctype in ctypes:
+            source, prefix = _CAPTION_SOURCE[ctype]
             S.append(Source(
-                corpus, f"{ctype}cap", "word2psy", _CAPTION_PREFIX[ctype], L_MODELS,
-                f"{corpus} human {ctype.replace('_', '-')} captions, {CAPTION_SHARD} rows per shard, scored as text",
+                corpus, source, "word2psy", prefix, L_MODELS,
+                f"{corpus} human {'' if ctype in ('human', 'caption') else ctype.replace('_', '-') + ' '}captions, "
+                f"{CAPTION_SHARD} rows per shard, scored as text",
                 lambda c=corpus, t=ctype: _caption_units(c, t),
                 depends="inputs",
             ))
@@ -1030,13 +1086,14 @@ def cmd_inputs(args: argparse.Namespace) -> int:
         for ctype in ctypes:
             sub = df[df.caption_type == ctype][["stimulus_id", "caption"]]
             n_new = 0
-            for k in range(0, len(sub), CAPTION_SHARD):
-                p = out_dir / f"{ctype}-{k // CAPTION_SHARD:03d}.csv"
+            shards = caption_shards(sub.stimulus_id.tolist(), CAPTION_SHARD, whole=corpus not in _SPLIT_SHARDS)
+            for k, (a, b) in enumerate(shards):
+                p = out_dir / f"{ctype}-{k:03d}.csv"
                 if p.exists() and not args.force:
                     continue
-                _shard_to_csv(sub.iloc[k:k + CAPTION_SHARD], p)
+                _shard_to_csv(sub.iloc[a:b], p)
                 n_new += 1
-            print(f"{corpus} {ctype} captions: {len(sub)} rows in {-(-len(sub) // CAPTION_SHARD)} shards "
+            print(f"{corpus} {ctype} captions: {len(sub)} rows in {len(shards)} shards "
                   f"({n_new} written)")
     return 0
 

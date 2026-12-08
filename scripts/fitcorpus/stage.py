@@ -23,6 +23,11 @@ the unit's `stimulus_id` is the clip's, and the caption tables join on it.
     stage.py clotho           ...   (dev + eval clips; also writes captions.csv)
     stage.py avcaps           ...   (MP4 soundtracks; also writes captions.csv)
     stage.py avcaps --frames  ...   (V frames as PNG, viz2psy's own sampler; see below)
+    stage.py giordano | envisounds ...       (A metric sets, one sound per unit)
+    stage.py song-describer | paraspeechcaps ...   (captioned registers; also captions.csv)
+    stage.py coco --split draw-1 --draw-table D/coco.csv --coco-captions DIR ...   (stills + captions)
+    stage.py peterson         ...   (stills)
+    stage.py tvc --friends-fit-episodes FILE ...   (captions only)
     stage.py fma --per-item   ...   (into a root already staged per item, the 0.2.x name for per recording)
     stage.py librispeech --restage-from OLD_DURABLE --durable-root NEW --scratch-root NEW_SCRATCH
                                     (re-stage a packed root per recording; see below)
@@ -97,6 +102,15 @@ Held-out Clotho (`--split validation`, the AL gate): staged alone into a
 in development is dropped, as eval's is. Without `--split`, clotho stages the
 fit root's development + evaluation, never into a `HELDOUT` root.
 
+Read sets (coco, peterson, giordano, envisounds): corpora the registry gives no fit or
+register role are staged only into a `HELDOUT` root, one root per split.
+
+Stills (coco, peterson) are written as 425 px PNG, the V fit corpus's own grain (some V members
+depend on pixel count), named by stimulus id, ~1,000 per unit; `<durable>/<corpus>/inputs/images.csv`
+is the manifest the driver reads. A non-square image is cropped to its central square first. NSD
+chose each crop's position per image; a central crop is its choice on 83 % of its non-square images,
+and cubic resampling (OpenCV INTER_CUBIC) its pixels to within one grey level on average.
+
 Roots as in extract.py (flags win over env; nothing is guessed):
     --durable-root / $PSYTWILL_FITCORPUS_DURABLE
     --scratch-root / $PSYTWILL_FITCORPUS_SCRATCH
@@ -118,7 +132,7 @@ from pathlib import Path
 
 import numpy as np
 
-from psytwill.fitcorpus import ext_id
+from psytwill.fitcorpus import CORPORA, ext_id
 from psytwill.staging import (
     Segment,
     Unit,
@@ -135,7 +149,8 @@ GAP = 0.5
 # A packed unit carries the corpus's native rate; speech corpora are 16 kHz
 # (LibriSpeech, GigaSpeech), music 44.1 kHz, the twp recordings 24 kHz.
 RATES = {"librispeech": 16000, "gigaspeech": 16000, "fma": 44100,
-         "musopen": 44100, "twp-unpresented": 24000, "clotho": 44100, "avcaps": 44100}
+         "musopen": 44100, "twp-unpresented": 24000, "clotho": 44100, "avcaps": 44100,
+         "giordano": 44100, "envisounds": 44100, "song-describer": 44100, "paraspeechcaps": 48000}
 
 # Silence between packed files. 0.5 s keeps one empty frame between files,
 # which is enough when files are pooled at frame level. Corpora pooled per
@@ -151,7 +166,7 @@ LAYOUT_FILE = "layout.json"  # in <durable>/<corpus>/inputs/; absent = packed
 RECORDING_MAP = "recording_map.csv"  # in <durable>/<corpus>/inputs/ of a re-staged root
 #: Corpora whose group key is already the clip's native id: the unit id is the
 #: key itself, so the unit's stimulus_id is the clip's (captions join on it).
-CLIP_ID_CORPORA = ("clotho", "avcaps")
+CLIP_ID_CORPORA = ("clotho", "avcaps", "giordano", "envisounds", "song-describer", "paraspeechcaps")
 DECIDED = "rule C, one file per recording: psytwill-space 0.3.0 class 3b, DECIDED 2026-11-25"
 
 
@@ -286,11 +301,13 @@ def check_heldout_root(corpus: str, split: str | None, durable_root: Path) -> No
         held = (split or LIBRISPEECH_FIT_SPLIT) != LIBRISPEECH_FIT_SPLIT
     elif corpus == "clotho":
         held = split is not None
+    elif not {r.kind for r in CORPORA[corpus].roles} & {"fit", "register"}:
+        held = True  # a read set: no split of it ever enters the fit store
     else:
         return
     marked = (durable_root / HELDOUT_MARKER).is_file()
     if held and not marked:
-        sys.exit(f"ERROR: {corpus} {split} is held out; stage it into a separate durable root "
+        sys.exit(f"ERROR: {corpus} {split or '(every split)'} is held out; stage it into a separate durable root "
                  f"holding a {HELDOUT_MARKER} file, never the fit store ({durable_root})")
     if not held and marked:
         sys.exit(f"ERROR: {durable_root} is a held-out root ({HELDOUT_MARKER}); "
@@ -580,7 +597,130 @@ def adapt_avcaps(args) -> tuple[int, list[tuple[str, list]], object]:
     return RATES["avcaps"], plans, lambda seg, sr: ffmpeg_decode(Path(seg.extra["path"]), sr)
 
 
-ADAPTERS = {"librispeech": adapt_librispeech, "gigaspeech": adapt_gigaspeech, "fma": adapt_fma,
+def adapt_giordano(args) -> tuple[int, list[tuple[str, list]], object]:
+    """The 80 sounds as rated (``wav_orig``; the release's other copies are cut to 2 s)."""
+    wavs = sorted((args.scratch_root / "giordano" / "data" / "giordano_stimuli" / "wav_orig").glob("*.wav"))
+    if len(wavs) != 80:
+        sys.exit(f"ERROR: giordano: {len(wavs)} of 80 sounds under data/giordano_stimuli/wav_orig (fetch.py giordano)")
+    groups = []
+    for w in wavs:
+        stim, cat, kind, _ = w.stem.split("_")  # stimNNN_catCC_<ani|ina>_exempEE
+        groups.append((stim, [Segment(segment=stim, group=stim, duration=media_duration(w),
+                                      extra={"path": str(w), "file_name": w.name, "category": f"{cat}_{kind}"})]))
+    return RATES["giordano"], [("", groups)], lambda seg, sr: sf_decode(seg.extra["path"], sr)
+
+
+_ENVISOUNDS = re.compile(r"^(?P<category>.+)_(?P<n>\d\d)(?P<new>new)?_MONO$")
+
+
+def adapt_envisounds(args) -> tuple[int, list[tuple[str, list]], object]:
+    """53 categories x 10 sounds, ids ``<category>-<NN>`` as the ratings key them. The release's metadata
+    table still names the 42 recordings later replaced (files ``..._NNnew_MONO.wav``), so the files are
+    the list."""
+    groups, grid = [], {}
+    for w in sorted((args.scratch_root / "envisounds" / "audio_files").rglob("*.wav")):
+        m = _ENVISOUNDS.match(w.stem)
+        if m is None:
+            sys.exit(f"ERROR: envisounds: {w.name} is not <category>_<NN>[new]_MONO.wav")
+        grid.setdefault(m["category"], []).append(m["n"])
+        native = f"{slug(m['category'])}-{m['n']}"
+        groups.append((native, [Segment(segment=native, group=native, duration=media_duration(w),
+                                        extra={"path": str(w), "file_name": w.name, "category": m["category"],
+                                               "replaced": int(bool(m["new"]))})]))
+    want = [f"{k:02d}" for k in range(1, 11)]
+    bad = [c for c, n in grid.items() if sorted(n) != want]
+    if len(grid) != 53 or bad:
+        sys.exit(f"ERROR: envisounds: {len(grid)} categories (53 expected); not 01-10 in {bad[:3]}")
+    return RATES["envisounds"], [("", groups)], lambda seg, sr: sf_decode(seg.extra["path"], sr)
+
+
+def _song_describer_rows(args) -> list[dict]:
+    return _read_csv(args.scratch_root / "song-describer" / "song_describer.csv")
+
+
+def adapt_song_describer(args) -> tuple[int, list[tuple[str, list]], object]:
+    """One unit per track: the released ~2-min excerpt its captions describe."""
+    media = {}
+    for m in sorted((args.scratch_root / "song-describer" / "audio").rglob("*.mp3")):
+        media.setdefault(m.name.split(".")[0], []).append(m)
+    tracks = sorted({r["track_id"] for r in _song_describer_rows(args)}, key=int)
+    bad = [t for t in tracks if len(media.get(t, [])) != 1]
+    if bad:
+        sys.exit(f"ERROR: song-describer: {len(bad)} captioned tracks without exactly one audio file, e.g. {bad[:3]}")
+    paths = [media[t][0] for t in tracks]
+    groups = [(t, [Segment(segment=t, group=t, duration=d, extra={"path": str(m), "file_name": m.name})])
+              for t, m, d in zip(tracks, paths, probe_map(media_duration, paths))]
+    return RATES["song-describer"], [("", groups)], lambda seg, sr: ffmpeg_decode(Path(seg.extra["path"]), sr)
+
+
+PSC_SOURCES = ("expresso", "ears")
+PSC_SPLITS = ("dev", "holdout")
+_PSC_SEGMENT = re.compile(r"^(?P<rec>.+)_channel(?P<ch>[12])_segment_(?P<a>[\d.]+)_(?P<b>[\d.]+)\.wav$")
+
+
+def psc_native(source: str, split: str, rel: str) -> str:
+    return f"{source}-{split}-{hashlib.sha1(rel.encode('utf-8')).hexdigest()[:10]}"
+
+
+def _psc_rows(args):
+    """(native, split, row) per Expresso / EARS utterance of ParaSpeechCaps dev + holdout."""
+    import pandas as pd
+
+    for split in PSC_SPLITS:
+        table = args.scratch_root / "paraspeechcaps" / "data" / f"{split}-00000-of-00001.parquet"
+        if not table.exists():
+            sys.exit(f"ERROR: {table} missing — fetch.py paraspeechcaps first")
+        df = pd.read_parquet(table, columns=["source", "relative_audio_path", "text_description", "speakerid"])
+        for r in df[df.source.isin(PSC_SOURCES)].itertuples():
+            yield psc_native(r.source, split, r.relative_audio_path), split, r
+
+
+def psc_cut(source: str, rel: str) -> dict:
+    """Where an utterance sits in the distributed audio: file (relative to its source's root), and for
+    Expresso's VAD segments of the stereo conversations the channel and start / end in seconds."""
+    m = _PSC_SEGMENT.match(rel) if source == "expresso" and "/conversational_vad_segmented/" in rel else None
+    if m is None:
+        return {"file": rel}
+    return {"file": m["rec"].replace("/conversational_vad_segmented/", "/conversational/") + ".wav",
+            "channel": int(m["ch"]) - 1, "start": float(m["a"]), "end": float(m["b"])}
+
+
+def psc_decode(seg: Segment, sr: int) -> np.ndarray:
+    import soundfile as sf
+
+    if "start" not in seg.extra:
+        return sf_decode(seg.extra["path"], sr)
+    with sf.SoundFile(seg.extra["path"]) as f:
+        a, b = (int(round(seg.extra[k] * f.samplerate)) for k in ("start", "end"))
+        if b > f.frames + f.samplerate // 100 or f.channels != 2:
+            sys.exit(f"ERROR: {seg.extra['path']}: {f.frames / f.samplerate:.2f} s, {f.channels} channel(s); "
+                     f"cannot cut {seg.extra['start']}-{seg.extra['end']} s")
+        f.seek(a)
+        y = f.read(b - a, dtype="float32", always_2d=True)[:, seg.extra["channel"]]
+        rate = f.samplerate
+    buf = io.BytesIO()
+    sf.write(buf, y, rate, format="WAV", subtype="FLOAT")
+    return sf_decode(buf.getvalue(), sr)
+
+
+def adapt_paraspeechcaps(args) -> tuple[int, list[tuple[str, list]], object]:
+    root = args.scratch_root / "paraspeechcaps"
+    plans: dict[str, list] = {}
+    for native, split, r in _psc_rows(args):
+        cut = psc_cut(r.source, r.relative_audio_path)
+        path = root / r.source / cut.pop("file")
+        if not path.exists():
+            sys.exit(f"ERROR: {path} missing — re-run fetch.py paraspeechcaps")
+        dur = cut["end"] - cut["start"] if cut else media_duration(path)
+        plans.setdefault(f"{r.source}-{split}-", []).append((native, [Segment(
+            segment=native, group=native, duration=dur,
+            extra={"path": str(path), "split": f"{r.source}-{split}", "speaker": r.speakerid,
+                   "file_name": r.relative_audio_path, **cut})]))
+    return RATES["paraspeechcaps"], list(plans.items()), psc_decode
+
+
+ADAPTERS = {"giordano": adapt_giordano, "envisounds": adapt_envisounds, "song-describer": adapt_song_describer,
+            "paraspeechcaps": adapt_paraspeechcaps, "librispeech": adapt_librispeech, "gigaspeech": adapt_gigaspeech, "fma": adapt_fma,
             "musopen": adapt_musopen, "twp-unpresented": adapt_twp, "clotho": adapt_clotho,
             "avcaps": adapt_avcaps}
 
@@ -769,7 +909,174 @@ def caption_rows(corpus: str, args) -> list[dict]:
                     for k, text in enumerate(entry.get(field_name, [])):
                         rows.append({"stimulus_id": sid, "split": split, "caption_type": ctype,
                                      "caption_idx": k, "caption": text})
+    elif corpus == "song-describer":
+        seen: dict[str, int] = {}
+        for r in sorted(_song_describer_rows(args), key=lambda r: (int(r["track_id"]), int(r["caption_id"]))):
+            k = seen[r["track_id"]] = seen.get(r["track_id"], -1) + 1
+            rows.append({"stimulus_id": ext_id(corpus, r["track_id"]), "split": "all", "caption_type": "audio",
+                         "caption_idx": k, "caption": r["caption"].strip(), "caption_id": r["caption_id"],
+                         "is_valid_subset": r["is_valid_subset"]})
+    elif corpus == "paraspeechcaps":
+        for native, split, r in _psc_rows(args):
+            for k, text in enumerate(r.text_description):
+                rows.append({"stimulus_id": ext_id(corpus, native), "split": f"{r.source}-{split}",
+                             "caption_type": "audio", "caption_idx": k, "caption": text.strip()})
+    elif corpus == "coco":
+        captions: dict[int, list[str]] = {}
+        for split in ("train2017", "val2017"):
+            anns = json.loads((args.coco_captions / f"captions_{split}.json").read_text())["annotations"]
+            for a in sorted(anns, key=lambda a: a["id"]):
+                captions.setdefault(a["image_id"], []).append(a["caption"])
+        for r in coco_draw(args):
+            i = int(r["coco_id"])
+            if i not in captions:
+                sys.exit(f"ERROR: coco image {i} has no caption under {args.coco_captions}")
+            for k, text in enumerate(captions[i]):
+                rows.append({"stimulus_id": ext_id("coco", f"{i:012d}"), "split": args.split,
+                             "caption_type": "human", "caption_idx": k, "caption": text.strip()})
+    elif corpus == "tvc":
+        rows = tvc_rows(args)
     return rows
+
+
+# CNeuroMod's friends runs cover seasons 1-6; the episodes outside a fit corpus's own are brain
+# development data, so their captions stay out of the L fit.
+TVC_BRAIN_SEASONS = range(1, 7)
+_TVC_FRIENDS = re.compile(r"^friends_s(\d\d)e(\d\d)(?:-(\d\d))?$")
+
+
+def tvc_episode(vid_name: str) -> str:
+    """``friends_s09e23-24_seg02_clip_33`` -> ``friends_s09e23-24``; The Big Bang Theory's names carry
+    no show (``s04e04_seg02_clip_12`` -> ``bbt_s04e04``)."""
+    ep = vid_name.split("_seg")[0]
+    return ep if "_" in ep else f"bbt_{ep}"
+
+
+def tvc_held(episode: str, fit_episodes: set[str]) -> bool:
+    """True for a friends season 1-6 episode outside ``fit_episodes`` (``s01e02``); a double episode is
+    held unless both halves are fit episodes."""
+    m = _TVC_FRIENDS.match(episode)
+    if m is None:
+        if episode.startswith("friends"):
+            sys.exit(f"ERROR: tvc: cannot read the season and episode of {episode!r}")
+        return False
+    if int(m[1]) not in TVC_BRAIN_SEASONS:
+        return False
+    return any(f"s{m[1]}e{e}" not in fit_episodes for e in (m[2], m[3]) if e)
+
+
+def tvc_rows(args) -> list[dict]:
+    """TVC train captions keyed by episode: fits group their folds on ``stimulus_id``, and captions of one
+    episode must not sit on both sides of a fold."""
+    fit = set(args.friends_fit_episodes.read_text().split())
+    if not fit or not all(re.fullmatch(r"s\d\de\d\d", e) for e in fit):
+        sys.exit(f"ERROR: {args.friends_fit_episodes} must list episodes as s01e02, one per line")
+    rows, held = [], {}
+    with open(args.scratch_root / "tvc" / "data" / "tvc_train_release.jsonl", encoding="utf-8") as f:
+        for line in f:
+            j = json.loads(line)
+            ep = tvc_episode(j["vid_name"])
+            if tvc_held(ep, fit):
+                held[ep] = held.get(ep, 0) + len(j["descs"])
+                continue
+            for d in j["descs"]:
+                rows.append({"stimulus_id": ext_id("tvc", slug(ep)), "split": "train", "caption_type": "caption",
+                             "caption_idx": int(d["desc_id"]), "caption": d["desc"].strip(),
+                             "vid_name": j["vid_name"], "onset": j["ts"][0], "offset": j["ts"][1], "kind": d["type"]})
+    rows.sort(key=lambda r: (r["stimulus_id"], r["vid_name"], r["onset"], r["caption_idx"]))
+    print(f"tvc: {len(rows)} captions of {len({r['stimulus_id'] for r in rows})} episodes; {sum(held.values())} "
+          f"captions of {len(held)} friends episodes held out (seasons 1-6, not fit episodes)")
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Stills
+# ---------------------------------------------------------------------------
+
+STILL_PX = 425  # NSD's image size: the V fit grain
+STILL_UNIT = 1000
+IMAGE_CORPORA = ("coco", "peterson")
+TEXT_CORPORA = ("tvc",)
+COCO_DRAWS = ("draw-1", "draw-2")
+PETERSON_SETS = ("animals", "automobiles", "fruits", "furniture", "various", "vegetables")
+
+
+def square_still(img: np.ndarray, px: int = STILL_PX) -> np.ndarray:
+    """The central square of an RGB image, at ``px`` x ``px`` (cubic, no antialiasing filter)."""
+    import cv2
+
+    h, w = img.shape[:2]
+    side = min(h, w)
+    top, left = (h - side) // 2, (w - side) // 2
+    img = img[top:top + side, left:left + side]
+    return img if side == px else cv2.resize(img, (px, px), interpolation=cv2.INTER_CUBIC)
+
+
+def coco_draw(args) -> list[dict]:
+    rows = [r for r in _read_csv(args.draw_table) if r["draw"] == args.split]
+    if not rows:
+        sys.exit(f"ERROR: {args.draw_table} pins no {args.split}")
+    return rows
+
+
+def still_rows(corpus: str, args) -> list[dict]:
+    """(stimulus_id, source file, split, expected size or None) per still, in unit order."""
+    if corpus == "coco":
+        return [{"stimulus_id": ext_id("coco", f"{int(r['coco_id']):012d}"), "split": args.split,
+                 "source": str(args.scratch_root / "coco" / r["coco_split"] / f"{int(r['coco_id']):012d}.jpg"),
+                 "wh": (int(r["width"]), int(r["height"]))} for r in coco_draw(args)]
+    import zipfile
+
+    root, rows = args.scratch_root / "peterson" / "images", []
+    for name in PETERSON_SETS:
+        with zipfile.ZipFile(root / f"{name}.zip") as z:  # the set is the zip: file names do not carry it
+            members = sorted(m for m in z.namelist() if not m.endswith("/") and not m.startswith("__MACOSX/"))
+        if len(members) != 120:
+            sys.exit(f"ERROR: peterson {name}.zip lists {len(members)} images, expected 120")
+        rows += [{"stimulus_id": ext_id("peterson", f"{name}-{slug(Path(m).stem)}"), "split": name,
+                  "source": str(root / m), "wh": None} for m in members]
+    return rows
+
+
+def _write_still(row: dict, dest: Path, force: bool) -> None:
+    from PIL import Image
+
+    if dest.exists() and not force:
+        return
+    with Image.open(row["source"]) as im:
+        if row["wh"] and im.size != row["wh"]:
+            sys.exit(f"ERROR: {row['source']} is {im.size}, the draw table says {row['wh']}")
+        img = np.asarray(im.convert("RGB"))
+    tmp = dest.with_name(dest.name + ".part")
+    Image.fromarray(square_still(img)).save(tmp, format="PNG")
+    os.replace(tmp, dest)
+
+
+def stage_stills(corpus: str, args) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    rows = still_rows(corpus, args)
+    ids = [r["stimulus_id"] for r in rows]
+    if len(set(ids)) != len(ids):
+        sys.exit(f"ERROR: {corpus}: two stills share an id")
+    missing = [r["source"] for r in rows if not Path(r["source"]).is_file()]
+    if missing:
+        sys.exit(f"ERROR: {corpus}: {len(missing)} of {len(rows)} images missing, e.g. {missing[0]} (fetch.py {corpus})")
+    print(f"{corpus}: {len(rows)} stills in {-(-len(rows) // STILL_UNIT)} units at {STILL_PX} px")
+    if args.dry_run:
+        return
+    out = args.scratch_root / corpus / f"stills{STILL_PX}"
+    out.mkdir(parents=True, exist_ok=True)
+    dests = [out / f"{i}.png" for i in ids]
+    with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as ex:
+        list(ex.map(lambda rd: _write_still(rd[0], rd[1], args.force), zip(rows, dests)))
+    inputs = args.durable_root / corpus / "inputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    _write_csv(inputs / "images.csv",
+               [{"unit": f"u{k // STILL_UNIT:03d}", "stimulus_id": r["stimulus_id"], "split": r["split"],
+                 "path": str(d), "source": r["source"]} for k, (r, d) in enumerate(zip(rows, dests))],
+               ["unit", "stimulus_id", "split", "path", "source"])
+    print(f"wrote {inputs / 'images.csv'} ({len(rows)} stills)")
 
 
 def write_captions(corpus: str, args) -> None:
@@ -1049,14 +1356,20 @@ def write_manifest(corpus: str, rows: list[dict], args) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("corpus", choices=sorted([*ADAPTERS, "narratives"]))
+    ap.add_argument("corpus", choices=sorted([*ADAPTERS, "narratives", *IMAGE_CORPORA, *TEXT_CORPORA]))
     ap.add_argument("--durable-root", default=os.environ.get("PSYTWILL_FITCORPUS_DURABLE"))
     ap.add_argument("--scratch-root", default=os.environ.get("PSYTWILL_FITCORPUS_SCRATCH"))
     ap.add_argument("--twp-root", default=None, help="<bids>/stimuli (twp-unpresented only)")
-    ap.add_argument("--split", choices=[*LIBRISPEECH_SPLITS, *CLOTHO_HELDOUT_SPLITS], default=None,
+    ap.add_argument("--split", choices=[*LIBRISPEECH_SPLITS, *CLOTHO_HELDOUT_SPLITS, *COCO_DRAWS], default=None,
                     help=f"librispeech: the subset (default {LIBRISPEECH_FIT_SPLIT}); clotho: one held-out "
                          f"split (default {' + '.join(CLOTHO_SPLITS)}). A held-out split needs a durable "
                          f"root holding a {HELDOUT_MARKER} file")
+    ap.add_argument("--draw-table", type=Path, default=None, help="coco: the pinned draws (draw.py coco)")
+    ap.add_argument("--coco-captions", type=Path, default=None,
+                    help="coco: directory of captions_{train,val}2017.json (fetch.py coco-captions)")
+    ap.add_argument("--friends-fit-episodes", type=Path, default=None,
+                    help="tvc: the friends fit corpus's episodes (s01e02, one per line); captions of its other "
+                         "season 1-6 episodes are held out")
     ap.add_argument("--restage-from", default=None, metavar="OLD_DURABLE",
                     help="re-stage the packed staging of this corpus under OLD_DURABLE one unit per recording, "
                          "into --durable-root / --scratch-root (fresh roots); writes recording_map.csv")
@@ -1085,9 +1398,14 @@ def main() -> int:
     if args.twp_root:
         args.twp_root = Path(args.twp_root)
     if args.split is not None:
-        allowed = {"librispeech": LIBRISPEECH_SPLITS, "clotho": tuple(CLOTHO_HELDOUT_SPLITS)}.get(args.corpus, ())
+        allowed = {"librispeech": LIBRISPEECH_SPLITS, "clotho": tuple(CLOTHO_HELDOUT_SPLITS),
+                   "coco": COCO_DRAWS}.get(args.corpus, ())
         if args.split not in allowed:
             sys.exit(f"ERROR: --split {args.split} does not apply to {args.corpus}")
+    needs = {"coco": ("split", "draw_table", "coco_captions"), "tvc": ("friends_fit_episodes",)}
+    for name in needs.get(args.corpus, ()):
+        if getattr(args, name) is None:
+            sys.exit(f"ERROR: {args.corpus} needs --{name.replace('_', '-')}")
     if args.corpus == "librispeech" and args.split is None:
         args.split = LIBRISPEECH_FIT_SPLIT
     if not args.restage_from:  # restage checks both roots' markers agree, whatever the split
@@ -1098,17 +1416,20 @@ def main() -> int:
         stage_avcaps_frames(args)
         return 0
     if args.restage_from:
-        if args.corpus == "narratives":
-            sys.exit("ERROR: narratives is staged one story per unit already")
+        if args.corpus not in ADAPTERS:
+            sys.exit(f"ERROR: --restage-from re-stages a packed audio corpus; {args.corpus} never was one")
         args.restage_from = Path(args.restage_from)
         rows = restage(args.corpus, args)
         if rows:
             write_manifest(args.corpus, rows, args)
         return 0
-    if args.corpus in ("clotho", "avcaps"):
+    if args.corpus in ("clotho", "avcaps", "song-describer", "paraspeechcaps", "coco", "tvc"):
         write_captions(args.corpus, args)
-        if args.captions_only:
+        if args.captions_only or args.corpus in TEXT_CORPORA:
             return 0
+    if args.corpus in IMAGE_CORPORA:
+        stage_stills(args.corpus, args)
+        return 0
     rows = stage_narratives(args) if args.corpus == "narratives" else stage_recordings(args.corpus, args)
     if rows and not args.dry_run:
         write_manifest(args.corpus, rows, args)

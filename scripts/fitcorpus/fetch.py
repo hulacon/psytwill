@@ -25,6 +25,8 @@ Usage:
     fetch.py clotho [--clotho-splits development,evaluation] --scratch-root /path/...
     fetch.py avcaps --scratch-root /path/...
     fetch.py blender --media-root /path/to/fit-corpus-media
+    fetch.py song-describer | vidor | peterson | tvc --scratch-root /path/...
+    fetch.py semeval-2022 | semeval-2026 | paraspeechcaps --scratch-root /path/...
 
 After fetching, short-file corpora are packed into units by stage.py.
 """
@@ -34,16 +36,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import io
 import json
 import os
 import shutil
 import ssl
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from functools import partial
 from pathlib import Path
 
 MANIFEST = "MANIFEST.sha256"
@@ -55,6 +61,7 @@ TRANSFER_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSL
 COCO_ANNOTATIONS_URL = (
     "http://images.cocodataset.org/annotations/annotations_trainval2017.zip"
 )
+COCO_IMAGE_URL = "http://images.cocodataset.org/{split}/{name}"
 COCO_CAPTION_MEMBERS = (
     "annotations/captions_train2017.json",
     "annotations/captions_val2017.json",
@@ -100,6 +107,33 @@ BLENDER_FILMS = {
                         326_632_467, "file"),
 }
 BLENDER_VIDEO_SUFFIXES = (".mov", ".mkv", ".mp4")
+SONG_DESCRIBER_RECORD = 10072001  # Song Describer (Manco et al. 2023): 2-min MTG-Jamendo excerpts, CC BY-SA
+SONG_DESCRIBER_KEYS = ("song_describer.csv", "audio_licenses.txt", "audio.zip")
+SEMEVAL_2022_RECORD = 6507872  # SemEval-2022 Task 8; links + ratings only, articles come from the Internet Archive
+SEMEVAL_2022_KEYS = ("semeval-2022_task8_train-data_batch.csv", "final_eval_data.csv")
+# GitHub-hosted corpora, pinned to a commit: every file is checked against that commit's git blob id.
+GITHUB_CORPORA = {
+    "peterson": ("jcpeterson/peterson2018-image-similarity", "ac3ad35f1f3a4f25dd9e1a4393b2c3a3914eb128",
+                 ("images/", "ratings_data/", "README.md", "LICENSE.txt")),
+    "semeval-2026": ("narrative-similarity-task/narrative-similarity-dataset",
+                     "ef7375dd08172c804ffa6706aa94d003e59f5015", ("dev/", "test/", "README.md")),
+    "tvc": ("jayleicn/TVCaption", "6966f42a8bd9c1f2bc35261f33078462c660be9b",
+            ("data/tvc_train_release.jsonl", "data/tvc_val_release.jsonl")),
+}
+GITHUB_TREE = "https://api.github.com/repos/{repo}/git/trees/{commit}?recursive=1"
+GITHUB_RAW = "https://raw.githubusercontent.com/{repo}/{commit}/{path}"
+# Hugging Face datasets, pinned to a revision; LFS files are checked against their sha256.
+HF_TREE = "https://huggingface.co/api/datasets/{repo}/tree/{rev}?recursive=true"
+HF_FILE = "https://huggingface.co/datasets/{repo}/resolve/{rev}/{path}"
+VIDOR_REPO, VIDOR_REV = "shangxd/vidor", "ada7e5ceebdeccea3840c98a41e67bf74804b77e"
+PSC_REPO, PSC_REV = "ajd12342/paraspeechcaps", "4d46633bd60560e81057ad336c3d8fef635d08af"
+PSC_SPLITS = ("dev", "holdout")
+PSC_SOURCES = ("expresso", "ears")
+# ParaSpeechCaps ships captions, not audio. EARS is one zip per speaker, read by HTTP range (a
+# few utterances each); Expresso is one uncompressed tar, streamed once, keeping the cited files.
+EARS_URL = "https://github.com/facebookresearch/ears_dataset/releases/download/dataset/{speaker}.zip"
+EXPRESSO_URL = "https://dl.fbaipublicfiles.com/textless_nlp/expresso/data/expresso.tar"
+EXPRESSO_BYTES = 38_441_031_680  # Content-Length on 2026-12-07; a changed file is a loud error
 LIBRISPEECH_SUBSETS = (
     "dev-clean",
     "dev-other",
@@ -131,6 +165,14 @@ MANUAL = {
     ),
     "nsd": "Already local: read the NSD stimuli hdf5 in place; nothing to fetch.",
     "twp-unpresented": "Already local beside the mmmdata stimuli; nothing to fetch.",
+    "giordano": (
+        "Dryad doi:10.5061/dryad.0p2ngf258 (CC0), one 172 GB tar behind a Dryad API token; "
+        "stream it and keep data/giordano_{behaviour,stimuli,semantics}."
+    ),
+    "envisounds": (
+        "git clone github.com/mkachlicka/envisounds_dataset; the ratings licence is not granted "
+        "yet, so use is report-only and nothing is redistributed."
+    ),
     "things": (
         "CNeuroMod-THINGS release (images + CC0 betas); fetched by the "
         "validation leg, not as a fit corpus."
@@ -385,9 +427,19 @@ def md5(path: Path) -> str:
     return h.hexdigest()
 
 
+def git_blob_sha1(path: Path) -> str:
+    """The id git gives the file's contents (what a GitHub tree listing reports)."""
+    h = hashlib.sha1(b"blob %d\0" % path.stat().st_size)
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def download_zenodo(files: dict[str, tuple[str, str, int]], key: str, dest_dir: Path,
-                    attempts: int = 5) -> Path:
-    """Download one record file, retrying Zenodo's intermittent 5xx, and verify md5.
+                    attempts: int = 5, digest_of=md5) -> Path:
+    """Download one record file, retrying Zenodo's intermittent 5xx, and verify its digest
+    (``digest_of``: Zenodo publishes md5, Hugging Face sha256, GitHub the git blob id).
 
     A partial ``.part`` is resumed with an HTTP Range request (Zenodo throttles
     each connection, so multi-GB files can outlive a job); a server that
@@ -395,7 +447,8 @@ def download_zenodo(files: dict[str, tuple[str, str, int]], key: str, dest_dir: 
     """
     url, digest, size = files[key]
     dest = dest_dir / key
-    if dest.exists() and dest.stat().st_size == size and md5(dest) == digest:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size == size and digest_of(dest) == digest:
         print(f"present {dest}", flush=True)
         return dest
     tmp = dest.with_suffix(dest.suffix + ".part")
@@ -422,12 +475,12 @@ def download_zenodo(files: dict[str, tuple[str, str, int]], key: str, dest_dir: 
             print(f"  {key}: connection closed at {got / 1e9:.2f} GB, resuming", flush=True)
             time.sleep(min(60, 5 * 2 ** i))
             continue
-        if got == size and md5(tmp) == digest:
+        if got == size and digest_of(tmp) == digest:
             tmp.rename(dest)
             return dest
-        print(f"  {key}: size/md5 mismatch, restarting from zero", flush=True)
+        print(f"  {key}: size/digest mismatch, restarting from zero", flush=True)
         tmp.unlink()
-    raise SystemExit(f"{key}: failed after {attempts} attempts (Zenodo throttling or a changed record)")
+    raise SystemExit(f"{key}: failed after {attempts} attempts (throttling, or a file that no longer matches its published digest)")
 
 
 def _un7z(archive: Path, dest: Path) -> None:
@@ -537,6 +590,277 @@ def fetch_blender(media_root: Path) -> Path:
     return corpus_dir
 
 
+def _get_json(url: str):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}),
+                                timeout=TIMEOUT) as r:
+        return json.load(r)
+
+
+def github_files(repo: str, commit: str, want: tuple[str, ...]) -> dict[str, tuple[str, str, int]]:
+    """``{path: (url, git blob id, size)}`` for a commit's files under ``want`` (files, or ``dir/``)."""
+    tree = _get_json(GITHUB_TREE.format(repo=repo, commit=commit))
+    if tree.get("truncated"):
+        raise SystemExit(f"{repo}: GitHub truncated the tree listing; cannot vouch for a full file list")
+    out = {t["path"]: (GITHUB_RAW.format(repo=repo, commit=commit, path=urllib.parse.quote(t["path"])),
+                       t["sha"], int(t["size"]))
+           for t in tree["tree"] if t["type"] == "blob"
+           and any(t["path"].startswith(w) if w.endswith("/") else t["path"] == w for w in want)}
+    missing = [w for w in want if not any(p == w or (w.endswith("/") and p.startswith(w)) for p in out)]
+    if missing:
+        raise SystemExit(f"{repo}@{commit[:12]}: no such path(s) {missing}")
+    return out
+
+
+def hf_files(repo: str, rev: str) -> dict[str, tuple[str, str, int]]:
+    """``{path: (url, sha256, size)}`` for the LFS files of a pinned Hugging Face dataset revision."""
+    return {f["path"]: (HF_FILE.format(repo=repo, rev=rev, path=f["path"]), f["lfs"]["oid"], int(f["size"]))
+            for f in _get_json(HF_TREE.format(repo=repo, rev=rev)) if f.get("lfs")}
+
+
+def fetch_github_corpus(corpus: str, scratch_root: Path) -> Path:
+    """A GitHub-hosted corpus at its pinned commit; zips are unpacked beside themselves."""
+    repo, commit, want = GITHUB_CORPORA[corpus]
+    corpus_dir = scratch_root / corpus
+    if manifest_ok(corpus_dir):
+        print(f"{corpus} already present and verified at {corpus_dir}")
+        return corpus_dir
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    files = github_files(repo, commit, want)
+    kept = [download_zenodo(files, key, corpus_dir, digest_of=git_blob_sha1) for key in sorted(files)]
+    for z in (p for p in kept if p.suffix == ".zip"):
+        print(f"  {z.name}: {_unzip(z, z.parent)} files extracted")
+    write_manifest(corpus_dir, kept)
+    print(f"{corpus} ready under {corpus_dir} ({repo}@{commit[:12]})")
+    return corpus_dir
+
+
+def _fetch_zenodo_corpus(corpus: str, record: int, keys: tuple[str, ...], scratch_root: Path) -> Path:
+    corpus_dir = scratch_root / corpus
+    if manifest_ok(corpus_dir) and {rel for _, rel in _manifest_entries(corpus_dir)} >= set(keys):
+        print(f"{corpus} already present and verified at {corpus_dir}")
+        return corpus_dir
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    files = zenodo_files(record)
+    kept = [download_zenodo(files, key, corpus_dir, attempts=20) for key in keys]
+    for z in (p for p in kept if p.suffix == ".zip"):
+        print(f"  {z.name}: {_unzip(z, corpus_dir / z.stem)} files extracted")
+    write_manifest(corpus_dir, kept)
+    print(f"{corpus} ready under {corpus_dir}")
+    return corpus_dir
+
+
+def fetch_song_describer(scratch_root: Path) -> Path:
+    """Song Describer captions + audio excerpts (unpacked to ``song-describer/audio/``)."""
+    return _fetch_zenodo_corpus("song-describer", SONG_DESCRIBER_RECORD, SONG_DESCRIBER_KEYS, scratch_root)
+
+
+def fetch_semeval_2022(scratch_root: Path) -> Path:
+    """SemEval-2022 Task 8 pair tables (ratings + links; the article text is not in the record)."""
+    return _fetch_zenodo_corpus("semeval-2022", SEMEVAL_2022_RECORD, SEMEVAL_2022_KEYS, scratch_root)
+
+
+def fetch_vidor(scratch_root: Path) -> Path:
+    """VidOR annotations and videos, train + validation (~29 GB), unpacked under ``vidor/``."""
+    corpus_dir = scratch_root / "vidor"
+    files = {k: v for k, v in hf_files(VIDOR_REPO, VIDOR_REV).items()
+             if k.endswith(".zip") and k.startswith(("training-", "validation-"))}
+    if not files:
+        raise SystemExit(f"{VIDOR_REPO}@{VIDOR_REV[:12]} lists no training / validation zips")
+    if manifest_ok(corpus_dir) and {rel for _, rel in _manifest_entries(corpus_dir)} >= set(files):
+        print(f"vidor already present and verified at {corpus_dir}")
+        return corpus_dir
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    kept = []
+    for key in sorted(files):
+        archive = download_zenodo(files, key, corpus_dir, attempts=20, digest_of=sha256)
+        kept.append(archive)
+        kind = "annotation" if "annotation" in key else "video"
+        print(f"  {key}: {_unzip(archive, corpus_dir / kind)} files extracted", flush=True)
+    write_manifest(corpus_dir, kept)
+    print(f"vidor ready under {corpus_dir}")
+    return corpus_dir
+
+
+def fetch_coco(scratch_root: Path, draw_table: Path) -> Path:
+    """The pinned draws' images, ``coco/<split>2017/<id>.jpg`` (every draw in the table). COCO publishes
+    no per-image digest: each file is checked against its Content-Length here, its size at staging."""
+    import csv
+    from concurrent.futures import ThreadPoolExecutor
+
+    corpus_dir = scratch_root / "coco"
+    with draw_table.open(newline="") as f:
+        want = [(r["coco_split"], f"{int(r['coco_id']):012d}.jpg") for r in csv.DictReader(f)]
+    files = [corpus_dir / split / name for split, name in want]
+    if manifest_ok(corpus_dir) and all(p.is_file() for p in files):
+        print(f"coco already present and verified at {corpus_dir}")
+        return corpus_dir
+    for split in {s for s, _ in want}:
+        (corpus_dir / split).mkdir(parents=True, exist_ok=True)
+
+    def one(item: tuple[str, str]) -> None:
+        dest = corpus_dir / item[0] / item[1]
+        for i in range(1, 6):
+            if dest.exists():
+                return
+            try:
+                with urllib.request.urlopen(COCO_IMAGE_URL.format(split=item[0], name=item[1]), timeout=TIMEOUT) as r:
+                    data, size = r.read(), int(r.headers["Content-Length"])
+                if len(data) == size:
+                    tmp = dest.with_name(dest.name + ".part")
+                    tmp.write_bytes(data)
+                    tmp.replace(dest)
+                    return
+            except TRANSFER_ERRORS as exc:
+                print(f"  {item[1]}: {exc!r}", flush=True)
+            time.sleep(2 ** i)
+        raise SystemExit(f"coco {item[1]}: failed after 5 attempts; rerun (kept files are skipped)")
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(one, want))
+    write_manifest(corpus_dir, files)
+    print(f"coco ready: {len(files)} images under {corpus_dir}")
+    return corpus_dir
+
+
+class RangeFile(io.RawIOBase):
+    """A remote file read by HTTP range, so ``zipfile`` can pull single members."""
+
+    def __init__(self, url: str, attempts: int = 5) -> None:
+        self.url, self.attempts, self.pos = url, attempts, 0
+        _, self.size = self._get(0, 0)
+
+    def _get(self, a: int, b: int) -> tuple[bytes, int]:
+        for i in range(1, self.attempts + 1):
+            try:
+                req = urllib.request.Request(self.url, headers={"Range": f"bytes={a}-{b}"})
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                    if r.status != 206:
+                        raise SystemExit(f"{self.url}: the server ignored a Range request (HTTP {r.status})")
+                    data, total = r.read(), int(r.headers["Content-Range"].rsplit("/", 1)[1])
+                if len(data) == b - a + 1:
+                    return data, total
+            except TRANSFER_ERRORS as exc:
+                print(f"  {self.url}: {exc!r}", flush=True)
+            time.sleep(min(60, 2 ** i))
+        raise SystemExit(f"{self.url}: bytes {a}-{b} failed after {self.attempts} attempts")
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        self.pos = {io.SEEK_SET: 0, io.SEEK_CUR: self.pos, io.SEEK_END: self.size}[whence] + offset
+        return self.pos
+
+    def readinto(self, buf) -> int:
+        n = min(len(buf), self.size - self.pos)
+        if n <= 0:
+            return 0
+        buf[:n] = self._get(self.pos, self.pos + n - 1)[0]
+        self.pos += n
+        return n
+
+
+def psc_media(source: str, rel: str) -> str:
+    """The distributed file a ParaSpeechCaps ``relative_audio_path`` is cut from, relative to
+    its source's root. Expresso's VAD-segmented conversations name a segment of a stereo
+    recording (``.../conversational_vad_segmented/<pair>/<style>/<rec>_channel<C>_segment_<a>_<b>.wav``);
+    every other path is a shipped file."""
+    if source == "expresso" and "/conversational_vad_segmented/" in rel:
+        stem = rel.rsplit("_channel", 1)[0]
+        return stem.replace("/conversational_vad_segmented/", "/conversational/") + ".wav"
+    return rel
+
+
+def _safe_dest(root: Path, rel: str) -> Path:
+    out = root / rel
+    if not out.resolve().is_relative_to(root.resolve()):
+        raise SystemExit(f"path {rel!r} would land outside {root}")
+    return out
+
+
+def _fetch_ears(dest: Path, wanted: set[str]) -> None:
+    by_speaker: dict[str, list[str]] = {}
+    for rel in sorted(wanted):
+        if not _safe_dest(dest, rel).exists():
+            by_speaker.setdefault(rel.split("/")[0], []).append(rel)
+    for speaker, rels in by_speaker.items():
+        remote = io.BufferedReader(RangeFile(EARS_URL.format(speaker=speaker)), buffer_size=1 << 20)
+        with zipfile.ZipFile(remote) as z:
+            names = set(z.namelist())
+            missing = [r for r in rels if r not in names]
+            if missing:
+                raise SystemExit(f"ears {speaker}.zip has no {missing[:3]} ({len(missing)} missing)")
+            _unzip_members(z, dest, rels)
+        print(f"  ears {speaker}: {len(rels)} files", flush=True)
+
+
+def _unzip_members(z: zipfile.ZipFile, dest: Path, members: list[str]) -> None:
+    for m in members:  # zipfile checks each member's CRC as it is read to the end
+        out = _safe_dest(dest, m)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".part")
+        with z.open(m) as src, tmp.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        tmp.replace(out)
+
+
+def _fetch_expresso(dest: Path, wanted: set[str]) -> None:
+    """Stream the tar once and keep the wanted members (``expresso/<rel>`` in the archive)."""
+    todo = {rel for rel in wanted if not _safe_dest(dest, rel).exists()}
+    if not todo:
+        return
+    with urllib.request.urlopen(EXPRESSO_URL, timeout=TIMEOUT) as r:
+        size = int(r.headers["Content-Length"])
+        if size != EXPRESSO_BYTES:
+            raise SystemExit(f"{EXPRESSO_URL} is {size:,} bytes, expected {EXPRESSO_BYTES:,}: the file changed")
+        with tarfile.open(fileobj=r, mode="r|") as t:
+            for m in t:
+                rel = m.name.removeprefix("./").removeprefix("expresso/")
+                if not m.isfile() or rel not in todo:
+                    continue
+                out = _safe_dest(dest, rel)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out.with_name(out.name + ".part")
+                with t.extractfile(m) as src, tmp.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                if tmp.stat().st_size != m.size:
+                    raise SystemExit(f"expresso: {rel} truncated; rerun (files already kept are skipped)")
+                tmp.replace(out)
+                todo.discard(rel)
+                if not todo:
+                    break
+    if todo:
+        raise SystemExit(f"expresso.tar has no {sorted(todo)[:3]} ({len(todo)} cited files missing)")
+
+
+def fetch_paraspeechcaps(scratch_root: Path) -> Path:
+    """ParaSpeechCaps dev + holdout captions, and the Expresso / EARS recordings they cite
+    (``paraspeechcaps/{expresso,ears}/``)."""
+    import pandas as pd
+
+    corpus_dir = scratch_root / "paraspeechcaps"
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    files = hf_files(PSC_REPO, PSC_REV)
+    tables = [download_zenodo(files, f"data/{s}-00000-of-00001.parquet", corpus_dir, digest_of=sha256)
+              for s in PSC_SPLITS]
+    rows = pd.concat([pd.read_parquet(t, columns=["source", "relative_audio_path"]) for t in tables])
+    wanted = {s: {psc_media(s, rel) for rel in rows.relative_audio_path[rows.source == s]} for s in PSC_SOURCES}
+    media = [corpus_dir / s / rel for s in PSC_SOURCES for rel in sorted(wanted[s])]
+    if manifest_ok(corpus_dir) and all(p.is_file() for p in media):
+        print(f"paraspeechcaps already present and verified at {corpus_dir}")
+        return corpus_dir
+    _fetch_ears(corpus_dir / "ears", wanted["ears"])
+    _fetch_expresso(corpus_dir / "expresso", wanted["expresso"])
+    write_manifest(corpus_dir, [*tables, *media])
+    print(f"paraspeechcaps ready under {corpus_dir}: " + ", ".join(f"{s} {len(w)} files" for s, w in wanted.items()))
+    return corpus_dir
+
+
 def resolve_root(flag: str | None, env: str, kind: str) -> Path:
     value = flag or os.environ.get(env)
     if not value:
@@ -562,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
         "--clotho-splits", default=",".join(CLOTHO_DEFAULT_SPLITS),
         help=f"comma-separated clotho splits (default: {','.join(CLOTHO_DEFAULT_SPLITS)})",
     )
+    parser.add_argument("--draw-table", type=Path, default=None, help="coco: the pinned draws (draw.py coco)")
     args = parser.parse_args(argv)
 
     # Import late so --list/--help work without the package installed.
@@ -570,7 +895,10 @@ def main(argv: list[str] | None = None) -> int:
 
     scripted = {"librispeech": None, "fma": fetch_fma, "musopen": fetch_musopen,
                 "gigaspeech": fetch_gigaspeech, "narratives": fetch_narratives,
-                "clotho": None, "avcaps": fetch_avcaps, "blender": None}
+                "clotho": None, "avcaps": fetch_avcaps, "blender": None,
+                "song-describer": fetch_song_describer, "semeval-2022": fetch_semeval_2022,
+                "coco": None, "vidor": fetch_vidor, "paraspeechcaps": fetch_paraspeechcaps,
+                **{c: partial(fetch_github_corpus, c) for c in GITHUB_CORPORA}}
     if args.list or not args.corpus:
         for key, spec in sorted(CORPORA.items()):
             mode = "scripted" if key in scripted else "manual"
@@ -589,6 +917,11 @@ def main(argv: list[str] | None = None) -> int:
         fetch_librispeech(resolve_root(
             args.scratch_root, "PSYTWILL_FITCORPUS_SCRATCH", "scratch"),
             args.subset)
+        return 0
+    if args.corpus == "coco":
+        if args.draw_table is None:
+            raise SystemExit("coco fetches a pinned draw: pass --draw-table (draw.py coco writes it)")
+        fetch_coco(resolve_root(args.scratch_root, "PSYTWILL_FITCORPUS_SCRATCH", "scratch"), args.draw_table)
         return 0
     if args.corpus == "blender":
         fetch_blender(resolve_root(
