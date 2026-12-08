@@ -1245,6 +1245,21 @@ class TestTvc:
             stage.tvc_held("friends_special", {"s01e02"})
 
 
+class TestVidorMedia:
+    def test_the_media_directory_holds_exactly_the_draw(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        for k in (1, 2):
+            (src / f"{k}.mp4").write_bytes(b"v" * k)
+        _write_csv(tmp_path / "draw.csv", [{"video_id": k, "path": str(src / f"{k}.mp4")} for k in (1, 2)])
+        args = _args(tmp_path, draw_table=tmp_path / "draw.csv", media_root=tmp_path / "media")
+        stage.copy_vidor_media(args)
+        assert sorted(p.name for p in (tmp_path / "media" / "vidor").iterdir()) == ["1.mp4", "2.mp4"]
+        (tmp_path / "media" / "vidor" / "3.mp4").touch()
+        with pytest.raises(SystemExit, match="outside the draw"):
+            stage.copy_vidor_media(args)
+
+
 class TestStills:
     def test_the_central_square_at_nsd_size(self):
         pytest.importorskip("cv2")

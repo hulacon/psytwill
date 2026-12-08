@@ -72,3 +72,42 @@ def test_a_draw_off_the_fit_distribution_is_not_written(coco, tmp_path):
     with pytest.raises(SystemExit, match="misses the tolerance"):
         draw.main([*coco, "--tolerance", "-1"])
     assert not (tmp_path / "out").exists()
+
+
+def _table(path, rows):
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+@pytest.fixture
+def match(tmp_path):
+    rng = np.random.default_rng(1)
+    speech = lambda: 0.0 if rng.random() < .4 else rng.random()
+    _table(tmp_path / "pool.csv", [{"video_id": i, "duration": 10 + 100 * rng.random(), "speech_share": speech(),
+                                    "volume": "" if i == 0 else -20} for i in range(4000)])
+    _table(tmp_path / "ref.csv", [{"video_id": -i, "duration": rng.normal(50, 12), "speech_share": speech(),
+                                   "volume": -20} for i in range(1500)])
+    return ["match", "--pool", str(tmp_path / "pool.csv"), "--reference", str(tmp_path / "ref.csv"), "--on",
+            "duration:5", "--on", "speech_share:5", "--range", "duration:22:90", "--range", "volume:-60:0",
+            "--n", "400", "--out", str(tmp_path / "draw.csv")]
+
+
+def test_a_matched_draw_follows_the_reference_and_is_pinned(match, tmp_path):
+    assert draw.main(match) == 0
+    rows = list(csv.DictReader(open(tmp_path / "draw.csv")))
+    d = np.array([float(r["duration"]) for r in rows])
+    assert len({r["video_id"] for r in rows}) == 400 and "0" not in {r["video_id"] for r in rows}  # blank volume
+    assert d.min() >= 22 and d.max() <= 90 and abs(np.median(d) - 50) < 3
+    assert abs(np.mean([float(r["speech_share"]) == 0 for r in rows]) - .4) < .05
+    rec = json.loads((tmp_path / "draw.csv.json").read_text())
+    assert rec["max_abs_bin_diff"] <= .02 and len(rec["inputs"]) == 2
+    with pytest.raises(SystemExit, match="never overwritten"):
+        draw.main(match)
+
+
+def test_a_draw_the_pool_cannot_match_is_refused(match, tmp_path):
+    with pytest.raises(SystemExit, match="misses the tolerance"):
+        draw.main([*match[:match.index("--n")], "--n", "2300", "--out", str(tmp_path / "x.csv")])
+    assert not (tmp_path / "x.csv").exists()
