@@ -5,7 +5,19 @@ commit per version.
 
 ## Unreleased
 
+## 0.92.0 — 2026-12-08
+
 ### Added
+- **Candidates** (battery 0.8, rule 6.11). `battery.CANDIDATES` pins models proposed for a block and not yet
+  admitted: `moten`, `vjepa2` and `pose` (D), `oasis` (V), from viz2psy 0.25.0. Their sidecars pass
+  `battery --check`; they are in no block, no group table and no pass cell's `"*"`, and `space fit --members`
+  refuses them. `extract.py run --model <candidate>` scores one on the units a pass cell pins, `plan` shows each
+  screen cell's progress and the unit positions left, and `aggregate --model <candidate>` writes its own table
+  under `<corpus>/groups/candidates/`.
+- `pose` is fitted as three members by where its columns are defined (`pose_people`, `pose_person`, `pose_pair`),
+  with gates `person_facing` and `pair_facing`.
+- Rule 6.7 covers a block with no relation: the candidate names an external register, and its gain is read over
+  every block of its modality.
 - **SemEval-2022 Task 8, the L metric development set.** The record holds links and ratings only.
   `fetch.py semeval-2022 --articles` gets each English article's page from the Internet Archive (the capture nearest
   New Year 2020; one request at a time, resumable, never the live site). `article_text.py` turns the pages into text

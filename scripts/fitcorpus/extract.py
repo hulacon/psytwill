@@ -58,6 +58,15 @@ with no ``backbone`` block, is carried as before). Adding a head later is a
 CPU job: ``run --corpus C --model <head>`` over units whose backbone exists.
 Backbones are extraction caches, never aggregated into group tables.
 
+Candidates (battery ``CANDIDATES``; rule 6.11) are screened on a pinned subset
+before they are extracted on a block's rows. `run` scores one only when
+``--model`` names it and, under a pass manifest, only on the units of a cell
+that names it (``"*"`` never does). `plan` lists each screen cell's progress and
+the ``--unit-index`` positions still to run; `aggregate --model <candidate>`
+writes its own table under ``<corpus>/groups/candidates/``:
+
+    extract.py run --corpus friends --source frames --model moten --unit-index 3
+
 Producers run first; a consumer's manifest row names its unit's stored
 diarize turns / transcribe words (aud2psy >= 0.24.0). `--unit-slice A:B`
 takes units [A, B) of a corpus, for array tasks over items:
@@ -96,9 +105,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from psytwill.battery import BACKBONES, BATTERY, check_sidecar
+from psytwill.battery import BACKBONES, BATTERY, CANDIDATES, check_sidecar, pinned_model
 from psytwill.fitcorpus import CORPORA, EXT_PREFIX, ext_id
-from psytwill.passmanifest import PassManifest, load_pass
+from psytwill.passmanifest import PassCell, PassManifest, load_pass
 from psytwill.staging import ONE_RECORDING_LAYOUTS
 
 PY = sys.executable
@@ -116,7 +125,12 @@ NSD_TOTAL = 73000
 # 2026-09-07). caption / transcribe are producers; diarize is a schema.
 # Text-kind viz2psy models (caption, caption_vlm) are producers, never V
 # members: excluded by kind, so a new captioner cannot leak into stills.
-V_MODELS = [m.model for m in BATTERY.values() if m.extractor == "viz2psy" and m.kind != "text"]
+# Candidates (battery CANDIDATES) follow the members in every viz2psy source, so
+# their stems are known; `_wanted` runs one only when `--model` names it.
+V_MODELS = [m.model for m in [*BATTERY.values(), *CANDIDATES.values()] if m.extractor == "viz2psy" and m.kind != "text"]
+# Models of the motion block (D), scored on film corpora only: never stills or short clips.
+D_MODELS = ("motion", "moten", "vjepa2", "pose")
+STILL_MODELS = [m for m in V_MODELS if m not in D_MODELS]
 A_MODELS = [m.model for m in BATTERY.values() if m.extractor == "aud2psy"]
 
 
@@ -125,7 +139,8 @@ def with_backbones(models: list[str]) -> list[str]:
     (the backbone's cell must be done before a head can read its table)."""
     out: list[str] = []
     for m in models:
-        bb = BATTERY[m].backbone if m in BATTERY else None
+        pin = pinned_model(m)
+        bb = pin.backbone if pin else None
         if bb and bb not in out:
             out.append(bb)
         out.append(m)
@@ -134,7 +149,8 @@ def with_backbones(models: list[str]) -> list[str]:
 
 def backbone_of(src: "Source", model: str) -> str | None:
     """The backbone ``model`` is applied from in ``src``, or None (scored itself)."""
-    bb = BATTERY[model].backbone if model in BATTERY else None
+    pin = pinned_model(model)
+    bb = pin.backbone if pin else None
     return bb if bb and bb in src.models else None
 L_MODELS = [m.model for m in BATTERY.values() if m.extractor == "word2psy"]
 
@@ -665,7 +681,7 @@ def _caption_units(corpus: str, ctype: str, by_sentence: bool = False) -> list[U
 def build_sources() -> list[Source]:
     S: list[Source] = []
     S.append(Source(
-        "nsd", "image", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
+        "nsd", "image", "viz2psy", "", with_backbones(STILL_MODELS),
         f"73,000 NSD images read from the hdf5 brick in {NSD_TOTAL // NSD_UNIT} shards of {NSD_UNIT:,}; "
         "BLIP captioning skipped (COCO human captions are the L input)",
         _nsd_units,
@@ -743,7 +759,7 @@ def build_sources() -> list[Source]:
         ))
     for corpus, what in STAGED_STILLS.items():
         S.append(Source(
-            corpus, "image", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]), what,
+            corpus, "image", "viz2psy", "", with_backbones(STILL_MODELS), what,
             lambda c=corpus: _still_units(c),
         ))
     for corpus, ctypes in CAPTION_TYPES.items():
@@ -764,21 +780,21 @@ def build_sources() -> list[Source]:
             depends="inputs",
         ))
     S.append(Source(
-        "avcaps", "frames", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
+        "avcaps", "frames", "viz2psy", "", with_backbones(STILL_MODELS),
         f"AVCaps frames every {GRID_HOP} s via viz2psy's video sampler, staged as PNG and scored "
         "as images ~1,000 per call (motion is video-only and belongs to D, not V); "
         "0.1.0 / l-hub, unframed: superseded by avcaps/video",
         _avcaps_frame_units,
     ))
     S.append(Source(
-        "avcaps", "video", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
+        "avcaps", "video", "viz2psy", "", with_backbones(STILL_MODELS),
         f"AVCaps clips through viz2psy's video path, framing table applied, frames every "
         f"{GRID_HOP} s, {AVCAPS_VIDEO_UNIT} clips per call (viz2psy >= 0.20.0 video sets; "
         "motion left out as for the stills)",
         _avcaps_video_units,
     ))
     S.append(Source(
-        "vidor", "video", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
+        "vidor", "video", "viz2psy", "", with_backbones(STILL_MODELS),
         f"the pinned VidOR draw, as avcaps/video: framing table applied, frames every {GRID_HOP} s, "
         f"{AVCAPS_VIDEO_UNIT} clips per call",
         _vidor_video_units,
@@ -988,6 +1004,8 @@ def _unit_at(units: list[Unit], index: int | None) -> list[Unit]:
 def _wanted(model: str, args: argparse.Namespace) -> bool:
     if args.model:
         return model == args.model
+    if model in CANDIDATES:
+        return False
     if model in (args.skip_model or ()):
         return False
     return model not in ATTACHED or bool(getattr(args, "with_attached", False))
@@ -1049,6 +1067,29 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cell_units(src: Source, cell: PassCell) -> tuple[list[Unit], list[str]]:
+    """``src``'s units in one pass cell, and the pinned ids the source does not have."""
+    units, ids = src.units(), cell.unit_ids()
+    if ids is None:
+        return units, []
+    return [u for u in units if u.id in ids], sorted(ids - {u.id for u in units})
+
+
+def _screen_state(cell: PassCell) -> str:
+    """Progress of a screen or top-up cell over its own units, with their positions
+    in the source's unit list (what an array submission takes)."""
+    src = next(s for s in build_sources() if s.key == cell.key)
+    units, unknown = _cell_units(src, cell)
+    if unknown:
+        return f"UNKNOWN UNIT(S) {', '.join(unknown[:3])}" + (f" +{len(unknown) - 3}" if len(unknown) > 3 else "")
+    models = [m for m in src.models if cell.covers(m)]
+    left = {u.id for u in units for m in models if not is_done(stem_for(src, u, m), src, u)}
+    if not left:
+        return f"ok, {len(units)} units done"
+    index = ",".join(str(i) for i, u in enumerate(src.units()) if u.id in left)
+    return f"ok, {len(units) - len(left)}/{len(units)} units done; todo --unit-index {index}"
+
+
 def _plan_pass(pm: PassManifest, rows: list, outside: dict[str, list[str]], args: argparse.Namespace) -> None:
     """The pass manifest against the driver: cells with no driver source yet, and
     driver models the pass does not cover."""
@@ -1065,6 +1106,8 @@ def _plan_pass(pm: PassManifest, rows: list, outside: dict[str, list[str]], args
         else:
             unknown = sorted(set(c.models) - driver[c.key] - {"*"})
             state = f"UNKNOWN MODEL(S) {', '.join(unknown)}" if unknown else "ok"
+            if not unknown and c.stage != "pass":
+                state = _screen_state(c)
         print(f"  {c.stage:6} {c.key:28} {','.join(c.models)[:40]:40} {state}"
               + (f"  [deviation: {c.deviation}]" if c.deviation else ""))
     for key, models in sorted(outside.items()):
@@ -1502,7 +1545,55 @@ def agg_output(key: tuple[str, str, str]) -> Path:
     return ROOTS.durable / corpus / "groups" / f"{name}_features.parquet"
 
 
+def _aggregate_candidate(args: argparse.Namespace) -> int:
+    """One candidate's table per (corpus, source) its pass cells name, over exactly
+    those cells' units: ``<corpus>/groups/candidates/<corpus>_<source>_<model>_features.parquet``.
+    Apart from the group tables, which a block fit reads whole."""
+    from psytwill.features import build_features
+
+    if args.skip_model or args.unit or args.unit_index is not None or args.unit_slice:
+        sys.exit("ERROR: `aggregate --model <candidate>` takes its units from the pass manifest; "
+                 "narrow with --corpus/--source only")
+    pm = ROOTS.pass_()
+    if pm is None:
+        sys.exit("ERROR: a candidate's units are those its pass cells pin; give --pass-manifest")
+    n_fail = n_seen = 0
+    for src in build_sources():
+        if (args.corpus and src.corpus != args.corpus) or (args.source and src.source != args.source):
+            continue
+        cell = pm.cell_for(src.corpus, src.source, args.model) if args.model in src.models else None
+        if cell is None:
+            continue
+        n_seen += 1
+        units, unknown = _cell_units(src, cell)
+        stems = [stem_for(src, u, args.model) for u in units]
+        short = [u.id for u, stem in zip(units, stems) if not is_done(stem, src, u)]
+        if unknown or (short and not args.allow_partial) or len(short) == len(units):
+            print(f"  INCOMPLETE {src.key}/{args.model}: {len(units) - len(short)}/{len(units)} units done"
+                  + (f", {len(unknown)} pinned unit(s) not in the source" if unknown else "") + " — skipped")
+            n_fail += 1
+            continue
+        out = (ROOTS.durable / src.corpus / "groups" / "candidates"
+               / f"{src.corpus}_{src.source}_{args.model}_features.parquet")
+        if out.exists() and not args.redo:
+            print(f"  {src.key}/{args.model}: {out.relative_to(ROOTS.durable)}  [done]")
+            continue
+        inputs = [str(stem) for u, stem in zip(units, stems) if u.id not in short]
+        if args.dry_run:
+            print(f"  {src.key}/{args.model}: {len(inputs)} inputs -> {out.relative_to(ROOTS.durable)}  [todo]")
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        summary = build_features(inputs, output=out)
+        print(f"  ok   {src.key}/{args.model}: {summary['rows']:,} rows, {summary['n_stimuli']:,} stimuli -> "
+              f"{out.relative_to(ROOTS.durable)}", flush=True)
+    if not n_seen:
+        print(f"no pass cell of {pm.name} names {args.model}" + (" under these filters" if args.corpus or args.source else ""))
+    return 1 if n_fail or not n_seen else 0
+
+
 def cmd_aggregate(args: argparse.Namespace) -> int:
+    if args.model in CANDIDATES:
+        return _aggregate_candidate(args)
     if args.model or args.skip_model:
         sys.exit("ERROR: `aggregate --model/--skip-model` would write a partial group (a group holds every model of its table); narrow with --corpus/--source instead")
     if args.unit or args.unit_index is not None or getattr(args, "unit_slice", None):
@@ -2044,8 +2135,8 @@ def main() -> int:
     def filters(p: argparse.ArgumentParser) -> None:
         p.add_argument("--corpus", choices=sorted(CORPORA))
         p.add_argument("--source")
-        p.add_argument("--model", choices=sorted({*BATTERY, *BACKBONES}))
-        p.add_argument("--skip-model", action="append", choices=sorted({*BATTERY, *BACKBONES}), metavar="MODEL",
+        p.add_argument("--model", choices=sorted({*BATTERY, *BACKBONES, *CANDIDATES}))
+        p.add_argument("--skip-model", action="append", choices=sorted({*BATTERY, *BACKBONES, *CANDIDATES}), metavar="MODEL",
                        help="leave this model to another job (repeatable; e.g. the CPU-only "
                             "psychoacoustic cells run on the compute partition)")
         p.add_argument("--unit")

@@ -105,10 +105,18 @@ def metric_for_rank(rank: int) -> str:
 #: rows, so the count/area values of the other 70,265 images never entered V,
 #: and the member sat below the row count at which the pairwise block
 #: covariance holds (mmmdata-agents psytwill-space log, 2026-09-24).
+#:
+#: pose: the count is defined on every frame, three columns need a person whose
+#: facing is defined, and four need a pair.
 MEMBER_SPLITS: dict[str, dict[str, tuple[str, ...]]] = {
     "faces": {
         "faces_extent": ("faces_count", "faces_max_area", "faces_total_area"),
         "faces_layout": ("faces_center_dist", "faces_mutual_dist"),
+    },
+    "pose": {
+        "pose_people": ("pose_count",),
+        "pose_person": ("pose_body_visible", "pose_nearest_distance", "pose_facing_camera"),
+        "pose_pair": ("pose_pair_distance", "pose_pair_depth_gap", "pose_pair_facing", "pose_facing_max"),
     },
 }
 
@@ -134,14 +142,14 @@ def resolve_member_windows(members: Sequence[str],
     after the fit (:func:`label_windows`). Refused: inputs declaring two
     windows for one model, or a declaration contradicting the registry.
     """
-    from psytwill.battery import BATTERY
+    from psytwill.battery import pinned_model
 
     declared = declared or {}
     out = {}
     for m in members:
         model = member_source(m)[0]
         vals = declared.get(model, set())
-        pinned = BATTERY.get(model)
+        pinned = pinned_model(model)
         pin = None if pinned is None else pinned.window_sec
         if len(vals) > 1:
             raise SpaceError(f"member {m!r}: its inputs declare windows {sorted(vals)} s for {model!r}; "
