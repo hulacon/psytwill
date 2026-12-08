@@ -6,6 +6,10 @@ commit per version.
 ## Unreleased
 
 ### Added
+- **VidOR, the V-A gate.** `draw.py probe` tabulates a video directory (duration, audio stream, mean volume);
+  `draw.py match` pins a draw whose joint distribution over quantile bins follows a reference table, or writes
+  nothing. `stage.py vidor` stages a pinned draw's soundtracks and, with `--media-root`, copies its videos;
+  `extract.py` scores them as `vidor/audio` and `vidor/video`, through the same video path as AVCaps.
 - **Fit-corpus scripts for the 0.3.0 read sets, registers and TVC.**
   - `fetch.py`: Song Describer, VidOR, Peterson et al. 2018, TVC, SemEval-2022 Task 8 (pair tables),
     SemEval-2026 Task 4, the Expresso / EARS recordings ParaSpeechCaps cites (EARS by HTTP range, Expresso
