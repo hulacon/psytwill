@@ -529,11 +529,15 @@ STAGED_CLIPS |= {
 }
 CAPTION_SHARD = 5000  # caption rows per word2psy call
 CAPTION_TYPES = {"clotho": ("audio",), "avcaps": ("audio", "visual", "audio_visual"),
-                 "song-describer": ("audio",), "paraspeechcaps": ("audio",), "coco": ("human",), "tvc": ("caption",)}
+                 "song-describer": ("audio",), "paraspeechcaps": ("audio",), "coco": ("human",), "tvc": ("caption",),
+                 "semeval-2026": ("story",)}
 #: caption type -> (source name, file prefix)
 _CAPTION_SOURCE = {"audio": ("audiocap", "audiocap_"), "visual": ("visualcap", "viscap_"),
                    "audio_visual": ("audio_visualcap", "avcap_"), "human": ("humancap", "humancap_"),
-                   "caption": ("caption", "caption_")}
+                   "caption": ("caption", "caption_"), "story": ("text", "text_")}
+#: Passages also scored one sentence per chunk (word2psy --by-sentence): the CLIP, CLAP and EBind text encoders
+#: cut a passage at their token limit.
+BY_SENTENCE = {"semeval-2026": "story"}
 #: Corpora whose shards may split one stimulus's captions (they were sharded every
 #: CAPTION_SHARD rows, and their extracted shards stay as they are). Elsewhere a shard holds whole stimuli, so (stimulus_id, chunk_idx) is unique per corpus.
 _SPLIT_SHARDS = ("clotho", "avcaps")
@@ -650,9 +654,10 @@ def _caption_shards(corpus: str, ctype: str) -> list[Path]:
     return sorted((ROOTS.durable / corpus / "inputs" / "captions").glob(f"{ctype}-*.csv"))
 
 
-def _caption_units(corpus: str, ctype: str) -> list[Unit]:
+def _caption_units(corpus: str, ctype: str, by_sentence: bool = False) -> list[Unit]:
     return [Unit(id=p.stem, out_dir=ROOTS.durable / corpus / "features" / "captions" / p.stem,
-                 inputs=[str(p)], extra=["--text-column", "caption", "--id-column", "stimulus_id"])
+                 inputs=[str(p)], extra=["--text-column", "caption", "--id-column", "stimulus_id",
+                                         *(["--by-sentence"] if by_sentence else [])])
             for p in _caption_shards(corpus, ctype)]
 
 
@@ -750,6 +755,13 @@ def build_sources() -> list[Source]:
                 lambda c=corpus, t=ctype: _caption_units(c, t),
                 depends="inputs",
             ))
+    for corpus, ctype in BY_SENTENCE.items():
+        S.append(Source(
+            corpus, "sentence", "word2psy", "sentence_", L_MODELS,
+            f"{corpus} {ctype} text, one chunk per sentence",
+            lambda c=corpus, t=ctype: _caption_units(c, t, by_sentence=True),
+            depends="inputs",
+        ))
     S.append(Source(
         "avcaps", "frames", "viz2psy", "", with_backbones([m for m in V_MODELS if m != "motion"]),
         f"AVCaps frames every {GRID_HOP} s via viz2psy's video sampler, staged as PNG and scored "

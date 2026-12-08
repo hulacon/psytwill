@@ -1297,3 +1297,36 @@ class TestStills:
         monkeypatch.setattr(sys, "argv", [a for a in argv if a not in ("--split", "draw-1")])
         with pytest.raises(SystemExit, match="needs --split"):
             stage.main()
+
+
+class TestSemeval2026:
+    @pytest.fixture
+    def argv(self, tmp_path):
+        d = tmp_path / "scratch" / "semeval-2026" / "dev"
+        d.mkdir(parents=True)
+        # a label field that cannot be read as a story: staging must not touch it
+        (d / "dev_track_a.jsonl").write_text("".join(json.dumps(
+            {"anchor_text": a, "text_a": b, "text_b": c, "text_a_is_closer": True}) + "\n"
+            for a, b, c in (("One. Two.", "A\n\nstory.", "Other."), ("A story.", "Third.", "One. Two."))))
+        (tmp_path / "durable").mkdir()
+        return ["stage.py", "semeval-2026", "--split", "dev", "--durable-root", str(tmp_path / "durable"),
+                "--scratch-root", str(tmp_path / "scratch")]
+
+    def test_a_recurring_story_is_staged_once_under_one_id(self, argv, tmp_path, monkeypatch):
+        (tmp_path / "durable" / "HELDOUT").touch()
+        monkeypatch.setattr(sys, "argv", argv)
+        assert stage.main() == 0
+        inputs = tmp_path / "durable" / "semeval-2026" / "inputs"
+        caps, triples = stage._read_csv(inputs / "captions.csv"), stage._read_csv(inputs / "triples.csv")
+        assert [c["caption"] for c in caps] == ["One. Two.", "A story.", "Other.", "Third."]
+        assert triples[0]["a"] == triples[1]["anchor"] and triples[0]["anchor"] == triples[1]["b"]
+        assert {v for t in triples for k, v in t.items() if k != "triple"} == {c["stimulus_id"] for c in caps}
+        assert set(triples[0]) == {"triple", "anchor", "a", "b"}
+
+    def test_it_needs_a_split_and_a_marked_root(self, argv, monkeypatch):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit, match="held out"):
+            stage.main()
+        monkeypatch.setattr(sys, "argv", [a for a in argv if a not in ("--split", "dev")])
+        with pytest.raises(SystemExit, match="needs --split"):
+            stage.main()
