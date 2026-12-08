@@ -28,6 +28,7 @@ the unit's `stimulus_id` is the clip's, and the caption tables join on it.
     stage.py coco --split draw-1 --draw-table D/coco.csv --coco-captions DIR ...   (stills + captions)
     stage.py peterson         ...   (stills)
     stage.py tvc --friends-fit-episodes FILE ...   (captions only)
+    stage.py semeval-2026 --split dev|test ...   (stories + the triples that use them; no label is read)
     stage.py fma --per-item   ...   (into a root already staged per item, the 0.2.x name for per recording)
     stage.py librispeech --restage-from OLD_DURABLE --durable-root NEW --scratch-root NEW_SCRATCH
                                     (re-stage a packed root per recording; see below)
@@ -936,7 +937,40 @@ def caption_rows(corpus: str, args) -> list[dict]:
                              "caption_type": "human", "caption_idx": k, "caption": text.strip()})
     elif corpus == "tvc":
         rows = tvc_rows(args)
+    elif corpus == "semeval-2026":
+        stories = {i: text for t in semeval_2026_triples(args) for i, text in t}
+        rows = [{"stimulus_id": i, "split": args.split, "caption_type": "story", "caption_idx": 0, "caption": text}
+                for i, text in stories.items()]
     return rows
+
+
+SEMEVAL_2026_STORIES = ("anchor_text", "text_a", "text_b")
+
+
+def semeval_2026_triples(args) -> list[list[tuple[str, str]]]:
+    """(id, text) of each Track A triple's anchor, a and b. A story's id is a hash of its text, so one story has
+    one id wherever it recurs, across triples and across splits. Only the story fields are read."""
+    out, text_of = [], {}
+    with open(args.scratch_root / "semeval-2026" / args.split / f"{args.split}_track_a.jsonl", encoding="utf-8") as f:
+        for line in f:
+            j = json.loads(line)
+            triple = []
+            for k in SEMEVAL_2026_STORIES:
+                text = " ".join(j[k].split())  # one line: a paragraph break is not a dropped caption here
+                i = ext_id("semeval-2026", hashlib.sha1(text.encode("utf-8")).hexdigest()[:12])
+                if not text or text_of.setdefault(i, text) != text:
+                    sys.exit(f"ERROR: semeval-2026 {args.split}: an empty story, or two stories share the id {i}")
+                triple.append((i, text))
+            out.append(triple)
+    return out
+
+
+def write_semeval_2026_triples(args) -> None:
+    rows = [{"triple": k, **{c: i for c, (i, _) in zip(("anchor", "a", "b"), t)}}
+            for k, t in enumerate(semeval_2026_triples(args))]
+    print(f"semeval-2026 {args.split}: {len(rows)} triples")
+    if not args.dry_run:
+        _write_csv(args.durable_root / "semeval-2026" / "inputs" / "triples.csv", rows, ["triple", "anchor", "a", "b"])
 
 
 # CNeuroMod's friends runs cover seasons 1-6; the episodes outside a fit corpus's own are brain
@@ -996,7 +1030,8 @@ def tvc_rows(args) -> list[dict]:
 STILL_PX = 425  # NSD's image size: the V fit grain
 STILL_UNIT = 1000
 IMAGE_CORPORA = ("coco", "peterson")
-TEXT_CORPORA = ("tvc",)
+TEXT_CORPORA = ("tvc", "semeval-2026")
+SEMEVAL_2026_SPLITS = ("dev", "test")
 COCO_DRAWS = ("draw-1", "draw-2")
 PETERSON_SETS = ("animals", "automobiles", "fruits", "furniture", "various", "vegetables")
 
@@ -1360,7 +1395,8 @@ def main() -> int:
     ap.add_argument("--durable-root", default=os.environ.get("PSYTWILL_FITCORPUS_DURABLE"))
     ap.add_argument("--scratch-root", default=os.environ.get("PSYTWILL_FITCORPUS_SCRATCH"))
     ap.add_argument("--twp-root", default=None, help="<bids>/stimuli (twp-unpresented only)")
-    ap.add_argument("--split", choices=[*LIBRISPEECH_SPLITS, *CLOTHO_HELDOUT_SPLITS, *COCO_DRAWS], default=None,
+    ap.add_argument("--split", choices=[*LIBRISPEECH_SPLITS, *CLOTHO_HELDOUT_SPLITS, *COCO_DRAWS, *SEMEVAL_2026_SPLITS],
+                    default=None,
                     help=f"librispeech: the subset (default {LIBRISPEECH_FIT_SPLIT}); clotho: one held-out "
                          f"split (default {' + '.join(CLOTHO_SPLITS)}). A held-out split needs a durable "
                          f"root holding a {HELDOUT_MARKER} file")
@@ -1399,10 +1435,11 @@ def main() -> int:
         args.twp_root = Path(args.twp_root)
     if args.split is not None:
         allowed = {"librispeech": LIBRISPEECH_SPLITS, "clotho": tuple(CLOTHO_HELDOUT_SPLITS),
-                   "coco": COCO_DRAWS}.get(args.corpus, ())
+                   "coco": COCO_DRAWS, "semeval-2026": SEMEVAL_2026_SPLITS}.get(args.corpus, ())
         if args.split not in allowed:
             sys.exit(f"ERROR: --split {args.split} does not apply to {args.corpus}")
-    needs = {"coco": ("split", "draw_table", "coco_captions"), "tvc": ("friends_fit_episodes",)}
+    needs = {"coco": ("split", "draw_table", "coco_captions"), "tvc": ("friends_fit_episodes",),
+             "semeval-2026": ("split",)}
     for name in needs.get(args.corpus, ()):
         if getattr(args, name) is None:
             sys.exit(f"ERROR: {args.corpus} needs --{name.replace('_', '-')}")
@@ -1423,8 +1460,10 @@ def main() -> int:
         if rows:
             write_manifest(args.corpus, rows, args)
         return 0
-    if args.corpus in ("clotho", "avcaps", "song-describer", "paraspeechcaps", "coco", "tvc"):
+    if args.corpus in ("clotho", "avcaps", "song-describer", "paraspeechcaps", "coco", "tvc", "semeval-2026"):
         write_captions(args.corpus, args)
+        if args.corpus == "semeval-2026":
+            write_semeval_2026_triples(args)
         if args.captions_only or args.corpus in TEXT_CORPORA:
             return 0
     if args.corpus in IMAGE_CORPORA:

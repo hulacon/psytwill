@@ -6,6 +6,9 @@ commit per version.
 ## Unreleased
 
 ### Added
+- **SemEval-2026 Task 4, the L metric set.** `stage.py semeval-2026 --split dev|test` stages the Track A stories
+  (id = a hash of the text, so a story shared by two triples or two splits has one id) and `inputs/triples.csv`.
+  It reads no label. `extract.py` scores them whole (`text`) and one sentence per chunk (`sentence`).
 - **Fit-corpus scripts for the 0.3.0 read sets, registers and TVC.**
   - `fetch.py`: Song Describer, VidOR, Peterson et al. 2018, TVC, SemEval-2022 Task 8 (pair tables),
     SemEval-2026 Task 4, the Expresso / EARS recordings ParaSpeechCaps cites (EARS by HTTP range, Expresso
