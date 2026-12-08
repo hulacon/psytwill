@@ -1,0 +1,98 @@
+#!/usr/bin/env python
+"""Article text of SemEval-2022 Task 8's archived pages (``fetch.py semeval-2022 --articles``).
+
+    article_text.py <scratch root>/semeval-2022 [--min-chars 200]
+
+Reads ``articles.jsonl`` + ``articles/<id>.html``; writes ``article_text.csv``, one row per article asked for:
+``id, outcome, n_chars, title, text``. ``outcome`` is the fetch's (missing, unanswered) or
+
+- ``home``: the capture is a site's front page, where the link named an article;
+- ``short``: fewer than ``--min-chars`` characters of body;
+- ``ok``: ``text`` is the headline and the body on one line. A headline or paragraph without closing
+  punctuation gets a full stop, so a sentence splitter does not run it into the next one.
+
+No rating is read. Needs trafilatura (not a psytwill dependency): run it in an environment of its own, with
+``python -I``, since the pages are untrusted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import sys
+import urllib.parse
+from collections import Counter
+from pathlib import Path
+
+_CLOSED = re.compile(r"[.!?:;,…][\"'”’)\]]*$")
+
+
+def one_line(title: str, body: str) -> str:
+    """Headline then body paragraphs on one line, each closed; a body that repeats the headline keeps one."""
+    lines = [" ".join(s.split()) for s in [title, *body.splitlines()]]
+    lines = [s for s in lines if re.search(r"\w", s)]
+    if len(lines) > 1 and lines[0].casefold() == lines[1].casefold():
+        lines = lines[1:]
+    return " ".join(s if _CLOSED.search(s) else s + "." for s in lines)
+
+
+def is_home(link: str, capture: str) -> bool:
+    """True if ``capture`` (``.../web/<when>id_/<url>``) is a front page and ``link`` is not."""
+    landed = re.sub(r"^https?://web\.archive\.org/web/\d+(?:id_)?/", "", capture)
+
+    def page(url: str) -> str:
+        u = urllib.parse.urlsplit(url if "://" in url else "http://" + url)
+        return u.path.strip("/") + u.query
+
+    return bool(page(link)) and not page(landed)
+
+
+def extract(html: bytes) -> tuple[str, str]:
+    """(headline, body) of a page: main text only, no comments or tables."""
+    import trafilatura
+
+    doc = trafilatura.bare_extraction(html, include_comments=False, include_tables=False, favor_precision=True,
+                                      with_metadata=True)
+    return ((doc.title or "").strip(), (doc.text or "").strip()) if doc else ("", "")
+
+
+def article_rows(corpus_dir: Path, min_chars: int) -> list[dict]:
+    asked = {}
+    for line in (corpus_dir / "articles.jsonl").read_text(encoding="utf-8").splitlines():
+        r = json.loads(line)
+        asked[r["id"]] = r  # a later answer replaces an earlier one
+    rows = []
+    for i, r in sorted(asked.items()):
+        outcome, title, body = r["outcome"], "", ""
+        if outcome == "ok" and is_home(r["link"], r["capture"]):
+            outcome = "home"
+        if outcome == "ok":
+            title, body = extract((corpus_dir / "articles" / f"{i}.html").read_bytes())
+            if len(body) < min_chars:
+                outcome = "short"
+        rows.append({"id": i, "outcome": outcome, "n_chars": len(body), "title": " ".join(title.split()),
+                     "text": one_line(title, body) if outcome == "ok" else ""})
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("corpus_dir", type=Path)
+    ap.add_argument("--min-chars", type=int, default=200)
+    args = ap.parse_args(argv)
+    rows = article_rows(args.corpus_dir, args.min_chars)
+    out = args.corpus_dir / "article_text.csv"
+    tmp = out.with_suffix(".part")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["id", "outcome", "n_chars", "title", "text"])
+        w.writeheader()
+        w.writerows(rows)
+    tmp.rename(out)
+    print(f"wrote {out}: " + ", ".join(f"{n} {o}" for o, n in Counter(r["outcome"] for r in rows).most_common()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

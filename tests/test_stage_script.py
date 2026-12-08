@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import importlib.util
 import io
 import json
@@ -14,10 +15,17 @@ import pytest
 
 from psytwill.staging import pack_groups
 
-_SPEC = importlib.util.spec_from_file_location(
-    "fitcorpus_stage", Path(__file__).parents[1] / "scripts" / "fitcorpus" / "stage.py")
-stage = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(stage)
+
+
+def _script(name: str):
+    spec = importlib.util.spec_from_file_location(
+        f"fitcorpus_{name}", Path(__file__).parents[1] / "scripts" / "fitcorpus" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+stage, article_text = _script("stage"), _script("article_text")
 
 
 def _write_csv(path: Path, rows: list[dict]) -> None:
@@ -1297,6 +1305,71 @@ class TestStills:
         monkeypatch.setattr(sys, "argv", [a for a in argv if a not in ("--split", "draw-1")])
         with pytest.raises(SystemExit, match="needs --split"):
             stage.main()
+
+
+class TestSemeval2022:
+    @pytest.fixture
+    def argv(self, tmp_path, monkeypatch):
+        d = tmp_path / "scratch" / "semeval-2022"
+        d.mkdir(parents=True)
+        head = "url1_lang,url2_lang,pair_id,link1,link2,Overall\n"
+        # pair 1_2 and pair 1_3 reuse article id 1 for two links; "gone" has no text
+        (d / stage.SEMEVAL_2022_TABLES["train"]).write_text(
+            head + "en,en,1_2,u/a,u/b,4\nen,en,1_3,u/c,u/gone,1\nde,en,5_6,u/a,u/b,1\n")
+        (d / stage.SEMEVAL_2022_TABLES["eval"]).write_text(head + "en,en,7_8,u/b,u/a,2\n")
+        sha = {u: hashlib.sha1(u.encode()).hexdigest()[:12] for u in ("u/a", "u/b", "u/c", "u/gone")}
+        (d / "article_text.csv").write_text("id,outcome,n_chars,title,text\n" + "".join(
+            f"{i},{'short' if u == 'u/gone' else 'ok'},9,t,Text of {u}.\n" for u, i in sha.items()))
+        (tmp_path / "durable").mkdir()
+        monkeypatch.setattr(sys, "argv", ["stage.py", "semeval-2022", "--durable-root", str(tmp_path / "durable"),
+                                          "--scratch-root", str(tmp_path / "scratch")])
+
+    def test_a_pair_needs_both_texts_and_an_article_a_pair(self, argv, tmp_path):
+        (tmp_path / "durable" / "HELDOUT").touch()
+        assert stage.main() == 0
+        inputs = tmp_path / "durable" / "semeval-2022" / "inputs"
+        caps = {c["caption"]: c["stimulus_id"] for c in stage._read_csv(inputs / "captions.csv")}
+        pairs = stage._read_csv(inputs / "pairs.csv")
+        assert set(caps) == {"Text of u/a.", "Text of u/b."}  # u/c lost its only partner
+        a, b = caps["Text of u/a."], caps["Text of u/b."]
+        assert pairs == [{"pair": "1_2", "split": "train", "a": a, "b": b},
+                         {"pair": "7_8", "split": "eval", "a": b, "b": a}]
+
+    def test_it_is_held_out_and_names_a_missing_step(self, argv, tmp_path):
+        with pytest.raises(SystemExit, match="held out"):
+            stage.main()
+        (tmp_path / "durable" / "HELDOUT").touch()
+        (tmp_path / "scratch" / "semeval-2022" / "article_text.csv").unlink()
+        with pytest.raises(SystemExit, match="article_text.py"):
+            stage.main()
+
+
+class TestArticleText:
+    def test_headline_and_paragraphs_close_into_one_line(self):
+        body = "A headline\n\tFirst\xa0paragraph.\n \n\u201cQuoted.\u201d\nBy a writer"
+        assert article_text.one_line("A Headline", body) == (
+            "A headline. First paragraph. \u201cQuoted.\u201d By a writer.")
+
+    def test_a_front_page_is_not_the_article(self):
+        cap = "https://web.archive.org/web/20200102030405id_/"
+        assert article_text.is_home("http://x.org/a/story", cap + "https://www.x.org/")
+        assert not article_text.is_home("http://x.org/a/story", cap + "https://www.x.org/b/story")
+        assert not article_text.is_home("x.org/?p=12", cap + "http://x.org/?p=12")
+
+    def test_outcomes(self, tmp_path, monkeypatch):
+        (tmp_path / "articles").mkdir()
+        cap = "https://web.archive.org/web/20200102030405id_/http://x.org/"
+        log = [("a", "unanswered", ""), ("a", "ok", cap + "a"), ("b", "ok", cap + "b"), ("c", "ok", cap),
+               ("d", "missing", "")]
+        (tmp_path / "articles.jsonl").write_text("".join(json.dumps(
+            {"id": i, "link": f"http://x.org/{i}", "outcome": o, "capture": c}) + "\n" for i, o, c in log))
+        for i in "abc":
+            (tmp_path / "articles" / f"{i}.html").write_text(i)
+        monkeypatch.setattr(article_text, "extract", lambda h: ("T", "Long enough." if h == b"a" else "No"))
+        assert article_text.main([str(tmp_path), "--min-chars", "5"]) == 0
+        rows = stage._read_csv(tmp_path / "article_text.csv")
+        assert {r["id"]: r["outcome"] for r in rows} == {"a": "ok", "b": "short", "c": "home", "d": "missing"}
+        assert [r["text"] for r in rows if r["text"]] == ["T. Long enough."]
 
 
 class TestSemeval2026:

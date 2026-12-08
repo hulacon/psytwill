@@ -530,14 +530,15 @@ STAGED_CLIPS |= {
 CAPTION_SHARD = 5000  # caption rows per word2psy call
 CAPTION_TYPES = {"clotho": ("audio",), "avcaps": ("audio", "visual", "audio_visual"),
                  "song-describer": ("audio",), "paraspeechcaps": ("audio",), "coco": ("human",), "tvc": ("caption",),
-                 "semeval-2026": ("story",)}
+                 "semeval-2022": ("article",), "semeval-2026": ("story",)}
 #: caption type -> (source name, file prefix)
 _CAPTION_SOURCE = {"audio": ("audiocap", "audiocap_"), "visual": ("visualcap", "viscap_"),
                    "audio_visual": ("audio_visualcap", "avcap_"), "human": ("humancap", "humancap_"),
-                   "caption": ("caption", "caption_"), "story": ("text", "text_")}
+                   "caption": ("caption", "caption_"), "story": ("text", "text_"),
+                   "article": ("text", "text_")}
 #: Passages also scored one sentence per chunk (word2psy --by-sentence): the CLIP, CLAP and EBind text encoders
 #: cut a passage at their token limit.
-BY_SENTENCE = {"semeval-2026": "story"}
+BY_SENTENCE = {"semeval-2022": "article", "semeval-2026": "story"}
 #: Corpora whose shards may split one stimulus's captions (they were sharded every
 #: CAPTION_SHARD rows, and their extracted shards stay as they are). Elsewhere a shard holds whole stimuli, so (stimulus_id, chunk_idx) is unique per corpus.
 _SPLIT_SHARDS = ("clotho", "avcaps")

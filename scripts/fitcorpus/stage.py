@@ -30,6 +30,7 @@ the unit's `stimulus_id` is the clip's, and the caption tables join on it.
     stage.py vidor --draw-table T.csv [--media-root M] ...   (soundtracks of a pinned draw; with
                                     --media-root also copies its videos to M/vidor, where extract.py reads them)
     stage.py tvc --friends-fit-episodes FILE ...   (captions only)
+    stage.py semeval-2022     ...   (rated articles with text + the pairs that use them; no rating is read)
     stage.py semeval-2026 --split dev|test ...   (stories + the triples that use them; no label is read)
     stage.py fma --per-item   ...   (into a root already staged per item, the 0.2.x name for per recording)
     stage.py librispeech --restage-from OLD_DURABLE --durable-root NEW --scratch-root NEW_SCRATCH
@@ -978,7 +979,40 @@ def caption_rows(corpus: str, args) -> list[dict]:
         stories = {i: text for t in semeval_2026_triples(args) for i, text in t}
         rows = [{"stimulus_id": i, "split": args.split, "caption_type": "story", "caption_idx": 0, "caption": text}
                 for i, text in stories.items()]
+    elif corpus == "semeval-2022":
+        used = {i for p in semeval_2022_pairs(args) for i in (p["a"], p["b"])}
+        rows = [{"stimulus_id": ext_id(corpus, i), "split": "all", "caption_type": "article", "caption_idx": 0,
+                 "caption": text} for i, text in sorted(semeval_2022_text(args).items()) if ext_id(corpus, i) in used]
     return rows
+
+
+SEMEVAL_2022_TABLES = {"train": "semeval-2022_task8_train-data_batch.csv", "eval": "final_eval_data.csv"}
+
+
+def semeval_2022_text(args) -> dict[str, str]:
+    """``{article id: text}`` of the articles whose archived page gave a text (article_text.py)."""
+    path = args.scratch_root / "semeval-2022" / "article_text.csv"
+    if not path.is_file():
+        sys.exit(f"ERROR: {path} missing: fetch.py semeval-2022 --articles, then article_text.py")
+    csv.field_size_limit(1 << 27)
+    with open(path, newline="", encoding="utf-8") as f:
+        return {r["id"]: r["text"] for r in csv.DictReader(f) if r["outcome"] == "ok"}
+
+
+def semeval_2022_pairs(args) -> list[dict]:
+    """The English-English pairs with both texts, ``pair, split, a, b``. An article's id is the hash of its link, as
+    in fetch.py (the ids inside a pair id are not unique)."""
+    text = semeval_2022_text(args)
+    out = []
+    for split, name in SEMEVAL_2022_TABLES.items():
+        with open(args.scratch_root / "semeval-2022" / name, newline="", encoding="utf-8") as f:
+            pairs = [(r["pair_id"], [hashlib.sha1(r[k].encode("utf-8")).hexdigest()[:12] for k in ("link1", "link2")])
+                     for r in csv.DictReader(f) if r["url1_lang"] == r["url2_lang"] == "en"]
+        kept = [{"pair": p, "split": split, "a": ext_id("semeval-2022", a), "b": ext_id("semeval-2022", b)}
+                for p, (a, b) in pairs if a in text and b in text]
+        print(f"semeval-2022 {split}: {len(kept)} of {len(pairs)} en-en pairs have both texts")
+        out += kept
+    return out
 
 
 SEMEVAL_2026_STORIES = ("anchor_text", "text_a", "text_b")
@@ -1067,7 +1101,7 @@ def tvc_rows(args) -> list[dict]:
 STILL_PX = 425  # NSD's image size: the V fit grain
 STILL_UNIT = 1000
 IMAGE_CORPORA = ("coco", "peterson")
-TEXT_CORPORA = ("tvc", "semeval-2026")
+TEXT_CORPORA = ("tvc", "semeval-2022", "semeval-2026")
 SEMEVAL_2026_SPLITS = ("dev", "test")
 COCO_DRAWS = ("draw-1", "draw-2")
 PETERSON_SETS = ("animals", "automobiles", "fruits", "furniture", "various", "vegetables")
@@ -1499,10 +1533,13 @@ def main() -> int:
         if rows:
             write_manifest(args.corpus, rows, args)
         return 0
-    if args.corpus in ("clotho", "avcaps", "song-describer", "paraspeechcaps", "coco", "tvc", "semeval-2026"):
+    if args.corpus in ("clotho", "avcaps", "song-describer", "paraspeechcaps", "coco", *TEXT_CORPORA):
         write_captions(args.corpus, args)
         if args.corpus == "semeval-2026":
             write_semeval_2026_triples(args)
+        if args.corpus == "semeval-2022" and not args.dry_run:
+            _write_csv(args.durable_root / "semeval-2022" / "inputs" / "pairs.csv", semeval_2022_pairs(args),
+                       ["pair", "split", "a", "b"])
         if args.captions_only or args.corpus in TEXT_CORPORA:
             return 0
     if args.corpus in IMAGE_CORPORA:

@@ -1278,13 +1278,14 @@ def test_caption_shards_hold_whole_stimuli():
         extract.caption_shards(["a", "b", "a"], 6, whole=True)
 
 
-def test_stories_are_scored_whole_and_by_sentence(tmp_path, monkeypatch):
-    d = tmp_path / "semeval-2026" / "inputs" / "captions"
+@pytest.mark.parametrize("corpus, ctype", [("semeval-2022", "article"), ("semeval-2026", "story")])
+def test_passages_are_scored_whole_and_by_sentence(corpus, ctype, tmp_path, monkeypatch):
+    d = tmp_path / corpus / "inputs" / "captions"
     d.mkdir(parents=True)
-    (d / "story-000.csv").write_text("stimulus_id,caption\n")
+    (d / f"{ctype}-000.csv").write_text("stimulus_id,caption\n")
     monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=tmp_path), raising=False)
     keys = {s.key: s for s in extract.build_sources()}
-    text, sent = keys["semeval-2026/text"], keys["semeval-2026/sentence"]
+    text, sent = keys[f"{corpus}/text"], keys[f"{corpus}/sentence"]
     assert "--by-sentence" not in extract.command_for(text, text.units()[0], "minilm")
     assert "--by-sentence" in extract.command_for(sent, sent.units()[0], "minilm")
     stems = [{extract.stem_for(s, s.units()[0], m) for m in s.models} for s in (text, sent)]
