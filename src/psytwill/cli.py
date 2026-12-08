@@ -521,6 +521,7 @@ def _run_battery(args: argparse.Namespace) -> None:
         BACKBONES,
         BATTERY,
         BATTERY_CLAMPED_ON,
+        CANDIDATES,
         BATTERY_VERSION,
         EXTRACTOR_VERSIONS,
         check_sidecar,
@@ -575,6 +576,9 @@ def _run_battery(args: argparse.Namespace) -> None:
         heads = sorted(m.model for m in BATTERY.values() if m.backbone == b.model)
         print(f"backbone {b.model} ({b.extractor}, {b.dim}, {b.checkpoint}): stored once, its heads "
               f"applied on CPU: {', '.join(heads) or 'none'}")
+    for c in CANDIDATES.values():
+        print(f"candidate {c.model} ({c.extractor}, {c.dim}, {c.checkpoint or 'analytic'}): pinned for its screen, "
+              "in no block")
 
 
 
@@ -586,10 +590,15 @@ def _run_battery(args: argparse.Namespace) -> None:
 def _space_members(args: argparse.Namespace, available: list[str]) -> list[str]:
     """Members from --members, else every available model whose battery pin
     has the block's modality and a numeric kind (embedding | profile)."""
-    from psytwill.battery import BATTERY
+    from psytwill.battery import BATTERY, CANDIDATES
+    from psytwill.space import member_source, split_members
 
     if args.members:
         members = [m.strip() for m in args.members.split(",") if m.strip()]
+        cands = [m for m in members if member_source(m)[0] in CANDIDATES]
+        if cands:
+            raise SpaceError(f"{cands}: candidate(s), not admitted to any block; score them as --targets "
+                             "(`space membership`). Admission moves the entry to BATTERY")
         attached = [m for m in members if m in BATTERY and BATTERY[m].attached]
         if attached:
             raise SpaceError(f"{attached}: attached model(s) are in no block; read them as --targets, "
@@ -604,8 +613,6 @@ def _space_members(args: argparse.Namespace, available: list[str]) -> list[str]:
         raise SpaceError(
             f"no available model belongs to block {args.block!r} ({modality}); tables hold {sorted(available)}"
         )
-    from psytwill.space import split_members
-
     return split_members(members)
 
 

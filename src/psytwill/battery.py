@@ -39,6 +39,14 @@ backbone is pinned like a member, so its sidecars pass :func:`check_sidecar`,
 but it is no feature space: never a block member, never attached, never in a
 group table.
 
+**Candidates** (battery 0.8). A *candidate* (:data:`CANDIDATES`) is a model
+proposed for a block and not yet admitted. It is pinned like a member, so what
+its screen scored is checkable, but it is in no block, no default group table
+and no ``"*"`` cell of a pass manifest: the fit-corpus driver runs it only
+where a pass cell names it (psytwill-space 0.3.0 rule 6.11). Admission moves
+the entry to :data:`BATTERY` with a version bump; a declined candidate moves to
+:data:`NOT_ADMITTED` with its reason.
+
 **Attached models** (battery 0.4). A model with ``attached=True`` is pinned like
 any other, so its tables may sit in group tables and pass :func:`check_sidecar`.
 It is never a block member: ``space fit`` leaves it out of a block's default
@@ -73,8 +81,11 @@ from psytwill.exceptions import BatteryError
 #: where YuNet moved to a 540 px short side at score >= 0.8 under the same checkpoint
 #: string (psytwill-space 0.3.0 rule 3c.1, one detector per gate). Older faces sidecars
 #: now fail `check_sidecar` (`version_below_floor`), so the fit-corpus driver re-runs them.
-BATTERY_VERSION = "0.7"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
-BATTERY_CLAMPED_ON = "2026-12-02"
+#: 0.8 (2026-12-08): candidates (`CANDIDATES`: moten, vjepa2, pose, oasis) and the gates of
+#: pose's split members; re-clamped against viz2psy 0.25.0, the first release to ship
+#: them. No member, pin or inventory changes.
+BATTERY_VERSION = "0.8"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
+BATTERY_CLAMPED_ON = "2026-12-08"
 
 #: Extractor versions the battery was clamped against. Outputs already in
 #: the mmmdata store span earlier versions of the same checkpoints (aud2psy
@@ -94,7 +105,7 @@ BATTERY_CLAMPED_ON = "2026-12-02"
 #: 2026-12-02 (battery 0.6): re-clamped on the day viz2psy 0.24.0 ships `viz2psy
 #: head`; aud2psy 0.24.0 (2026-11-14) is the release current that day.
 EXTRACTOR_VERSIONS: dict[str, str] = {
-    "viz2psy": "0.24.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2, 0.18.0 in 0.3, 0.23.0 in 0.4-0.5
+    "viz2psy": "0.25.0",  # 0.9.0 in battery 0.1, 0.13.0 in 0.2, 0.18.0 in 0.3, 0.23.0 in 0.4-0.5, 0.24.0 in 0.6-0.7
     "aud2psy": "0.24.0",  # 0.17.0 through battery 0.3, 0.23.0 in 0.4-0.5
     "word2psy": "0.14.0",  # 0.9.0 through battery 0.3
 }
@@ -165,6 +176,10 @@ GATES: dict[str, Gate] = {
         Gate("motion_energy", "mean optical-flow magnitude > COHERENCE_MIN_ENERGY (viz2psy motion)"),
         Gate("two_faces", "YuNet (score >= 0.8, short side 540) finds at least two faces (viz2psy faces: "
                           "the centre distance needs one, the mutual distance two)"),
+        Gate("person_facing", "RT-DETR (score >= 0.5, at least 10 % of the picture's height) finds a person whose "
+                              "facing is defined: 3 visible upper-body keypoints, one on the head (viz2psy pose)"),
+        Gate("pair_facing", "the two closest people both have a defined facing (viz2psy pose)",
+             implies=("person_facing",)),
         Gate("two_words", "at least two words of the chunk have a value (a chunk aggregate's sd, ddof 1; "
                           "word2psy lexical_norms, wordform, gpt2_surprisal on chunk tables)",
              notes="a word-level table has no sd aggregate, so there these members are ungated"),
@@ -172,10 +187,14 @@ GATES: dict[str, Gate] = {
 }
 
 #: Gates of the members a split model is fitted as (``psytwill.space.MEMBER_SPLITS``):
-#: faces' count and areas are defined on every image, its two distances need two faces.
+#: faces' count and areas are defined on every image, its two distances need two faces;
+#: pose's count is defined on every frame, its other columns need one person or a pair.
 SPLIT_MEMBER_GATES: dict[str, tuple[str, ...]] = {
     "faces_extent": (),
     "faces_layout": ("two_faces",),
+    "pose_people": (),
+    "pose_person": ("person_facing",),
+    "pose_pair": ("pair_facing",),
 }
 MODALITIES = ("visual", "audio", "text")
 
@@ -368,6 +387,32 @@ BACKBONES: dict[str, BatteryModel] = {
 }
 
 
+#: Candidates (battery 0.8): proposed for a block, not admitted. Pinned like
+#: members (their sidecars pass :func:`check_sidecar`), in no block and no default
+#: group table; extracted only where a pass cell names them. ``min_version`` is the
+#: first release that ships them: an analytic model has no checkpoint to tell a
+#: development build's output apart.
+CANDIDATES: dict[str, BatteryModel] = {
+    m.model: m
+    for m in (
+        _m("moten", "viz2psy", "visual", "profile", 83, None, window_sec=1.17, min_version="0.25.0",
+           notes="candidate for D: position-pooled motion energy (pymoten's Gabor pyramid); video only"),
+        _m("vjepa2", "viz2psy", "visual", "embedding", 1024, "facebook/vjepa2-vitl-fpc64-256@b3c1679b7c34",
+           window_sec=2.0, min_version="0.25.0",
+           notes="candidate for D: V-JEPA 2 ViT-L, mean over space-time tokens; video only"),
+        _m("pose", "viz2psy", "visual", "profile", 8,
+           "PekingU/rtdetr_r50vd_coco_o365@457857cec8ac+usyd-community/vitpose-plus-base@92be54d7a29e+"
+           "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf@8078d68a9c75",
+           window_sec="grid", gates=("pair_facing",), min_version="0.25.0",
+           notes="candidate for D: people's position in depth, facing and closest pair; reads one frame. "
+                 "Presence-gated, fitted as pose_people / pose_person / pose_pair"),
+        _m("oasis", "viz2psy", "visual", "profile", 2, "ViT-L-14/openai+oasis_v1", backbone="vitl14",
+           min_version="0.25.0",
+           notes="candidate for V: mean viewer valence / arousal, OASIS probe on CLIP ViT-L-14"),
+    )
+}
+
+
 def heads_on(backbone: str, battery: Mapping[str, BatteryModel] | None = None) -> list[str]:
     """Battery models that are heads on ``backbone``, in battery order."""
     return [m.model for m in (BATTERY if battery is None else battery).values() if m.backbone == backbone]
@@ -411,7 +456,17 @@ def _vcmp(a: tuple[int, ...], b: tuple[int, ...]) -> int:
 
 def _validate(battery: Mapping[str, BatteryModel],
               not_admitted: Mapping[str, Mapping[str, str]] = NOT_ADMITTED,
-              backbones: Mapping[str, BatteryModel] = BACKBONES) -> None:
+              backbones: Mapping[str, BatteryModel] = BACKBONES,
+              candidates: Mapping[str, BatteryModel] = CANDIDATES) -> None:
+    for c in candidates.values():
+        if c.model in battery or c.model in backbones:
+            raise BatteryError(f"{c.model} is both a candidate and a battery member or backbone; "
+                               "admission moves the entry")
+        if c.model in not_admitted.get(c.extractor, {}):
+            raise BatteryError(f"{c.model} is both a candidate and NOT_ADMITTED; a declined candidate moves the entry")
+        if c.attached:
+            raise BatteryError(f"candidate {c.model}: attached is a disposition, not a candidate's state")
+    members = [*battery.values(), *candidates.values()]
     for ext, models in not_admitted.items():
         if ext not in EXTRACTOR_VERSIONS:
             raise BatteryError(f"NOT_ADMITTED names unknown extractor {ext!r}")
@@ -427,7 +482,7 @@ def _validate(battery: Mapping[str, BatteryModel],
         if b.attached or b.gates or b.backbone or b.kind != "embedding" or b.checkpoint is None:
             raise BatteryError(f"backbone {b.model}: a backbone is an ungated learned embedding, "
                                "never attached, not itself a head")
-    for m in battery.values():
+    for m in members:
         if m.backbone is None:
             continue
         bb = backbones.get(m.backbone)
@@ -439,7 +494,7 @@ def _validate(battery: Mapping[str, BatteryModel],
         if not (m.checkpoint or "").startswith(bb.checkpoint + "+"):
             raise BatteryError(f"{m.model}: checkpoint {m.checkpoint!r} does not name its backbone "
                                f"{bb.checkpoint!r} (`<backbone>+<head>`)")
-    for m in [*battery.values(), *backbones.values()]:
+    for m in [*members, *backbones.values()]:
         if m.min_version is None:
             continue
         floor = version_key(m.min_version)
@@ -453,12 +508,12 @@ def _validate(battery: Mapping[str, BatteryModel],
         if bad:
             raise BatteryError(f"gate {g.name!r} implies unknown gate(s) {bad}")
     _gate_order(GATES)  # refuses a cycle
-    for name, gs in [(m.model, m.gates) for m in battery.values()] + list(SPLIT_MEMBER_GATES.items()):
+    for name, gs in [(m.model, m.gates) for m in members] + list(SPLIT_MEMBER_GATES.items()):
         bad = [g for g in gs if g not in GATES]
         if bad:
             raise BatteryError(f"{name}: unknown gate(s) {bad}")
     owners: dict[str, str] = {}
-    for m in [*battery.values(), *backbones.values()]:
+    for m in [*members, *backbones.values()]:
         if m.extractor not in EXTRACTOR_VERSIONS:
             raise BatteryError(f"{m.model}: unknown extractor {m.extractor!r}")
         if m.modality not in MODALITIES or m.kind not in KINDS:
@@ -502,7 +557,7 @@ def model_gates(model: str) -> tuple[str, ...]:
     """The gates a block member needs on (a split member's own, else its model's; () if unknown)."""
     if model in SPLIT_MEMBER_GATES:
         return SPLIT_MEMBER_GATES[model]
-    m = BATTERY.get(model)
+    m = pinned_model(model)
     return () if m is None else m.gates
 
 
@@ -510,9 +565,10 @@ _validate(BATTERY)
 
 
 def pinned_model(name: str, battery: Mapping[str, BatteryModel] = BATTERY,
-                 backbones: Mapping[str, BatteryModel] = BACKBONES) -> BatteryModel | None:
-    """The pin for ``name``: a battery member, else a backbone, else None."""
-    return battery.get(name) or backbones.get(name)
+                 backbones: Mapping[str, BatteryModel] = BACKBONES,
+                 candidates: Mapping[str, BatteryModel] = CANDIDATES) -> BatteryModel | None:
+    """The pin for ``name``: a battery member, else a backbone, else a candidate, else None."""
+    return battery.get(name) or backbones.get(name) or candidates.get(name)
 
 
 def tie_groups(battery: Mapping[str, BatteryModel] = BATTERY) -> dict[str, tuple[str, ...]]:
@@ -677,17 +733,19 @@ def check_registry(
     battery: Mapping[str, BatteryModel] = BATTERY,
     not_admitted: Mapping[str, Mapping[str, str]] = NOT_ADMITTED,
     backbones: Mapping[str, BatteryModel] = BACKBONES,
+    candidates: Mapping[str, BatteryModel] = CANDIDATES,
 ) -> tuple[set[str], set[str]]:
     """Two-sided registry cross-check for one extractor.
 
     Returns ``(missing_from_battery, missing_from_registry)``: models the
     package ships that the battery has neither admitted, pinned as a backbone
-    nor listed in ``not_admitted``, and battery models or backbones the
+    or a candidate, nor listed in ``not_admitted``, and pinned models the
     package no longer ships. Both
     empty means the clamp and the package agree.
     """
     if extractor not in EXTRACTOR_VERSIONS:
         raise BatteryError(f"unknown extractor {extractor!r}; battery covers {sorted(EXTRACTOR_VERSIONS)}")
     live = set(registry_names)
-    pinned = {m.model for m in [*battery.values(), *backbones.values()] if m.extractor == extractor}
+    pinned = {m.model for m in [*battery.values(), *backbones.values(), *candidates.values()]
+              if m.extractor == extractor}
     return live - pinned - set(not_admitted.get(extractor, {})), pinned - live

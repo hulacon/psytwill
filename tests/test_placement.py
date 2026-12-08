@@ -13,7 +13,7 @@ import json
 import numpy as np
 import pytest
 
-from psytwill.battery import BATTERY, GATES, SPLIT_MEMBER_GATES, Gate, _gate_order, to_records
+from psytwill.battery import BATTERY, CANDIDATES, GATES, SPLIT_MEMBER_GATES, Gate, _gate_order, to_records
 from psytwill.exceptions import BatteryError, SpaceError
 from psytwill.placement import (
     STABLE_COND_MAX,
@@ -268,7 +268,7 @@ class TestFit:
 
 class TestBatteryGates:
     def test_every_gate_is_used_and_every_model_gate_is_known(self):
-        used = {g for m in BATTERY.values() for g in m.gates} | {g for v in SPLIT_MEMBER_GATES.values() for g in v}
+        used = {g for m in [*BATTERY.values(), *CANDIDATES.values()] for g in m.gates} | {g for v in SPLIT_MEMBER_GATES.values() for g in v}
         assert used <= set(GATES)
         implied = {h for g in GATES.values() for h in g.implies}
         assert set(GATES) <= used | implied

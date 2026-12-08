@@ -21,7 +21,8 @@ this repo.
     [[cell]]
     corpus = "<corpus>"
     source = "<driver source>"         # e.g. frames, audio, transcript
-    models = ["*"]                     # or named models; "*" = every model the source declares
+    models = ["*"]                     # or named models; "*" = every model the source declares,
+                                       # never a candidate (battery CANDIDATES): those are named
     stage = "pass"                     # pass | screen | top-up
     decided = "<log entry that decided it>"
     added = "YYYY-MM-DD"
@@ -47,6 +48,7 @@ import hashlib
 from pathlib import Path
 import tomllib
 
+from psytwill.battery import CANDIDATES
 from psytwill.exceptions import InputError
 
 PASS_SCHEMA_VERSION = "1.0"
@@ -95,7 +97,7 @@ class PassCell:
         return f"{self.corpus}/{self.source}"
 
     def covers(self, model: str) -> bool:
-        return ALL_MODELS in self.models or model in self.models
+        return model in self.models or (ALL_MODELS in self.models and model not in CANDIDATES)
 
     def unit_ids(self) -> frozenset[str] | None:
         """The pinned unit subset, checked against its sha256; None = every unit."""

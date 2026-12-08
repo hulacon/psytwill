@@ -148,3 +148,75 @@ def test_a_datetime_where_a_date_belongs_is_refused(tmp_path):
     body = _cell().replace('added = "2026-11-27"', "added = 2026-11-27T10:00:00")
     with pytest.raises(InputError, match="YYYY-MM-DD"):
         load_pass(_write(tmp_path, body, head=head))
+
+
+# --- candidates (battery CANDIDATES, rule 6.11) ---------------------------------------
+
+
+def _candidate_pass(tmp_path, monkeypatch, done=()):
+    """A film source of three units, two of them pinned for `moten`, under a pass whose "*" covers the members."""
+    durable = tmp_path / "durable"
+    units = [extract.Unit(id=f"f{i}", out_dir=durable / "ava" / "features" / f"f{i}", inputs=[str(tmp_path / f"f{i}.mkv")])
+             for i in range(3)]
+    src = extract.Source("ava", "frames", "viz2psy", "", ["clip", "motion", "moten"], "synthetic", lambda: units)
+    ids = tmp_path / "ids.txt"
+    ids.write_text("f0\nf2\n")
+    sha = hashlib.sha256(ids.read_bytes()).hexdigest()
+    pm = load_pass(_write(tmp_path, _cell("ava", "frames") + _cell("ava", "frames", models='["moten"]', stage="screen",
+                          extra=f'units = "ids.txt"\nunits_sha256 = "{sha}"\nversion = "1.1.0"\n')))
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable, pass_=lambda: pm), raising=False)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "installed_version", lambda package: "1.1.0")
+    monkeypatch.setattr(extract, "is_done", lambda stem, *_: (stem.parent.name, stem.stem) in done)
+    return pm, src, units
+
+
+def test_a_star_cell_never_covers_a_candidate(tmp_path):
+    pm = load_pass(_write(tmp_path, _cell("friends", "frames")))
+    assert pm.cell_for("friends", "frames", "motion") is not None
+    assert pm.cell_for("friends", "frames", "moten") is None
+
+
+def test_a_candidate_runs_only_when_named_and_only_on_its_units(tmp_path, monkeypatch):
+    _, src, units = _candidate_pass(tmp_path, monkeypatch)
+    args = dict(corpus="ava", source="frames")
+    assert {m for _, _, m in extract._filtered(_run_args(**args))} == {"clip", "motion"}
+    assert [(u.id, m) for _, u, m in extract._filtered(_run_args(model="moten", **args))] == [
+        ("f0", "moten"), ("f1", "moten"), ("f2", "moten")]
+    assert extract.pass_problem(src, units[0], "moten") is None
+    assert "outside the pinned subset" in extract.pass_problem(src, units[1], "moten")
+
+
+def test_plan_names_the_positions_a_screen_still_needs(tmp_path, monkeypatch, capsys):
+    _candidate_pass(tmp_path, monkeypatch, done={("f0", "moten")})
+    assert extract.cmd_plan(_run_args(corpus="ava", source="frames")) == 0
+    out = capsys.readouterr().out
+    assert "ok, 1/2 units done; todo --unit-index 2" in out
+    assert "ava/frames             viz2psy       3      2" in out  # the source's own rows count members only
+
+
+def test_a_candidates_table_holds_its_pinned_units_and_stays_out_of_the_groups(tmp_path, monkeypatch, capsys):
+    import psytwill.features
+
+    done = {("f0", "moten"), ("f1", "moten")}
+    _candidate_pass(tmp_path, monkeypatch, done=done)
+    built = []
+    monkeypatch.setattr(psytwill.features, "build_features", lambda inputs, output: built.append((inputs, output))
+                        or {"rows": 1, "n_stimuli": 1})
+    args = _run_args(corpus=None, source=None, model="moten", allow_partial=False)
+    assert extract.cmd_aggregate(args) == 1 and built == []
+    assert "INCOMPLETE ava/frames/moten: 1/2 units done" in capsys.readouterr().out
+    done.add(("f2", "moten"))
+    assert extract.cmd_aggregate(args) == 0
+    (inputs, out), = built
+    assert [p.split("/")[-2:] for p in inputs] == [["f0", "moten.csv"], ["f2", "moten.csv"]]  # f1 is done but unpinned
+    assert out == tmp_path / "durable" / "ava" / "groups" / "candidates" / "ava_frames_moten_features.parquet"
+
+
+def test_motion_block_models_are_offered_on_films_only():
+    srcs = {s.key: s.models for s in extract.build_sources()}
+    films = {k for k, models in srcs.items() if "moten" in models}
+    assert films == {k for k, models in srcs.items() if "motion" in models} == {
+        "ava/frames", "blender/frames", "friends/frames", "movie10/frames"}
+    nsd = srcs["nsd/image"]
+    assert nsd.index("vitl14") < nsd.index("oasis") and "pose" not in nsd
