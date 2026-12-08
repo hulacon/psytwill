@@ -1356,19 +1356,32 @@ class TestArticleText:
         assert not article_text.is_home("http://x.org/a/story", cap + "https://www.x.org/b/story")
         assert not article_text.is_home("x.org/?p=12", cap + "http://x.org/?p=12")
 
+    def test_a_sites_repeated_sentences_go_and_its_copies_of_a_story_stay(self):
+        note = "Subscribe today."
+        pages = {"a": ("x.org", "One", f"Own text. {note}\nMore."), "b": ("x.org", "Two", note),
+                 "c": ("x.org", "Three", f"Third. {note}"), "d": ("y.org", "Four", note),
+                 **{f"s{k}": ("z.org", "Same story", "Told again.") for k in range(3)}}
+        out = article_text.drop_boilerplate(pages, 3)
+        assert out == {"a": "Own text.\nMore.", "b": "", "c": "Third.", "d": note,
+                       **{f"s{k}": "Told again." for k in range(3)}}
+        assert article_text.drop_boilerplate(pages, 4)["b"] == note
+        assert article_text.site("https://web.archive.org/web/20200102030405id_/http://www.x.org/a") == "x.org"
+
     def test_outcomes(self, tmp_path, monkeypatch):
         (tmp_path / "articles").mkdir()
         cap = "https://web.archive.org/web/20200102030405id_/http://x.org/"
         log = [("a", "unanswered", ""), ("a", "ok", cap + "a"), ("b", "ok", cap + "b"), ("c", "ok", cap),
-               ("d", "missing", "")]
+               ("d", "missing", ""), ("e", "ok", cap + "e")]
         (tmp_path / "articles.jsonl").write_text("".join(json.dumps(
             {"id": i, "link": f"http://x.org/{i}", "outcome": o, "capture": c}) + "\n" for i, o, c in log))
-        for i in "abc":
+        for i in "abce":
             (tmp_path / "articles" / f"{i}.html").write_text(i)
-        monkeypatch.setattr(article_text, "extract", lambda h: ("T", "Long enough." if h == b"a" else "No"))
+        monkeypatch.setattr(article_text, "extract", lambda h: (
+            "Redirect Notice" if h == b"e" else "T", "No" if h == b"b" else "Long enough."))
         assert article_text.main([str(tmp_path), "--min-chars", "5"]) == 0
         rows = stage._read_csv(tmp_path / "article_text.csv")
-        assert {r["id"]: r["outcome"] for r in rows} == {"a": "ok", "b": "short", "c": "home", "d": "missing"}
+        assert {r["id"]: r["outcome"] for r in rows} == {"a": "ok", "b": "short", "c": "home", "d": "missing",
+                                                               "e": "redirect"}
         assert [r["text"] for r in rows if r["text"]] == ["T. Long enough."]
 
 
