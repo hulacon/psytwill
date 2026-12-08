@@ -27,6 +27,7 @@ Usage:
     fetch.py blender --media-root /path/to/fit-corpus-media
     fetch.py song-describer | vidor | peterson | tvc --scratch-root /path/...
     fetch.py semeval-2022 | semeval-2026 | paraspeechcaps --scratch-root /path/...
+    fetch.py semeval-2022 --articles [--max-articles N] --scratch-root /path/...   (Internet Archive, hours)
 
 After fetching, short-file corpora are packed into units by stage.py.
 """
@@ -34,6 +35,7 @@ After fetching, short-file corpora are packed into units by stage.py.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import http.client
 import io
@@ -49,6 +51,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
+from collections import Counter
 from functools import partial
 from pathlib import Path
 
@@ -110,6 +114,11 @@ BLENDER_VIDEO_SUFFIXES = (".mov", ".mkv", ".mp4")
 SONG_DESCRIBER_RECORD = 10072001  # Song Describer (Manco et al. 2023): 2-min MTG-Jamendo excerpts, CC BY-SA
 SONG_DESCRIBER_KEYS = ("song_describer.csv", "audio_licenses.txt", "audio.zip")
 SEMEVAL_2022_RECORD = 6507872  # SemEval-2022 Task 8; links + ratings only, articles come from the Internet Archive
+WAYBACK_HOST = "web.archive.org"
+WAYBACK_PAGE = "https://web.archive.org/web/{when}id_/{link}"
+WAYBACK_CDX = "https://web.archive.org/cdx/search/cdx"
+WAYBACK_DATE = "20200115"  # the rated articles start at New Year 2020: early captures, before pages die
+WAYBACK_WAIT = 4  # seconds between archive requests
 SEMEVAL_2022_KEYS = ("semeval-2022_task8_train-data_batch.csv", "final_eval_data.csv")
 # GitHub-hosted corpora, pinned to a commit: every file is checked against that commit's git blob id.
 GITHUB_CORPORA = {
@@ -659,6 +668,115 @@ def fetch_semeval_2022(scratch_root: Path) -> Path:
     return _fetch_zenodo_corpus("semeval-2022", SEMEVAL_2022_RECORD, SEMEVAL_2022_KEYS, scratch_root)
 
 
+def semeval_2022_articles(corpus_dir: Path) -> dict[str, str]:
+    """``{article id: link}`` of the English-English pairs. The id is a hash of the link: the ids inside a pair id
+    are not unique (some name two unrelated articles)."""
+    import csv
+
+    links = set()
+    for key in SEMEVAL_2022_KEYS:
+        with (corpus_dir / key).open(newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r["url1_lang"] == r["url2_lang"] == "en":
+                    links |= {r["link1"], r["link2"]}
+    out = {hashlib.sha1(link.encode("utf-8")).hexdigest()[:12]: link for link in sorted(links)}
+    if len(out) != len(links) or not all(links):
+        raise SystemExit("semeval-2022: an empty link, or two links share an id")
+    return out
+
+
+class _StayInArchive(urllib.request.HTTPRedirectHandler):
+    """A redirect out of the archive is a miss: the live site is not the page that was rated."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).hostname != WAYBACK_HOST:
+            raise urllib.error.HTTPError(req.full_url, 404, "redirects out of the archive", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _archive_get(url: str, attempts: int = 8) -> tuple[int, str, bytes]:
+    """(status, final URL, body) of one archive request, WAYBACK_WAIT seconds after the last. A refusal to
+    serve (429, 5xx, a dropped connection) is retried with a growing wait; any other 4xx is the answer."""
+    opener = urllib.request.build_opener(_StayInArchive)
+    error: Exception | None = None
+    for k in range(attempts):
+        time.sleep(WAYBACK_WAIT if k == 0 else min(60 * k, 300))
+        try:
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "psytwill-fitcorpus"}),
+                             timeout=TIMEOUT) as r:
+                return r.status, r.geturl(), r.read()
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                return e.code, url, b""
+            error = e
+        except TRANSFER_ERRORS as e:
+            error = e
+    print(f"  no answer after {attempts} attempts ({error}): {url}", flush=True)
+    return 0, url, b""
+
+
+def wayback_page(link: str) -> tuple[str, str, bytes]:
+    """(outcome, capture URL, HTML) of a link's capture nearest WAYBACK_DATE, as archived (``id_``: no toolbar).
+    If that capture is an error page, the nearest one archived as a 200 HTML page is taken instead, for the link
+    and then for the link without its query. ``outcome``: ok | missing | unanswered (worth another run)."""
+    link = urllib.parse.quote(link.split("#")[0].strip(), safe="%/:=&?~+!$,;'@()*[]")
+    status, final, body = _archive_get(WAYBACK_PAGE.format(when=WAYBACK_DATE, link=link))
+    answered = status != 0
+    if status == 200 and body:
+        return "ok", final, body
+    for target in dict.fromkeys((link, link.split("?")[0])):
+        query = urllib.parse.urlencode({"url": target, "closest": WAYBACK_DATE, "sort": "closest", "limit": 1,
+                                        "fl": "timestamp,original"})
+        status, _, body = _archive_get(f"{WAYBACK_CDX}?{query}&filter=statuscode:200&filter=mimetype:text/html")
+        answered &= status != 0
+        hit = body.decode("utf-8", "replace").split()
+        if status != 200 or len(hit) != 2:
+            continue
+        status, final, body = _archive_get(WAYBACK_PAGE.format(when=hit[0], link=hit[1]))
+        answered &= status != 0
+        if status == 200 and body:
+            return "ok", final, body
+    return "missing" if answered else "unanswered", "", b""
+
+
+def fetch_semeval_2022_articles(scratch_root: Path, limit: int | None = None) -> Path:
+    """The rated articles' archived pages, ``semeval-2022/articles/<id>.html``, and ``articles.jsonl``, one line per
+    article asked for. One request at a time; a rerun asks only for what has no page and no final answer."""
+    corpus_dir = fetch_semeval_2022(scratch_root)
+    pages, log = corpus_dir / "articles", corpus_dir / "articles.jsonl"
+    pages.mkdir(exist_ok=True)
+    seen = {}
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            seen[r["id"]] = r["outcome"]
+    articles = semeval_2022_articles(corpus_dir)
+    todo = [i for i in sorted(articles)  # hash order, so a pilot is a sample
+            if seen.get(i) not in ("ok", "missing")][:limit]
+    print(f"semeval-2022: {len(articles)} articles, {len(todo)} to ask for", flush=True)
+    with log.open("a", encoding="utf-8") as f:
+        for k, i in enumerate(todo, 1):
+            outcome, capture, body = wayback_page(articles[i])
+            if outcome == "ok":
+                if body[:2] == b"\x1f\x8b":  # some captures are replayed as they were sent, compressed
+                    try:
+                        body = gzip.decompress(body)
+                    except (OSError, EOFError, zlib.error):
+                        outcome = "missing"  # a damaged capture
+            if outcome == "ok":
+                tmp = pages / f"{i}.part"
+                tmp.write_bytes(body)
+                tmp.rename(pages / f"{i}.html")
+            seen[i] = outcome
+            f.write(json.dumps({"id": i, "link": articles[i], "outcome": outcome, "capture": capture,
+                                "bytes": len(body)}) + "\n")
+            f.flush()
+            if k % 50 == 0 or k == len(todo):
+                print(f"  {k}/{len(todo)}: " + ", ".join(f"{n} {o}" for o, n in Counter(seen.values()).items()),
+                      flush=True)
+    return pages
+
+
 def fetch_vidor(scratch_root: Path) -> Path:
     """VidOR annotations and videos, train + validation (~29 GB), unpacked under ``vidor/``."""
     corpus_dir = scratch_root / "vidor"
@@ -886,6 +1004,9 @@ def main(argv: list[str] | None = None) -> int:
         "--clotho-splits", default=",".join(CLOTHO_DEFAULT_SPLITS),
         help=f"comma-separated clotho splits (default: {','.join(CLOTHO_DEFAULT_SPLITS)})",
     )
+    parser.add_argument("--articles", action="store_true",
+                        help="semeval-2022: also fetch the rated articles' pages from the Internet Archive (hours)")
+    parser.add_argument("--max-articles", type=int, default=None, help="semeval-2022 --articles: a pilot's size")
     parser.add_argument("--draw-table", type=Path, default=None, help="coco: the pinned draws (draw.py coco)")
     args = parser.parse_args(argv)
 
@@ -922,6 +1043,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.draw_table is None:
             raise SystemExit("coco fetches a pinned draw: pass --draw-table (draw.py coco writes it)")
         fetch_coco(resolve_root(args.scratch_root, "PSYTWILL_FITCORPUS_SCRATCH", "scratch"), args.draw_table)
+        return 0
+    if args.corpus == "semeval-2022" and args.articles:
+        fetch_semeval_2022_articles(resolve_root(
+            args.scratch_root, "PSYTWILL_FITCORPUS_SCRATCH", "scratch"), args.max_articles)
         return 0
     if args.corpus == "blender":
         fetch_blender(resolve_root(

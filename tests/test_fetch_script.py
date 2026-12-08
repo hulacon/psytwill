@@ -1,9 +1,11 @@
 """Offline checks on scripts/fitcorpus/fetch.py helpers (no network)."""
 
+import gzip
 import hashlib
 import http.client
 import importlib.util
 import io
+import json
 import ssl
 import zipfile
 from pathlib import Path
@@ -352,3 +354,62 @@ class TestParaSpeechCapsMedia:
         monkeypatch.setattr(fetch, "EXPRESSO_BYTES", 1)
         with pytest.raises(SystemExit, match="the file changed"):
             fetch._fetch_expresso(tmp_path / "x", {"audio_48khz/read/b.wav"})
+
+
+class TestSemeval2022Articles:
+    """The rated articles come from the Internet Archive only; every article asked for leaves a line."""
+
+    PAIRS = "url1_lang,url2_lang,pair_id,link1,link2\n"
+
+    @pytest.fixture
+    def corpus(self, tmp_path, monkeypatch):
+        d = tmp_path / "semeval-2022"
+        d.mkdir()
+        a, b = fetch.SEMEVAL_2022_KEYS
+        (d / a).write_text(self.PAIRS + "en,en,11_22,http://x.org/a?p=1,http://x.org/b\nde,en,33_44,c,d\n")
+        (d / b).write_text(self.PAIRS + "en,en,11_55,http://x.org/a?p=1,http://x.org/e#top\n")
+        monkeypatch.setattr(fetch, "fetch_semeval_2022", lambda root: d)
+        monkeypatch.setattr(fetch.time, "sleep", lambda s: None)
+        return d
+
+    def test_only_english_pairs_and_one_id_per_link(self, corpus):
+        assert sorted(fetch.semeval_2022_articles(corpus).values()) == [
+            "http://x.org/a?p=1", "http://x.org/b", "http://x.org/e#top"]
+        # the source reuses an article id for an unrelated link: still two articles
+        (corpus / fetch.SEMEVAL_2022_KEYS[1]).write_text(self.PAIRS + "en,en,11_55,http://other.org,http://x.org/b\n")
+        assert len(fetch.semeval_2022_articles(corpus)) == 3
+
+    def test_an_archived_error_page_falls_back_to_the_nearest_good_capture(self, corpus, tmp_path, monkeypatch):
+        asked = []
+
+        def get(url, attempts=8):
+            asked.append(url)
+            if url.startswith(fetch.WAYBACK_CDX):
+                # /a is archived only without its query; /b never as a page
+                return 200, url, b"20200102030405 http://x.org/a\n" if "url=http%3A%2F%2Fx.org%2Fa&" in url else b""
+            if "/20200102030405id_/" in url:
+                return 200, url, gzip.compress(b"<p>a</p>")
+            return (200, url, b"<p>e</p>") if url.endswith("/e") else (404, url, b"")
+
+        monkeypatch.setattr(fetch, "_archive_get", get)
+        pages = fetch.fetch_semeval_2022_articles(tmp_path)
+        log = {r["link"][13]: r for r in map(json.loads, (corpus / "articles.jsonl").read_text().splitlines())}
+        assert {k: r["outcome"] for k, r in log.items()} == {"a": "ok", "b": "missing", "e": "ok"}
+        assert {p.name: p.read_bytes() for p in pages.iterdir()} == {
+            f"{log['a']['id']}.html": b"<p>a</p>", f"{log['e']['id']}.html": b"<p>e</p>"}
+        assert all(u.startswith("https://web.archive.org/") for u in asked)
+        n = len(asked)
+        fetch.fetch_semeval_2022_articles(tmp_path)
+        assert len(asked) == n  # a page and a miss are both final
+
+    def test_no_answer_is_asked_again(self, corpus, tmp_path, monkeypatch):
+        monkeypatch.setattr(fetch, "_archive_get", lambda url, attempts=8: (0, url, b""))
+        fetch.fetch_semeval_2022_articles(tmp_path, 1)
+        monkeypatch.setattr(fetch, "_archive_get", lambda url, attempts=8: (200, url, b"<p>x</p>"))
+        assert len(list(fetch.fetch_semeval_2022_articles(tmp_path).iterdir())) == 3
+
+    def test_a_redirect_out_of_the_archive_is_refused(self):
+        h, req = fetch._StayInArchive(), fetch.urllib.request.Request("https://web.archive.org/web/1id_/http://x.org")
+        assert h.redirect_request(req, None, 302, "", {}, "https://web.archive.org/web/2id_/http://x.org")
+        with pytest.raises(fetch.urllib.error.HTTPError, match="out of the archive"):
+            h.redirect_request(req, None, 302, "", {}, "http://x.org/")

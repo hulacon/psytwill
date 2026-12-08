@@ -6,6 +6,11 @@ commit per version.
 ## Unreleased
 
 ### Added
+- **SemEval-2022 Task 8, the L metric development set.** The record holds links and ratings only.
+  `fetch.py semeval-2022 --articles` gets each English article's page from the Internet Archive (the capture nearest
+  New Year 2020; one request at a time, resumable, never the live site). `article_text.py` turns the pages into text
+  (needs trafilatura). `stage.py semeval-2022` stages the articles and `inputs/pairs.csv`, reading no rating;
+  `extract.py` has `text` and `sentence` sources. Articles are keyed by link: the source's own ids repeat.
 - **SemEval-2026 Task 4, the L metric set.** `stage.py semeval-2026 --split dev|test` stages the Track A stories
   (id = a hash of the text, so a story shared by two triples or two splits has one id) and `inputs/triples.csv`.
   It reads no label. `extract.py` scores them whole (`text`) and one sentence per chunk (`sentence`).
