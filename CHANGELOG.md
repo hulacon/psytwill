@@ -5,6 +5,11 @@ commit per version.
 
 ## Unreleased
 
+## 0.92.1 — 2026-12-09
+
+### Fixed
+- `fetch.py semeval-2022 --articles`: a rerun asks for links never asked before those that went unanswered. Each unanswered link can spend ~25 min per request in retries, so a rerun in hash order could spend its whole time limit on the same few dead links.
+
 ## 0.92.0 — 2026-12-08
 
 ### Added
