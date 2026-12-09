@@ -751,8 +751,10 @@ def fetch_semeval_2022_articles(scratch_root: Path, limit: int | None = None) ->
             r = json.loads(line)
             seen[r["id"]] = r["outcome"]
     articles = semeval_2022_articles(corpus_dir)
-    todo = [i for i in sorted(articles)  # hash order, so a pilot is a sample
-            if seen.get(i) not in ("ok", "missing")][:limit]
+    # hash order, so a pilot is a sample; links never asked come before those that went unanswered, which can
+    # each take ~25 min of retries per request and would otherwise hold a rerun on the same few dead links
+    todo = sorted((i for i in articles if seen.get(i) not in ("ok", "missing")),
+                  key=lambda i: (i in seen, i))[:limit]
     print(f"semeval-2022: {len(articles)} articles, {len(todo)} to ask for", flush=True)
     with log.open("a", encoding="utf-8") as f:
         for k, i in enumerate(todo, 1):

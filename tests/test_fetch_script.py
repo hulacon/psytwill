@@ -408,6 +408,16 @@ class TestSemeval2022Articles:
         monkeypatch.setattr(fetch, "_archive_get", lambda url, attempts=8: (200, url, b"<p>x</p>"))
         assert len(list(fetch.fetch_semeval_2022_articles(tmp_path).iterdir())) == 3
 
+    def test_a_rerun_asks_new_links_before_unanswered_ones(self, corpus, tmp_path, monkeypatch):
+        ids = sorted(fetch.semeval_2022_articles(corpus))
+        monkeypatch.setattr(fetch, "_archive_get", lambda url, attempts=8: (0, url, b""))
+        fetch.fetch_semeval_2022_articles(tmp_path, 1)  # the first id, unanswered
+        asked = []
+        monkeypatch.setattr(fetch, "wayback_page", lambda link: (asked.append(link), ("missing", "", b""))[1])
+        fetch.fetch_semeval_2022_articles(tmp_path)
+        links = fetch.semeval_2022_articles(corpus)
+        assert asked == [links[i] for i in ids[1:] + ids[:1]]
+
     def test_a_redirect_out_of_the_archive_is_refused(self):
         h, req = fetch._StayInArchive(), fetch.urllib.request.Request("https://web.archive.org/web/1id_/http://x.org")
         assert h.redirect_request(req, None, 302, "", {}, "https://web.archive.org/web/2id_/http://x.org")
