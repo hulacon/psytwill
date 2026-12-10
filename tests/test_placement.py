@@ -394,3 +394,42 @@ def test_class_keeps_on_shared_held_out_rows_equals_its_own_concatenation(gated,
     fit_block(sp, ["a", "b", "c"], block="T", nulls=nulls, n_splits=3, k_schedule=(2, 4, 8),
               member_gates=GATES_GIVEN, corpora=corpora, corpus_weights=weights)
     assert len(calls) == len(set(calls)) >= 3
+
+
+class TestNoneClass:
+    """Rows with no member present: a declared class (`none`, k' 0) when every member is gated."""
+
+    def _census(self, gates, corpora=None):
+        from psytwill.placement import row_census
+
+        bm = _small_map()
+        pc = placement_contract(bm, gates=gates, gate_table=TABLE)
+        on = np.arange(10) % 5 != 0  # rows 0 and 5: no member present
+        present = {"a": on, "b": on & (np.arange(10) % 2 == 0)}
+        return pc, row_census(pc, bm, 2, present, corpora)
+
+    def test_every_member_gated(self):
+        from psytwill.placement import NONE_CLASS, none_declared
+
+        pc, cen = self._census({"a": ("g1",), "b": ("g2",)}, ["x"] * 5 + ["y"] * 5)
+        assert none_declared(pc) and NONE_CLASS not in [c["name"] for c in pc["classes"]]
+        assert cen["classes"][NONE_CLASS]["n_rows"] == 2
+        assert cen["classes"][NONE_CLASS]["per_corpus"] == {"x": 1, "y": 1}
+        assert cen["classes"][NONE_CLASS]["share"] == pytest.approx(.2)
+        assert cen["undeclared"] == [] and cen["n_rows_undeclared"] == 0
+        assert sum(v["n_rows"] for v in cen["classes"].values()) == cen["n_rows"] == 10
+
+    def test_an_ungated_member_keeps_the_all_absent_pattern_undeclared(self):
+        from psytwill.placement import NONE_CLASS, none_declared
+
+        pc, cen = self._census({"a": (), "b": ("g1",)})
+        assert not none_declared(pc) and NONE_CLASS not in cen["classes"]
+        assert [(u["absent"], u["n_rows"], u["k_prime_stable"]) for u in cen["undeclared"]] == [(["a", "b"], 2, None)]
+
+    def test_pattern_name(self):
+        from psytwill.placement import _pattern_name
+
+        gated = {"member_gates": {"a": ["g1"], "b": ["g2"]}, "classes": []}
+        assert _pattern_name(gated, [], ["a", "b"]) == "none"
+        assert _pattern_name({**gated, "member_gates": {"a": [], "b": ["g2"]}}, [], ["a", "b"]) == "undeclared"
+        assert _pattern_name(None, [], ["a", "b"]) == "undeclared"

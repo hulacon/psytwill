@@ -37,7 +37,10 @@ Two things need the fit's rows and are written by ``fit_block``:
 - **the row census** (rule 5.6, fit-corpus placement reported): each fit
   row's presence pattern against the declared classes, pooled and per corpus.
   A pattern that is no declared class (a `missing` null, or a row breaking a
-  declared implication) is listed with its own k'.
+  declared implication) is listed with its own k'. A row with **no** member
+  present is the declared class :data:`NONE_CLASS` (k' 0, unplaced) when
+  every member is gated, since the gates then reach it (all off); with an
+  ungated member it is undeclared.
 
 While V[present, :j] is tall, adding a column never raises its smallest
 singular value or lowers its largest (interlacing), so s_min is
@@ -67,6 +70,9 @@ STABLE_COND_MAX = 2.3
 EXISTS_TOL = 1e-8
 #: more gates than this would enumerate too many classes to read
 MAX_GATES = 12
+#: the census class of rows with no member present, when every member is gated
+#: (:func:`none_declared`); it places nothing (k' 0), so it is no contract class
+NONE_CLASS = "none"
 
 
 @dataclass(frozen=True)
@@ -249,6 +255,20 @@ def placement_contract(bm, k: int | None = None, *, gates: Mapping[str, Sequence
     }
 
 
+def none_declared(contract: dict | None) -> bool:
+    """Whether a row with no member present is a declared pattern: every member is gated.
+
+    The empty gate set is closed under ``implies``, and with it on only the
+    ungated members are present; so the all-absent pattern is reachable by the
+    declared gates exactly when no member is ungated. :func:`gate_classes`
+    drops that class (it places nothing); the census counts its rows as
+    :data:`NONE_CLASS`. Read from the contract's ``member_gates``, so a
+    manifest written before this rule reads the same.
+    """
+    mg = (contract or {}).get("member_gates") or {}
+    return bool(mg) and all(len(v) > 0 for v in mg.values())
+
+
 def class_of(contract: dict, present: Sequence[str]) -> dict | None:
     """The contract's class whose present members are exactly ``present`` (None: no declared class)."""
     want = set(present)
@@ -261,7 +281,9 @@ def row_census(contract: dict, bm, k: int, present: Mapping[str, np.ndarray],
 
     ``present`` is {member: bool per row}. Returns rows per class, pooled and
     (with ``corpora``, one label per row, naming two or more) per corpus, and
-    every undeclared pattern with its rows and its own k'.
+    every undeclared pattern with its rows and its own k'. When every member is
+    gated (:func:`none_declared`), ``classes`` also holds :data:`NONE_CLASS`:
+    the rows with no member present, which no k places.
     """
     members = list(bm.members)
     P = np.column_stack([np.asarray(present[m], dtype=bool) for m in members])
@@ -272,16 +294,20 @@ def row_census(contract: dict, bm, k: int, present: Mapping[str, np.ndarray],
         raise SpaceError(f"corpora names {corp.shape[0]} rows; the presence masks hold {P.shape[0]}")
     names = sorted(set(corp.tolist())) if corp is not None and len(set(corp.tolist())) > 1 else []
     by_class = {c["name"]: {"n_rows": 0, "per_corpus": {n: 0 for n in names}} for c in contract["classes"]}
+    none_ok = none_declared(contract)
+    if none_ok:
+        by_class[NONE_CLASS] = {"n_rows": 0, "per_corpus": {n: 0 for n in names}}
     undeclared = []
     for p, pat in enumerate(pats):
         on = [m for m, v in zip(members, pat) if v]
         rows = inv == p
         per = {n: int((rows & (corp == n)).sum()) for n in names}
         cls = class_of(contract, on)
-        if cls is not None:
-            by_class[cls["name"]]["n_rows"] += int(counts[p])
+        name = cls["name"] if cls is not None else (NONE_CLASS if none_ok and not on else None)
+        if name is not None:
+            by_class[name]["n_rows"] += int(counts[p])
             for n in names:
-                by_class[cls["name"]]["per_corpus"][n] += per[n]
+                by_class[name]["per_corpus"][n] += per[n]
             continue
         kp = k_prime(bm, on, k, cond_max=cond_max) if on else None
         undeclared.append({"absent": [m for m, v in zip(members, pat) if not v], "n_rows": int(counts[p]),
@@ -370,7 +396,9 @@ def _pattern_name(contract: dict | None, present: Sequence[str], members: Sequen
     if set(present) == set(members):
         return "complete"
     cls = class_of(contract, present) if contract else None
-    return cls["name"] if cls is not None else "undeclared"
+    if cls is not None:
+        return cls["name"]
+    return NONE_CLASS if not present and none_declared(contract) else "undeclared"
 
 
 def place_at_k_prime(fit, spaces: Mapping, absent: Mapping[str, set] | None = None) -> Placed:

@@ -318,7 +318,11 @@ def split_members(models: Sequence[str]) -> list[str]:
 # map from the block's scores at k, with `covered` and `estimator`; curve rows
 # with `role` "target". `fixed_k_capped` ({asked, used}, else null): a
 # `fixed_k` above the concatenation's rank lowered to it (`cap_fixed_k`).
-SPACE_SCHEMA_VERSION = "1.25"
+# 1.26: `placement.census.classes` holds `none` (rows with no member present)
+# when every member is gated: the declared gates reach that pattern, so it is
+# no longer listed as undeclared (`psytwill.placement.none_declared`, read
+# from `member_gates`, so older manifests read the same at the card).
+SPACE_SCHEMA_VERSION = "1.26"
 TARGET_ROW_MODES = ("narrow", "block")
 WINDOW_SOURCES = ("sidecar", "battery", "undeclared")
 

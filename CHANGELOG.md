@@ -5,6 +5,18 @@ commit per version.
 
 ## Unreleased
 
+## 0.96.0 — 2026-12-10
+
+### Fixed
+- **Rows with every gate off are a declared class, not undeclared (rule 5.4 census).** When every member of a block
+  is gated, a row with no member present is reachable by the declared gates (all off), but `gate_classes` drops
+  that class because it places nothing, so the fit-row census filed those rows as an undeclared pattern. In a
+  one-member gated block (e.g. `motion` under `motion_energy`) every gated row was reported that way, which reads
+  as a gate-audit failure. The census now counts them as the class `none` (k′ 0, unplaced), and
+  `release project` names their `<prefix>_gate_class` `none`. With an ungated member the all-absent pattern stays
+  undeclared. The card reads older manifests the same way (from their `member_gates`). No fit number changes.
+  Space schema 1.26.
+
 ## 0.95.0 — 2026-12-10
 
 ### Added

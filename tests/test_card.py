@@ -149,3 +149,31 @@ def test_placed_share_counts_rows_in_no_declared_class():
     row = [l for l in _placement_lines(m) if l.startswith("| c1 ")][0]
     # placed: 90 (ungated) + 3 (undeclared pattern with k' > 0) of 100; 5 rows in no declared class
     assert row == "| c1 | 93 | 100 | 0.930 **< .95** | 5 |"
+
+
+def _one_gated_member_manifest(census):
+    return {"placement": {"rule": "5.4", "cond_max": 2.3, "battery_version": "0.8",
+                          "member_gates": {"motion": ["motion_energy"]},
+                          "classes": [{"name": "complete", "gates": ["motion_energy"], "absent": [],
+                                       "k_prime_exists": 5, "k_prime_stable": 5, "cond_at_k_prime_stable": 1.0}],
+                          "census": census}}
+
+
+@pytest.mark.parametrize("census", [
+    # written before the `none` class: the all-absent rows were filed as undeclared
+    {"n_rows": 100, "classes": {"complete": {"n_rows": 92, "per_corpus": {"c1": 92}, "share": .92}},
+     "undeclared": [{"absent": ["motion"], "n_rows": 8, "per_corpus": {"c1": 8}, "k_prime_stable": None}],
+     "n_rows_undeclared": 8},
+    # written with it (space schema 1.26)
+    {"n_rows": 100, "classes": {"complete": {"n_rows": 92, "per_corpus": {"c1": 92}, "share": .92},
+                                "none": {"n_rows": 8, "per_corpus": {"c1": 8}, "share": .08}},
+     "undeclared": [], "n_rows_undeclared": 0},
+], ids=["old", "new"])
+def test_rows_with_every_gate_off_are_the_none_class_not_undeclared(census):
+    from psytwill.card import _placement_lines
+
+    lines = _placement_lines(_one_gated_member_manifest(census))
+    assert "| none | every gate off | motion | 0 | 0 | — | 8 | 0.080 |" in lines
+    # counted as rows, not placed, and not as rows in no declared class
+    assert [l for l in lines if l.startswith("| c1 ")] == ["| c1 | 92 | 100 | 0.920 **< .95** | 0 |"]
+    assert not any(l.strip().startswith("Rows in no declared class") for l in lines)
