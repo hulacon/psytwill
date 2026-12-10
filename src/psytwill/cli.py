@@ -1346,6 +1346,10 @@ def _print_placement(pl: dict, k: int, *, census: bool = True) -> None:
               + (f"  {share:6.1%} of fit rows" if share is not None else "")
               + (f"  least kept {low[0][1]} {low[0][0]:.3f}" if low else "")
               + (f"  absent: {', '.join(c['absent'])}" if c["absent"] else ""))
+    none = cen.get("none")
+    if none is not None:
+        print(f"  {'none':<22} k' {0:>4} of {k} (every gate off: no member present, unplaced)"
+              + (f"  {none['share']:6.1%} of fit rows" if none.get("share") is not None else ""))
     und = (pl.get("census") or {}).get("undeclared") or [] if census else []
     for u in und[:10]:
         print(f"  UNDECLARED pattern (absent {', '.join(u['absent']) or 'none'}): {u['n_rows']} fit rows, "

@@ -113,6 +113,8 @@ def _f(x, nd=3) -> str:
 
 
 def _placement_lines(manifest: dict) -> list[str]:
+    from psytwill.placement import NONE_CLASS, none_declared
+
     p = manifest.get("placement")
     if not p:
         return ["No placement record (fitted before the placement contract, rule 5.4)."]
@@ -125,6 +127,20 @@ def _placement_lines(manifest: dict) -> list[str]:
         lines.append(f"| {c['name']} | {', '.join(c.get('gates') or []) or '—'} | {', '.join(c.get('absent') or []) or '—'} "
                      f"| {c.get('k_prime_exists')} | {c.get('k_prime_stable')} | {_f(c.get('cond_at_k_prime_stable'))} "
                      f"| {cs.get('n_rows', '—')} | {_f(cs.get('share'))} |")
+    census = dict(census)
+    undeclared = list((p.get("census") or {}).get("undeclared") or [])
+    if none_declared(p) and NONE_CLASS not in census:
+        # a manifest from before the `none` class: its all-absent pattern was filed as undeclared
+        members = set(p.get("member_gates") or {})
+        for pat in [u for u in undeclared if set(u.get("absent") or []) == members]:
+            undeclared.remove(pat)
+            census[NONE_CLASS] = {"n_rows": pat["n_rows"], "per_corpus": dict(pat.get("per_corpus") or {})}
+    if NONE_CLASS in census:
+        n_all = (p.get("census") or {}).get("n_rows")
+        cs = census[NONE_CLASS]
+        share = cs.get("share", cs["n_rows"] / n_all if n_all else None)
+        lines.append(f"| {NONE_CLASS} | every gate off | {', '.join(p.get('member_gates') or {})} | 0 | 0 | — "
+                     f"| {cs['n_rows']} | {_f(share)} |")
     placed = {c["name"]: bool(c.get("k_prime_stable")) for c in p.get("classes") or []}
     per_corpus: dict = defaultdict(lambda: [0, 0, 0])  # placed, rows, rows in no declared class
     for name, cs in census.items():
@@ -134,7 +150,7 @@ def _placement_lines(manifest: dict) -> list[str]:
             if placed.get(name):
                 per_corpus[corpus][0] += int(n)
     # rows in no declared class (rule 5.4 (d)) count too: placed at their own pattern's stable k'
-    for pat in (p.get("census") or {}).get("undeclared") or []:
+    for pat in undeclared:
         for corpus, n in (pat.get("per_corpus") or {}).items():
             per_corpus[corpus][1] += int(n)
             per_corpus[corpus][2] += int(n)
@@ -147,7 +163,7 @@ def _placement_lines(manifest: dict) -> list[str]:
         for corpus, (ok, n, und) in sorted(per_corpus.items()):
             lines.append(f"| {corpus} | {ok} | {n} | {_f(ok / n if n else None)}"
                          f"{'' if not n or ok / n >= .95 else ' **< .95**'} | {und} |")
-    und = (p.get("census") or {}).get("n_rows_undeclared")
+    und = sum(int(u["n_rows"]) for u in undeclared)
     if und:
         lines.append(f"\nRows in no declared class: {und}.")
     return lines
