@@ -5,6 +5,19 @@ commit per version.
 
 ## Unreleased
 
+## 0.95.0 — 2026-12-10
+
+### Added
+- **Declared sets are enforced (rule 6.1).** A candidate's `columns` list and its gap `targets`, and the new
+  optional `[rescue] targets`, must equal the evidence's columns and targets: `decide` refuses evidence read on
+  more, fewer or other names, since a family read on fewer than the prereg named loosens its correction. Unknown
+  `gap` keys are refused (`name`, `register`, `form`, `targets`, `note`).
+
+### Fixed
+- **A one-member block** (e.g. a block whose only member is one model) no longer gets a leave-one-out fit with an
+  empty block. `plan` writes none and `decide` keeps the member as `sole_member`. Candidate coverage fits are
+  unchanged. Membership schema 1.2.
+
 ## 0.94.0 — 2026-12-10
 
 ### Added

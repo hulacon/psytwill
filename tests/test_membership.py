@@ -334,3 +334,53 @@ def test_prereg_candidate_members_and_waived_validity(world, tmp_path):
     assert cf["targets"] == ["pose_people", "pose_pair"]
     assert cf["argv"][cf["argv"].index("--targets") + 1] == "pose_people,pose_pair"
     assert not any("validity/pose.json" in x for x in pl["evidence_always_needed"])
+
+
+def test_evidence_must_cover_exactly_the_declared_columns_and_targets(world):
+    tmp, base, cand_t = world
+    p = _prereg(tmp, base, cand_t)
+    p.write_text(p.read_text().replace('gap = { name = "gap f", register = "dev_rows" }',
+                                       'gap = { name = "gap f", register = "dev_rows", targets = ["t", "u"] }'))
+    plan(p)
+    _run(tmp / "pass" / "fits.txt")
+    _evidence(tmp, rescue_pass={"a": True, "b": False, "c": False})
+    _run(tmp / "pass" / "fits_joint.txt") if (tmp / "pass" / "fits_joint.txt").exists() else None
+    with pytest.raises(SpaceError, match=r"gap of 'f': evidence targets differ.*missing \['u'\]"):
+        decide(tmp / "pass" / "plan.json")
+    ev = tmp / "pass" / "evidence"
+    (ev / "gap" / "f.json").write_text(json.dumps({"kind": "gap", "candidate": "f", "register": "dev_rows",
+        "targets": [{"target": "t", "p": 0.001, "gain": 0.02}, {"target": "u", "p": 0.5, "gain": 0.0}]}))
+    (ev / "validity" / "f.json").write_text(json.dumps({"kind": "validity", "candidate": "f", "columns": [
+        {"column": "f_00", "p_perm": 0.001, "item_level": True, "beyond_nearest": True},
+        {"column": "f_01", "p_perm": 0.001, "item_level": True, "beyond_nearest": True}]}))
+    with pytest.raises(SpaceError, match=r"validity of 'f'.*extra \['f_01'\]"):
+        decide(tmp / "pass" / "plan.json")
+    bad = tmp / "bad.toml"
+    bad.write_text(p.read_text().replace('targets = ["t", "u"]', 'sections = ["t"]'))
+    with pytest.raises(SpaceError, match="unknown gap keys"):
+        load_prereg(bad)
+
+
+def test_a_one_member_block_keeps_its_member_without_a_fit(tmp_path):
+    pytest.importorskip("pyarrow")
+    rng = np.random.default_rng(5)
+    W = lambda r, c: rng.normal(size=(r, c))  # noqa: E731
+    path = _table(tmp_path / "all.parquet", rng, {"a": ("z", W(2, 6)), "f": ("v", W(3, 4))}, {"z": 2, "v": 3})
+    df = pd.read_parquet(path)
+    base_t, cand_t = tmp_path / "corp_audio_frames_features.parquet", tmp_path / "cand_audio_frames_features.parquet"
+    df[df.model == "a"].to_parquet(base_t, index=False)
+    df[df.model == "f"].to_parquet(cand_t, index=False)
+    out = tmp_path / "space"
+    assert main(["space", "fit", "--features", str(base_t), "--members", "a", "--block", "T",
+                 "--key", "stimulus_id,time", "--window", "0.5", "--groups-from-label", "--k-schedule", "1,2",
+                 "--n-splits", "3", "-o", str(out), "--stem", "T"]) == 0
+    text = _prereg(tmp_path, out / "T.json", cand_t, nameable=("a",), rescue=False)
+    text.write_text("\n".join(text.read_text().split("[[candidate]]")[:1]) + "[[candidate]]"
+                    + text.read_text().split("[[candidate]]")[2])
+    pl = json.loads(plan(text).read_text())
+    assert [f["id"] for f in pl["fits"]] == ["cand__f"]
+    _run(tmp_path / "pass" / "fits.txt")
+    _evidence(tmp_path, rescue_pass={})
+    doc = json.loads(decide(tmp_path / "pass" / "plan.json").read_text())
+    assert doc["incumbents"]["a"]["reason"] == "sole_member" and doc["incumbents"]["a"]["disposition"] == "keep"
+    assert doc["candidates"]["f"]["disposition"] == "admit"
