@@ -125,6 +125,11 @@ class CorpusSpec:
     #: Non-empty = no longer used, and why. The key stays registered so ids
     #: already minted under it still parse.
     dropped: str = ""
+    #: True when one staged root holds units of more than one split (fit units
+    #: beside development units, say). Its ``inputs/unit_splits.csv`` then names
+    #: each unit's split, and ``extract.py aggregate`` puts only the units of the
+    #: ``fit`` roles' split into the group tables a fit reads.
+    unit_splits: bool = False
 
     def overlap(self, member: str) -> MemberOverlap:
         """The declared overlap for ``member`` (its own entry, else ``*``, else unchecked)."""
@@ -254,8 +259,10 @@ CORPORA: dict[str, CorpusSpec] = {
             serves="A, L and D fit rows; V<->A coupling register; external brains (dev episodes)",
             licence="commercial media; never redistributed",
             media="manual",
-            roles=(_r("fit", "A"), _r("fit", "L"), _r("fit", "D"), _r("register", "VA"),
-                   _r("screen", "V"), _r("brain", "V", "dev-episodes"), _r("brain", "A", "dev-episodes")),
+            roles=(_r("fit", "A", "fit-episodes"), _r("fit", "L", "fit-episodes"), _r("fit", "D", "fit-episodes"),
+                   _r("register", "VA"), _r("screen", "V"), _r("brain", "V", "dev-episodes"),
+                   _r("brain", "A", "dev-episodes")),
+            unit_splits=True,
         ),
         CorpusSpec(
             "movie10",
@@ -489,8 +496,16 @@ def _validate_registry(corpora: dict[str, CorpusSpec]) -> None:
                 bad.append(f"overlap {o.member}: `present` names the split it covers, and only `present` does")
         if spec.dropped and spec.roles:
             bad.append("a dropped corpus declares no roles")
+        if spec.unit_splits and len(fit_split(spec)) != 1:
+            bad.append("a corpus with unit_splits names one fit split, not `all`, in every fit role")
         if bad:
             raise CorpusError(f"corpus {key!r}: " + "; ".join(bad))
+
+
+def fit_split(spec: CorpusSpec) -> set[str]:
+    """The splits a corpus's ``fit`` roles name, without ``all``; empty when any names ``all``."""
+    splits = {r.split for r in spec.roles if r.kind == "fit"}
+    return set() if "all" in splits else splits
 
 
 _validate_registry(CORPORA)

@@ -67,6 +67,14 @@ writes its own table under ``<corpus>/groups/candidates/``:
 
     extract.py run --corpus friends --source frames --model moten --unit-index 3
 
+A root may hold units of more than one split, such as fit units beside
+development units (registry ``unit_splits``). Its
+``<corpus>/inputs/unit_splits.csv`` (``unit,split``) names every unit's split.
+`aggregate` puts only the units of the ``fit`` roles' split into
+``<corpus>/groups/``, which a block fit reads whole; each other split gets its
+own tables under ``<corpus>/groups/<split>/``. A unit missing from the file, a
+split no role declares, or a missing file is refused.
+
 Producers run first; a consumer's manifest row names its unit's stored
 diarize turns / transcribe words (aud2psy >= 0.24.0). `--unit-slice A:B`
 takes units [A, B) of a corpus, for array tasks over items:
@@ -106,7 +114,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from psytwill.battery import BACKBONES, BATTERY, CANDIDATES, check_sidecar, pinned_model
-from psytwill.fitcorpus import CORPORA, EXT_PREFIX, ext_id
+from psytwill.fitcorpus import CORPORA, EXT_PREFIX, ext_id, fit_split
 from psytwill.passmanifest import PassCell, PassManifest, load_pass
 from psytwill.staging import ONE_RECORDING_LAYOUTS
 
@@ -1518,12 +1526,73 @@ def _table_usable(path: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def aggregate_groups(args: argparse.Namespace) -> tuple[dict[tuple[str, str, str], list[Path]], list[tuple[Path, str]],
-                                                         dict[tuple[str, str, str], dict[str, set[Path]]]]:
-    """Groups, skipped tables, and per group the unit dirs each model has a usable table in."""
-    groups: dict[tuple[str, str, str], list[Path]] = {}
+UNIT_SPLITS = "unit_splits.csv"
+
+
+def unit_splits(corpus: str) -> dict[str, str] | None:
+    """Unit id -> group split for a corpus whose root holds more than one split, else None.
+
+    The registry declares such a corpus (``CorpusSpec.unit_splits``); the map is data in
+    ``<corpus>/inputs/unit_splits.csv`` (columns ``unit,split``). A unit of the ``fit``
+    roles' split maps to ``""`` (the group tables a fit reads); any other unit maps to its
+    split, whose groups go under ``groups/<split>/``. Every split named must be one the
+    corpus's roles declare."""
+    ck = (str(ROOTS.durable), corpus)
+    if ck in _UNIT_SPLITS_CACHE:
+        return _UNIT_SPLITS_CACHE[ck]
+    spec = CORPORA.get(corpus)
+    path = ROOTS.durable / corpus / "inputs" / UNIT_SPLITS
+    if spec is None or not spec.unit_splits:
+        if path.exists():
+            sys.exit(f"ERROR: {path} exists, but the registry does not declare unit_splits for {corpus!r}; "
+                     "declare it in psytwill.fitcorpus, or remove the file")
+        _UNIT_SPLITS_CACHE[ck] = None
+        return None
+    if not path.exists():
+        sys.exit(f"ERROR: {corpus!r} declares unit_splits, so aggregate needs {path} (columns unit,split: "
+                 "every unit of the root and its split) to keep non-fit units out of the fit's group tables")
+    with path.open(newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames != ["unit", "split"]:
+            sys.exit(f"ERROR: {path}: the header is unit,split, not {','.join(reader.fieldnames or [])}")
+        rows = [(r["unit"].strip(), r["split"].strip()) for r in reader]
+    declared = {r.split for r in spec.roles}
+    (fit,) = fit_split(spec)  # the registry validates exactly one
+    bad = sorted({sp for _, sp in rows if sp not in declared})
+    if bad:
+        sys.exit(f"ERROR: {path}: split(s) {bad} are not declared by {corpus!r}'s roles {sorted(declared)}")
+    ids = [u for u, _ in rows]
+    if len(set(ids)) != len(ids) or "" in ids:
+        sys.exit(f"ERROR: {path}: each unit is listed once, with an id")
+    out = {u: ("" if sp == fit else sp) for u, sp in rows}
+    _UNIT_SPLITS_CACHE[ck] = out
+    return out
+
+
+_UNIT_SPLITS_CACHE: dict[tuple[str, str], dict[str, str] | None] = {}
+
+
+def _group_key(src: Source, unit_id: str, table: str) -> tuple[str, ...]:
+    """(corpus, source, table), plus the split for a unit outside a split corpus's fit split."""
+    splits = unit_splits(src.corpus)
+    if splits is None:
+        return (src.corpus, src.source, table)
+    if unit_id not in splits:
+        sys.exit(f"ERROR: unit {src.corpus}/{unit_id} is not in {ROOTS.durable / src.corpus / 'inputs' / UNIT_SPLITS}; "
+                 "list every unit with its split")
+    split = splits[unit_id]
+    return (src.corpus, src.source, table) + ((split,) if split else ())
+
+
+def aggregate_groups(args: argparse.Namespace) -> tuple[dict[tuple[str, ...], list[Path]], list[tuple[Path, str]],
+                                                         dict[tuple[str, ...], dict[str, set[Path]]]]:
+    """Groups, skipped tables, and per group the unit dirs each model has a usable table in.
+
+    A group key is (corpus, source, table), with a fourth element naming the split when a
+    corpus's root holds units outside its fit split (``unit_splits``)."""
+    groups: dict[tuple[str, ...], list[Path]] = {}
     skipped: list[tuple[Path, str]] = []
-    units_of: dict[tuple[str, str, str], dict[str, set[Path]]] = {}
+    units_of: dict[tuple[str, ...], dict[str, set[Path]]] = {}
     for src, unit, model in _filtered(args):
         if model in BACKBONES:  # an extraction cache for its heads, not a feature table
             continue
@@ -1534,15 +1603,16 @@ def aggregate_groups(args: argparse.Namespace) -> tuple[dict[tuple[str, str, str
             if not usable:
                 skipped.append((path, why))
                 continue
-            groups.setdefault((src.corpus, src.source, table), []).append(path)
-            units_of.setdefault((src.corpus, src.source, table), {}).setdefault(model, set()).add(path.parent)
+            key = _group_key(src, unit.id, table)
+            groups.setdefault(key, []).append(path)
+            units_of.setdefault(key, {}).setdefault(model, set()).add(path.parent)
     return {k: sorted(v) for k, v in sorted(groups.items())}, skipped, units_of
 
 
-def agg_output(key: tuple[str, str, str]) -> Path:
-    corpus, source, table = key
+def agg_output(key: tuple[str, ...]) -> Path:
+    corpus, source, table, *split = key
     name = f"{corpus}_{source}" + ("" if table == "main" else f"_{table}")
-    return ROOTS.durable / corpus / "groups" / f"{name}_features.parquet"
+    return ROOTS.durable / corpus / "groups" / Path(*split) / f"{name}_features.parquet"
 
 
 def _aggregate_candidate(args: argparse.Namespace) -> int:
@@ -1612,18 +1682,23 @@ def cmd_aggregate(args: argparse.Namespace) -> int:
             print(f"    {n:>5}  {name}")
     # a group holds every unit of its (corpus, source) for every model of its
     # table; incomplete ones are reported and left unbuilt unless --allow-partial
-    complete: dict[tuple[str, str, str], list[Path]] = {}
-    n_units_of: dict[tuple[str, str], int] = {}  # a source's units, listed once for all its tables
+    complete: dict[tuple[str, ...], list[Path]] = {}
+    # a source's units per split, listed once for all its tables
+    n_units_of: dict[tuple[str, str], dict[tuple[str, ...], int]] = {}
     for key, paths in groups.items():
-        corpus, source, table = key
+        corpus, source, table, *split = key
         if (corpus, source) not in n_units_of:
             src = next(s_ for s_ in build_sources() if s_.corpus == corpus and s_.source == source)
-            n_units_of[corpus, source] = len(src.units())
-        n_units = n_units_of[corpus, source]
+            counts: dict[tuple[str, ...], int] = {}
+            for u in src.units():
+                k = tuple(_group_key(src, u.id, "")[3:])
+                counts[k] = counts.get(k, 0) + 1
+            n_units_of[corpus, source] = counts
+        n_units = n_units_of[corpus, source].get(tuple(split), 0)
         short = {m: len(u) for m, u in sorted(units_of[key].items()) if len(u) < n_units}
         if short and not args.allow_partial:
             done = ", ".join(f"{m} {n}/{n_units}" for m, n in short.items())
-            print(f"  INCOMPLETE {corpus}/{source}/{table}: units done per model {done} — skipped")
+            print(f"  INCOMPLETE {'/'.join(key)}: units done per model {done} — skipped")
             continue
         complete[key] = paths
     groups = complete
