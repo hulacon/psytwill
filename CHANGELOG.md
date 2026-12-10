@@ -5,6 +5,20 @@ commit per version.
 
 ## Unreleased
 
+## 0.93.0 — 2026-12-10
+
+### Added
+- **Unit splits** (`CorpusSpec.unit_splits`). A corpus whose staged root holds units of more than one split
+  declares it, and its `inputs/unit_splits.csv` (`unit,split`) names each unit's split. `extract.py aggregate`
+  builds the group tables a block fit reads from the `fit` roles' split only; every other split gets its own
+  tables under `<corpus>/groups/<split>/`, checked complete against that split's units. A unit missing from the
+  file, a split no role declares, a missing file, or a file for a corpus that does not declare it is refused.
+  The registry refuses a `unit_splits` corpus whose fit roles do not name exactly one split other than `all`.
+
+### Changed
+- `friends` declares `unit_splits`, and its fit roles name `fit-episodes` (its brain roles already named
+  `dev-episodes`), so a rebuilt friends group table cannot take in the development episodes.
+
 ## 0.92.1 — 2026-12-09
 
 ### Fixed

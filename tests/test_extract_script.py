@@ -1290,3 +1290,73 @@ def test_passages_are_scored_whole_and_by_sentence(corpus, ctype, tmp_path, monk
     assert "--by-sentence" in extract.command_for(sent, sent.units()[0], "minilm")
     stems = [{extract.stem_for(s, s.units()[0], m) for m in s.models} for s in (text, sent)]
     assert not stems[0] & stems[1]  # both write into the shard's directory
+
+
+# ---- unit splits: a root holding fit and non-fit units (fitcorpus.CorpusSpec.unit_splits) ------------
+
+def _split_corpus(tmp_path, monkeypatch, splits_csv: str | None, *, declare=True):
+    from psytwill.fitcorpus import CorpusSpec, Role
+
+    durable = tmp_path / "durable"
+    units = [extract.Unit(id=f"s{i:02d}", out_dir=durable / "c" / "features" / f"s{i:02d}") for i in range(3)]
+    src = extract.Source("c", "frames", "viz2psy", "", ["clip"], "synthetic", lambda: units)
+    for u in units:
+        u.out_dir.mkdir(parents=True)
+        (u.out_dir / "clip.csv").write_text("stimulus_id,clip_000,clip_001\nx,1,2\n")
+    if splits_csv is not None:
+        (durable / "c" / "inputs").mkdir(parents=True)
+        (durable / "c" / "inputs" / extract.UNIT_SPLITS).write_text(splits_csv)
+    spec = CorpusSpec("c", tier="b", serves="test",
+                      roles=(Role("fit", "V", "fit-part"), Role("brain", "V", "dev-part")), unit_splits=declare)
+    monkeypatch.setattr(extract, "CORPORA", {"c": spec})
+    monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable, scratch=None, nsd_hdf5=None),
+                        raising=False)
+    monkeypatch.setattr(extract, "build_sources", lambda: [src])
+    monkeypatch.setattr(extract, "is_done", lambda *_: True)
+    monkeypatch.setattr(extract._dir_stems, "cache", {}, raising=False)
+    monkeypatch.setattr(extract, "_UNIT_SPLITS_CACHE", {})
+    return durable
+
+
+def _agg_args(**kw):
+    a = dict(model=None, skip_model=None, unit=None, unit_index=None, corpus=None, source=None,
+             allow_partial=False, dry_run=True, redo=False, fail_fast=False)
+    a.update(kw)
+    return argparse.Namespace(**a)
+
+
+def test_aggregate_keeps_non_fit_units_out_of_the_fit_groups(tmp_path, monkeypatch, capsys):
+    durable = _split_corpus(tmp_path, monkeypatch, "unit,split\ns00,fit-part\ns01,dev-part\ns02,fit-part\n")
+    groups, _, _ = extract.aggregate_groups(_agg_args())
+    assert {k: [p.parent.name for p in v] for k, v in groups.items()} == {
+        ("c", "frames", "main"): ["s00", "s02"], ("c", "frames", "main", "dev-part"): ["s01"]}
+    assert extract.agg_output(("c", "frames", "main")) == durable / "c" / "groups" / "c_frames_features.parquet"
+    assert (extract.agg_output(("c", "frames", "main", "dev-part"))
+            == durable / "c" / "groups" / "dev-part" / "c_frames_features.parquet")
+    # each split is complete against its own units, not the root's
+    assert extract.cmd_aggregate(_agg_args()) == 0
+    out = capsys.readouterr().out
+    assert "c/frames/main " in out and "c/frames/main/dev-part" in out and "INCOMPLETE" not in out
+
+
+@pytest.mark.parametrize("csv_text, declare, match", [
+    (None, True, "needs .*unit_splits.csv"),
+    ("unit,split\ns00,fit-part\ns01,dev-part\n", True, "s02 is not in"),
+    ("unit,split\ns00,fit-part\ns01,elsewhere\ns02,fit-part\n", True, "not declared"),
+    ("unit,split\ns00,fit-part\ns00,dev-part\ns02,fit-part\n", True, "listed once"),
+    ("unit,role\ns00,fit-part\n", True, "header is unit,split"),
+    ("unit,split\ns00,fit-part\n", False, "does not declare unit_splits"),
+])
+def test_aggregate_refuses_an_undeclared_or_incomplete_unit_split(tmp_path, monkeypatch, csv_text, declare, match):
+    _split_corpus(tmp_path, monkeypatch, csv_text, declare=declare)
+    with pytest.raises(SystemExit, match=match):
+        extract.aggregate_groups(_agg_args())
+
+
+def test_a_unit_splits_corpus_names_one_fit_split():
+    from psytwill.fitcorpus import CORPORA, CorpusError, CorpusSpec, Role, _validate_registry, fit_split
+
+    assert fit_split(CORPORA["friends"]) == {"fit-episodes"} and CORPORA["friends"].unit_splits
+    for roles in ((Role("fit", "V"),), (Role("fit", "V", "a"), Role("fit", "A", "b")), ()):
+        with pytest.raises(CorpusError, match="one fit split"):
+            _validate_registry({"c": CorpusSpec("c", tier="b", serves="t", roles=roles, unit_splits=True)})
