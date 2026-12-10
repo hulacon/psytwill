@@ -6,9 +6,14 @@ Two halves around ordinary ``space fit`` jobs:
   base block's fit manifest. It freezes both by sha256 and writes the fit
   list: one leave-one-member-out fit per incumbent (rule 6.4), one guard fit
   per nameable incumbent (rule 6.5) and one coverage fit per candidate (rule
-  6.7's "not covered" half). Every fit is ``space fit --like <base>`` at the
-  base block's k (DECIDED 2026-11-28): a left-out member is scored as an
-  outside target by an OLS map from the block's scores, at its own scale.
+  6.7's "not covered" half). Every fit is ``space fit --like <base>``: a
+  left-out member is scored as an outside target by an OLS map from the
+  block's scores, at its own scale. Leave-one-out and candidate fits read at
+  the base block's k (DECIDED 2026-11-28). A guard reads at the place-all k
+  (``--fixed-k-rule place-all``, DECIDED 2026-12-10): the largest k at which
+  its block places every scored row, so a thin gated member in the nameable
+  rest cannot leave most rows unplaced. A candidate that declares split
+  ``members`` gets one coverage fit scoring each member.
 - :func:`decide` reads those manifests plus the declared **evidence** files
   for the reads psytwill does not run itself (V0 validity, the gap gain, the
   external brain add-one). It applies rule 6.2's order with the prereg's
@@ -19,9 +24,12 @@ Two halves around ordinary ``space fit`` jobs:
 Rule 6.2's order, as :func:`decide` applies it:
 
 1. **V0 validity** (new members only, 6.3). A column passes when its
-   permutation p, Holm-adjusted over the candidate's columns, is below
+   permutation p, family-wise over the candidate's columns, is below
    ``validity.alpha`` (.01), and it is item-level and beyond the nearest
-   existing member. A candidate passes V0 when at least one column passes.
+   existing member. The prereg fixes the adjustment: Holm here, or max-T
+   already applied in the evidence. A candidate passes V0 when at least one
+   column passes. A candidate the prereg declares ``validity_waived`` (with
+   its reason) has no V0.
 2. **Redundancy** (6.4). An incumbent is covered when its leave-one-out fit
    recovers >= ``covered_floor`` (.80) in the worst scored cell. A fit with
    no scoreable cell (below ``rows_per_param`` placed training rows per map
@@ -40,9 +48,12 @@ Rule 6.2's order, as :func:`decide` applies it:
    ``rescue.min_median_delta_r2`` (.002). With ``rescue.available`` false
    (no external set for the modality) there is no rescue.
 5. **Entry, the AND rule** (6.7). A candidate enters when it passes V0, is
-   not covered by the base block, and shows a gap gain. A gap gain is at
-   least one target whose p, Holm-adjusted over the targets, is below
-   ``entry.alpha`` (.05) with a positive gain.
+   not covered by the base block, and shows a gap gain. In the ``feature``
+   form, a gap gain is at least one target whose permutation p (null with
+   refit), Holm-adjusted over the targets, is below ``entry.alpha`` (.05)
+   with a positive gain. In the ``brain`` form (an external-brain register),
+   it is rule 6.6's read in at least one target section. A candidate with
+   split ``members`` enters with the members shown not covered.
 6. **Joint prune** (the 0.2.x precedent: joint, then greedy prune sets).
    Each incumbent is judged on its own leave-one-out fit, so two members
    that cover each other could both be pruned, losing what they carried.
@@ -73,19 +84,36 @@ from typing import Any, Mapping, Sequence
 
 from psytwill.exceptions import SpaceError
 
-MEMBERSHIP_SCHEMA_VERSION = "1.0"
+# 1.1: guards at the place-all k (plan fits carry k_rule); a candidate may declare
+# split `members` (coverage per member, `members_admitted`, `admitted_members`) and
+# `validity_waived`; validity `adjustment`; gap `form` (feature | brain); rescue
+# evidence may list per-ROI `targets`
+MEMBERSHIP_SCHEMA_VERSION = "1.1"
 MEMBERSHIP_RULE = "psytwill-space 0.3.0 rules 6.1-6.10"
 DEFAULTS = {
     "covered_floor": 0.80,
     "rows_per_param": 10.0,
-    "validity": {"alpha": 0.01},
-    "entry": {"alpha": 0.05},
+    # adjustment: how column p-values are made family-wise. "holm" applies Holm here;
+    # "max_t" reads each column's p as already max-T adjusted (Westfall-Young single
+    # step), the 0.2.x form when Holm at .01 over many columns can't be resolved
+    "validity": {"alpha": 0.01, "adjustment": "holm"},
+    # alpha: Holm over targets for a feature register's gap (rule 6.7). brain_*: an
+    # external-brain register's gap, read in rule 6.6's form per target section
+    "entry": {"alpha": 0.05, "brain_holm_alpha": 0.025, "brain_min_subject_share": 2 / 3,
+              "brain_min_median_delta_r2": 0.002},
     "rescue": {"available": True, "holm_alpha": 0.025, "min_subject_share": 2 / 3, "min_median_delta_r2": 0.002},
 }
+VALIDITY_ADJUSTMENTS = ("holm", "max_t")
+GAP_FORMS = ("feature", "brain")
 PASS_KEYS = {"name", "block", "base", "out", "covered_floor", "rows_per_param"}
 TOP_KEYS = {"pass", "nameable", "validity", "entry", "rescue", "candidate", "attached", "evidence"}
 CANDIDATE_REQUIRED = ("name", "construct", "grain", "window", "columns", "validity_reference", "gap",
                       "gates", "interpretability", "features")
+#: members: the split members a candidate is fitted as (``space.MEMBER_SPLITS``);
+#: one candidate, one V0 and one gap read, coverage read per member.
+#: validity_waived: the reason a candidate has no V0 (an embedding with no
+#: construct); declared here, so it is never waived after a score.
+CANDIDATE_OPTIONAL = ("members", "validity_waived")
 ATTACHED_BASES = ("bar", "decided")
 
 
@@ -125,6 +153,8 @@ def load_prereg(path: str | Path) -> dict:
         if bad:
             raise SpaceError(f"{p}: unknown [{sec}] keys {sorted(bad)}")
         out[sec] = {**DEFAULTS[sec], **given}
+    if out["validity"]["adjustment"] not in VALIDITY_ADJUSTMENTS:
+        raise SpaceError(f"{p}: [validity] adjustment is one of {VALIDITY_ADJUSTMENTS}")
     nm = doc.get("nameable") or {"source": "labels"}
     if nm.get("source", "labels") not in ("labels", "declared") or set(nm) - {"source", "members"}:
         raise SpaceError(f"{p}: [nameable] is source = 'labels' | 'declared' (with members = [...])")
@@ -142,6 +172,22 @@ def load_prereg(path: str | Path) -> dict:
         names.add(c["name"])
         if not isinstance(c["gap"], dict) or not {"name", "register"} <= set(c["gap"]):
             raise SpaceError(f"{p}: candidate {c['name']!r}: gap = {{name = ..., register = ...}}")
+        unknown = set(c) - set(CANDIDATE_REQUIRED) - set(CANDIDATE_OPTIONAL)
+        if unknown:
+            raise SpaceError(f"{p}: candidate {c['name']!r}: unknown keys {sorted(unknown)}")
+        c["gap"] = {**c["gap"], "form": c["gap"].get("form", "feature")}
+        if c["gap"]["form"] not in GAP_FORMS:
+            raise SpaceError(f"{p}: candidate {c['name']!r}: gap form is one of {GAP_FORMS}")
+        if "members" in c:
+            from psytwill.space import member_source
+
+            ms = list(c["members"])
+            wrong = [m for m in ms if member_source(m)[0] != c["name"]]
+            if not ms or wrong or len(set(ms)) != len(ms):
+                raise SpaceError(f"{p}: candidate {c['name']!r}: members must be its own split members "
+                                 f"(space.MEMBER_SPLITS), each once; not {wrong or ms}")
+        if "validity_waived" in c and not str(c["validity_waived"]).strip():
+            raise SpaceError(f"{p}: candidate {c['name']!r}: validity_waived names the reason")
     out["candidate"] = cands
     att = doc.get("attached") or []
     for a in att:
@@ -189,8 +235,10 @@ def nameable_members(manifest: Mapping, members: Sequence[str], declared: Sequen
 
 def _fit_argv(base: str, out: str, stem: str, *, leave_out: str | None = None, drop: Sequence[str] = (),
               targets: Sequence[str] = (), target_features: Sequence[str] = (),
-              rows_per_param: float = 10.0) -> list[str]:
+              rows_per_param: float = 10.0, k_rule: str | None = None) -> list[str]:
     argv = ["space", "fit", "--like", base]
+    if k_rule:
+        argv += ["--fixed-k-rule", k_rule]
     if leave_out:
         argv += ["--leave-out", leave_out]
     if drop:
@@ -237,12 +285,15 @@ def plan(prereg_path: str | Path) -> Path:
         if not rest:
             continue  # no nameable rest: the guard protects m without a fit
         drop = [x for x in members if x != m and x not in rest]
-        fits.append({"id": f"guard__{m}", "kind": "guard", "member": m, "rest": rest,
+        # rule 6.5's guard k (DECIDED 2026-12-10): the place-all k, so a thin gated member in the
+        # rest can't leave most rows unplaced; leave-one-out and candidate fits keep the base k
+        fits.append({"id": f"guard__{m}", "kind": "guard", "member": m, "rest": rest, "k_rule": "place-all",
                      "argv": _fit_argv(str(base), str(fits_dir), f"guard__{m}", leave_out=m, drop=drop,
-                                       rows_per_param=rpp)})
+                                       rows_per_param=rpp, k_rule="place-all")})
     for c in pr["candidate"]:
-        fits.append({"id": f"cand__{c['name']}", "kind": "candidate", "member": c["name"],
-                     "argv": _fit_argv(str(base), str(fits_dir), f"cand__{c['name']}", targets=[c["name"]],
+        targets = list(c.get("members") or [c["name"]])
+        fits.append({"id": f"cand__{c['name']}", "kind": "candidate", "member": c["name"], "targets": targets,
+                     "argv": _fit_argv(str(base), str(fits_dir), f"cand__{c['name']}", targets=targets,
                                        target_features=list(c["features"]), rows_per_param=rpp)})
     for f in fits:
         f["manifest"] = str(fits_dir / f"{f['id']}.json")
@@ -258,7 +309,7 @@ def plan(prereg_path: str | Path) -> Path:
         "fits": fits,
         "evidence_dir": pr["evidence"]["dir"],
         "evidence_always_needed": ([str(Path(pr["evidence"]["dir"]) / "validity" / f"{c['name']}.json")
-                                    for c in pr["candidate"]]
+                                    for c in pr["candidate"] if "validity_waived" not in c]
                                    + [str(Path(pr["evidence"]["dir"]) / "gap" / f"{c['name']}.json")
                                       for c in pr["candidate"]]),
     }
@@ -284,28 +335,92 @@ def holm(pvals: Sequence[float]) -> list[float]:
     return adj
 
 
-def validity_verdict(ev: Mapping, alpha: float) -> dict:
+def validity_verdict(ev: Mapping, alpha: float, adjustment: str = "holm") -> dict:
+    """V0 (rule 6.3): >= 1 column family-wise below ``alpha``, item-level and beyond the nearest member.
+
+    ``adjustment`` "holm" Holm-adjusts each column's ``p_perm``; "max_t" reads
+    ``p_perm`` as already max-T adjusted (the evidence must say so), never Holm on top.
+    """
     cols = ev.get("columns") or []
     if not cols:
         raise SpaceError(f"validity evidence for {ev.get('candidate')!r} lists no columns")
-    adj = holm([float(c["p_perm"]) for c in cols])
+    if adjustment not in VALIDITY_ADJUSTMENTS:
+        raise SpaceError(f"validity adjustment {adjustment!r}: one of {VALIDITY_ADJUSTMENTS}")
+    if (ev.get("adjustment") or "holm") != adjustment:
+        raise SpaceError(f"validity evidence for {ev.get('candidate')!r} is {ev.get('adjustment') or 'holm'}-"
+                         f"adjusted, but the prereg fixed {adjustment!r}")
+    raw = [float(c["p_perm"]) for c in cols]
+    adj = holm(raw) if adjustment == "holm" else raw
     passing = [c["column"] for c, a in zip(cols, adj)
                if a < alpha and bool(c.get("item_level")) and bool(c.get("beyond_nearest"))]
     return {"passed": bool(passing), "passing_columns": passing, "n_columns": len(cols), "alpha": alpha,
-            "holm_p": dict(zip([c["column"] for c in cols], adj))}
+            "adjustment": adjustment, "adjusted_p": dict(zip([c["column"] for c in cols], adj))}
 
 
-def gap_verdict(ev: Mapping, alpha: float) -> dict:
+def brain_target_verdict(targets: Sequence[Mapping], holm_alpha: float, min_share: float,
+                         min_median: float) -> dict:
+    """Rule 6.6's brain form, per target (an ROI or section): passes on >= 1 target.
+
+    Each target lists ``subjects`` [{subject, p (one-sided), delta_r2}]. Per subject,
+    p is Holm-adjusted over the targets. A target passes when the share of subjects
+    below ``holm_alpha`` is >= ``min_share`` AND the median of its delta_r2 over
+    subjects is >= ``min_median`` (both in the same target: "in one ROI", 0.2.x
+    10-16 rule). The floor is what stops a pass on noise (0.2.x 11-13).
+    """
+    if not targets:
+        raise SpaceError("brain evidence lists no targets")
+    names = [t["target"] for t in targets]
+    subjects = sorted({str(s["subject"]) for t in targets for s in t["subjects"]})
+    by = {(t["target"], str(s["subject"])): s for t in targets for s in t["subjects"]}
+    miss = [(n, sub) for n in names for sub in subjects if (n, sub) not in by]
+    if miss:
+        raise SpaceError(f"brain evidence: every target needs every subject; missing {miss[:4]}")
+    adj = {sub: dict(zip(names, holm([float(by[n, sub]["p"]) for n in names]))) for sub in subjects}
+    per = []
+    for n in names:
+        passed = [sub for sub in subjects if adj[sub][n] < holm_alpha]
+        share = len(passed) / len(subjects)
+        med = statistics.median(float(by[n, sub]["delta_r2"]) for sub in subjects)
+        per.append({"target": n, "subject_share": share, "median_delta_r2": med, "subjects_passing": passed,
+                    "holm_p": {sub: adj[sub][n] for sub in subjects},
+                    "passed": bool(share >= min_share - 1e-12 and med >= min_median)})
+    return {"passed": any(t["passed"] for t in per), "passing_targets": [t["target"] for t in per if t["passed"]],
+            "targets": per, "subjects": subjects,
+            "rule": {"holm_alpha": holm_alpha, "min_subject_share": min_share, "min_median_delta_r2": min_median}}
+
+
+def gap_verdict(ev: Mapping, alpha: float, form: str = "feature", entry: Mapping | None = None) -> dict:
+    """Rule 6.7's gap gain, in the form the prereg declared for the candidate's register.
+
+    "feature": each target's p comes from a permutation null with refit (0.2.x, 11-13:
+    a bootstrap over fixed predictions passes on noise); Holm over targets below
+    ``alpha`` with a positive gain. "brain": :func:`brain_target_verdict` with the
+    prereg's [entry] brain thresholds.
+    """
     ts = ev.get("targets") or []
     if not ts:
         raise SpaceError(f"gap evidence for {ev.get('candidate')!r} lists no targets")
+    if (ev.get("form") or "feature") != form:
+        raise SpaceError(f"gap evidence for {ev.get('candidate')!r} is in form {ev.get('form') or 'feature'!r}, "
+                         f"but the prereg declared {form!r}")
+    if form == "brain":
+        e = {**DEFAULTS["entry"], **(entry or {})}
+        v = brain_target_verdict(ts, float(e["brain_holm_alpha"]), float(e["brain_min_subject_share"]),
+                                 float(e["brain_min_median_delta_r2"]))
+        return {**v, "form": "brain", "register": ev.get("register")}
     adj = holm([float(t["p"]) for t in ts])
     passing = [t["target"] for t, a in zip(ts, adj) if a < alpha and float(t["gain"]) > 0]
     return {"passed": bool(passing), "passing_targets": passing, "register": ev.get("register"), "alpha": alpha,
-            "holm_p": dict(zip([t["target"] for t in ts], adj))}
+            "form": "feature", "holm_p": dict(zip([t["target"] for t in ts], adj))}
 
 
 def rescue_verdict(ev: Mapping, rule: Mapping) -> dict:
+    """Rule 6.6. Evidence with ``targets`` (per ROI, each with its subjects) is read by
+    :func:`brain_target_verdict`, the 0.2.x "in one ROI" form. The older ``subjects``
+    form (one Holm family and one delta_r2 per subject) is still read."""
+    if ev.get("targets"):
+        return brain_target_verdict(ev["targets"], float(rule["holm_alpha"]), float(rule["min_subject_share"]),
+                                    float(rule["min_median_delta_r2"]))
     subs = ev.get("subjects") or []
     if not subs:
         raise SpaceError(f"rescue evidence for {ev.get('member')!r} lists no subjects")
@@ -458,31 +573,40 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
     candidates = {}
     for c in pr["candidate"]:
         n = c["name"]
-        rec = {"declaration": {k: c[k] for k in CANDIDATE_REQUIRED if k != "features"}, "evidence": {}}
-        val = _evidence(ev_dir / "validity" / f"{n}.json", "validity", "candidate", n, missing)
+        targets = list(c.get("members") or [n])
+        rec = {"declaration": {k: c[k] for k in (*CANDIDATE_REQUIRED, *CANDIDATE_OPTIONAL)
+                               if k in c and k != "features"}, "evidence": {}}
+        waived = c.get("validity_waived")
+        val = None if waived else _evidence(ev_dir / "validity" / f"{n}.json", "validity", "candidate", n, missing)
         gap = _evidence(ev_dir / "gap" / f"{n}.json", "gap", "candidate", n, missing)
-        cov = _coverage(fits[f"cand__{n}"], fits[f"cand__{n}"]["manifest"], n, base_sha)
-        rec["evidence"]["coverage"] = cov
-        if val is None or gap is None:
+        f = fits[f"cand__{n}"]
+        cov = {t: _coverage(f, f["manifest"], t, base_sha) for t in targets}
+        rec["evidence"]["coverage"] = cov if c.get("members") else cov[n]
+        if (val is None and not waived) or gap is None:
             rec.update(disposition=None, reason="awaiting_evidence")
             candidates[n] = rec
             continue
-        vv = validity_verdict(val, float(pr["validity"]["alpha"]))
-        gv = gap_verdict(gap, float(pr["entry"]["alpha"]))
-        rec["evidence"].update(validity={**vv, "file": val["_path"], "sha256": val["_sha256"]},
+        vv = ({"passed": True, "waived": waived} if waived
+              else validity_verdict(val, float(pr["validity"]["alpha"]), pr["validity"]["adjustment"]))
+        gv = gap_verdict(gap, float(pr["entry"]["alpha"]), c["gap"]["form"], pr["entry"])
+        rec["evidence"].update(validity=vv if waived else {**vv, "file": val["_path"], "sha256": val["_sha256"]},
                                gap={**gv, "file": gap["_path"], "sha256": gap["_sha256"]})
-        covered = cov["covered"] is True and cov["var_kept_worst"] >= floor
+        # the AND rule needs "not covered" shown, per member: an unscoreable member can't show it
+        # (rule 6.4 floor); a candidate with members enters with exactly the members it shows
+        shown = [t for t in targets if cov[t]["covered"] is not None
+                 and not (cov[t]["covered"] is True and cov[t]["var_kept_worst"] >= floor)]
+        unscoreable = [t for t in targets if cov[t]["covered"] is None]
         if not vv["passed"]:
             rec.update(disposition="decline", reason="failed_validity")
-        elif cov["covered"] is None:
-            # the AND rule needs "not covered" shown; a thin candidate can't show it (rule 6.4 floor)
-            rec.update(disposition="decline", reason="coverage_unscoreable")
-        elif covered:
-            rec.update(disposition="decline", reason="covered_by_block")
+        elif not shown:
+            rec.update(disposition="decline", reason="coverage_unscoreable" if unscoreable else "covered_by_block")
         elif not gv["passed"]:
             rec.update(disposition="decline", reason="no_gap_gain")
         else:
-            rec.update(disposition="admit", reason="not_covered_and_gap_gain")
+            rec.update(disposition="admit", reason="not_covered_and_gap_gain", members_admitted=shown)
+        if c.get("members"):
+            rec["members_not_entering"] = {t: ("unscoreable" if t in unscoreable else "covered")
+                                           for t in targets if t not in shown}
         if rec["disposition"] == "decline" and n in attached_decl:
             rec["attached"] = attached_decl[n]["basis"]
         candidates[n] = rec
@@ -494,7 +618,7 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
     attached = ([{"member": m, "basis": "auto"} for m in pl["base"]["auto_attached"]]
                 + [{"member": a["member"], "basis": a["basis"], "note": a.get("note")} for a in pr.get("attached") or []])
     after = ([m for m, r in incumbents.items() if r["disposition"] == "keep"]
-             + [n for n, r in candidates.items() if r["disposition"] == "admit"])
+             + [m for r in candidates.values() if r["disposition"] == "admit" for m in r["members_admitted"]])
     doc = {
         "membership_schema_version": MEMBERSHIP_SCHEMA_VERSION, "rule": MEMBERSHIP_RULE,
         "psytwill_version": __version__, "decided_at": _now(),
@@ -507,6 +631,8 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
         "members_after": after,
         "pruned": [m for m, r in incumbents.items() if r["disposition"] == "prune"],
         "admitted": [n for n, r in candidates.items() if r["disposition"] == "admit"],
+        "admitted_members": [m for r in candidates.values() if r["disposition"] == "admit"
+                             for m in r["members_admitted"]],
     }
     out = Path(out) if out else plan_path.parent / "membership.json"
     out.write_text(json.dumps(doc, indent=2, default=float) + "\n")

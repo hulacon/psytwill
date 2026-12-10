@@ -1175,6 +1175,7 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
               target_rows=args.target_rows, criterion=args.criterion,
               var_kept_floor=VAR_KEPT_FLOOR if getattr(args, "var_kept_floor", None) is None else args.var_kept_floor,
               attach=getattr(args, "attach", None) or (), cap_fixed_k=bool(getattr(args, "cap_k_at_rank", False)),
+              fixed_k_rule=("place_all" if getattr(args, "fixed_k_rule", None) == "place-all" else None),
               **({"target_rows_per_param": args.target_rows_per_param}
                  if getattr(args, "target_rows_per_param", None) is not None else {}))
     ctx = {"like": like, "windows": windows, "item_record": item_record, "rep": rep, "n_excl": n_excl,
@@ -2936,6 +2937,10 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--cap-k-at-rank", action="store_true",
                    help="a fixed k above the block's concatenation rank is lowered to that rank and "
                         "recorded (`fixed_k_capped`), instead of refused")
+    f.add_argument("--fixed-k-rule", choices=["place-all"],
+                   help="place-all (rule 6.5's guard k): lower the fixed k to the smallest stable k' of the "
+                        "presence patterns of the rows an outside target is scored on, so every such row is "
+                        "placed; recorded as `fixed_k_place_all`. Needs --targets / --leave-out")
     f.add_argument("--defer-members",
                    help="comma-separated members that are scored but do not decide k; the manifest "
                         "records them as not subsumed when they fail (a future version's work)")

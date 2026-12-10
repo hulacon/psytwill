@@ -5,6 +5,30 @@ commit per version.
 
 ## Unreleased
 
+## 0.94.0 — 2026-12-10
+
+### Added
+- **Guard k (rule 6.5): `space fit --fixed-k-rule place-all`.** The fixed k is lowered to the place-all k: the
+  smallest stable k′ (rule 5.4), over the folds, of the presence patterns of the rows an outside target is scored
+  on. Every such row is placed, unless no member is present on it. Recorded as `fixed_k_place_all`, with the
+  pattern that binds. `space membership plan` gives every guard this rule. Leave-one-out and candidate fits keep the
+  base k.
+- **Candidates with split members (rule 6.13).** A prereg candidate may declare `members`, its own split members
+  (e.g. `pose` → `pose_people`, `pose_person`, `pose_pair`). It is one candidate, with one V0 and one gap read. Its
+  coverage fit scores each member. `decide` admits the members shown not covered (`members_admitted`;
+  `admitted_members` in `membership.json`), and an unscoreable member can't show it.
+- **`validity_waived`** (a candidate with no construct to validate, reason declared) and **`[validity]
+  adjustment`** (`holm` | `max_t`; max-T evidence is not Holm-adjusted again, and evidence must match the prereg).
+- **Gap form (rule 6.7).** A candidate's `gap` declares `form`. `feature`: Holm over targets on permutation p-values.
+  `brain`: rule 6.6's form per target section, read by the new `brain_target_verdict` with `[entry] brain_*`
+  thresholds (Holm over sections within each subject, the subject share, and the median ΔR² floor in the same
+  section). Rescue evidence may use the same per-ROI `targets` form.
+
+### Changed
+- Membership schema 1.1. `docs/space-rules.md` 6.3, 6.5, 6.7 and 6.13 state the rules generically. 6.7's
+  "grouped bootstrap" is replaced by a permutation null with refit: a bootstrap of fixed predictions can pass on
+  noise.
+
 ## 0.93.0 — 2026-12-10
 
 ### Added

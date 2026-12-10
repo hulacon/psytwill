@@ -24,6 +24,7 @@ import pytest
 from psytwill.cli import main
 from psytwill.exceptions import SpaceError
 from psytwill.membership import (
+    brain_target_verdict,
     decide,
     gap_verdict,
     holm,
@@ -62,6 +63,35 @@ class TestRules:
         assert v["subject_share"] == pytest.approx(2 / 3) and v["median_delta_r2"] == 0.003 and v["passed"]
         subs[1]["p_values"] = [0.02, 0.02]  # Holm: .04 -> subject 2 fails
         assert not rescue_verdict({"member": "m", "subjects": subs}, rule)["passed"]
+
+
+    def test_validity_max_t_is_not_holmed_again_and_must_match_the_prereg(self):
+        cols = [{"column": f"c{i}", "p_perm": 0.004, "item_level": True, "beyond_nearest": True} for i in range(5)]
+        ev = {"candidate": "x", "adjustment": "max_t", "columns": cols}
+        v = validity_verdict(ev, 0.01, "max_t")
+        assert v["passed"] and len(v["passing_columns"]) == 5 and v["adjusted_p"]["c0"] == 0.004
+        with pytest.raises(SpaceError, match="prereg fixed 'holm'"):
+            validity_verdict(ev, 0.01, "holm")
+        # Holm on the same raw p: .004 x 5 = .02 > .01
+        assert not validity_verdict({**ev, "adjustment": None}, 0.01, "holm")["passed"]
+
+    def test_brain_form_needs_share_and_floor_in_one_target(self):
+        sub = lambda p, d: [{"subject": s, "p": p, "delta_r2": d} for s in ("1", "2", "3")]  # noqa: E731
+        # noise: every p passes Holm, but the gain is a third of the floor (0.2.x 11-13)
+        noise = [{"target": "MT+", "subjects": sub(0.001, 0.0006)}, {"target": "Dorsal", "subjects": sub(0.5, 0.0)}]
+        assert not brain_target_verdict(noise, 0.025, 2 / 3, 0.002)["passed"]
+        # share in one target, floor in another: no target has both
+        split = [{"target": "MT+", "subjects": sub(0.001, 0.0005)}, {"target": "Dorsal", "subjects": sub(0.5, 0.01)}]
+        assert not brain_target_verdict(split, 0.025, 2 / 3, 0.002)["passed"]
+        ok = [{"target": "MT+", "subjects": sub(0.001, 0.004)}, {"target": "Dorsal", "subjects": sub(0.5, 0.0)}]
+        v = gap_verdict({"candidate": "x", "form": "brain", "targets": ok}, 0.05, "brain")
+        assert v["passed"] and v["passing_targets"] == ["MT+"]
+        with pytest.raises(SpaceError, match="declared 'feature'"):
+            gap_verdict({"candidate": "x", "form": "brain", "targets": ok}, 0.05, "feature")
+        assert rescue_verdict({"member": "m", "targets": ok},
+                              {"holm_alpha": 0.025, "min_subject_share": 2 / 3, "min_median_delta_r2": 0.002})["passed"]
+        with pytest.raises(SpaceError, match="every target needs every subject"):
+            brain_target_verdict([ok[0], {"target": "Dorsal", "subjects": sub(0.5, 0.0)[:2]}], 0.025, 2 / 3, 0.002)
 
 
 # --- end to end -------------------------------------------------------------
@@ -189,6 +219,8 @@ def test_the_pass_end_to_end(world, capsys):
                    "cand__e", "cand__f"]
     guard_b = next(f for f in pl["fits"] if f["id"] == "guard__b")
     assert guard_b["rest"] == ["c", "d"] and "--drop-members" in guard_b["argv"]
+    assert guard_b["argv"][guard_b["argv"].index("--fixed-k-rule") + 1] == "place-all"
+    assert all("--fixed-k-rule" not in f["argv"] for f in pl["fits"] if f["kind"] != "guard")
     _run(tmp / "pass" / "fits.txt")
     k = json.loads(base.read_text())["k"]
     lomo_a = json.loads((tmp / "pass" / "fits" / "lomo__a.json").read_text())
@@ -271,3 +303,34 @@ def test_unscoreable_coverage_keeps_incumbents_and_declines_candidates(world):
     assert {r["reason"] for r in doc["incumbents"].values()} == {"coverage_unscoreable"}
     assert {r["reason"] for r in doc["candidates"].values()} == {"coverage_unscoreable"}
     assert doc["members_after"] == ["a", "b", "c", "d"] and doc["admitted"] == []
+
+
+def test_prereg_candidate_members_and_waived_validity(world, tmp_path):
+    tmp, base, cand_t = world
+    p = _prereg(tmp, base, cand_t)
+    text = p.read_text()
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text.replace('name = "e"\n', 'name = "e"\nmembers = ["pose_person"]\n'))
+    with pytest.raises(SpaceError, match="its own split members"):
+        load_prereg(bad)
+    bad.write_text(text.replace('name = "e"\n', 'name = "e"\nsurprise = 1\n'))
+    with pytest.raises(SpaceError, match="unknown keys"):
+        load_prereg(bad)
+    bad.write_text(text.replace('name = "e"\n', 'name = "e"\nvalidity_waived = " "\n'))
+    with pytest.raises(SpaceError, match="names the reason"):
+        load_prereg(bad)
+    pose = text.replace('name = "e"\n', 'name = "pose"\nmembers = ["pose_people", "pose_pair"]\n'
+                        'validity_waived = "test: no construct"\n')
+    pose = pose.replace('gap = { name = "gap e", register = "dev_rows" }',
+                        'gap = { name = "gap e", register = "brain_dev", form = "brain" }')
+    bad.write_text(pose)
+    pr = load_prereg(bad)
+    c = next(x for x in pr["candidate"] if x["name"] == "pose")
+    assert c["members"] == ["pose_people", "pose_pair"] and c["gap"]["form"] == "brain"
+    assert next(x for x in pr["candidate"] if x["name"] == "f")["gap"]["form"] == "feature"
+    assert pr["validity"]["adjustment"] == "holm" and pr["entry"]["brain_min_median_delta_r2"] == 0.002
+    pl = json.loads(plan(bad).read_text())
+    cf = next(f for f in pl["fits"] if f["id"] == "cand__pose")
+    assert cf["targets"] == ["pose_people", "pose_pair"]
+    assert cf["argv"][cf["argv"].index("--targets") + 1] == "pose_people,pose_pair"
+    assert not any("validity/pose.json" in x for x in pl["evidence_always_needed"])
