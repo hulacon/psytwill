@@ -228,6 +228,26 @@ class TestWalk:
         # negative value (the unplaced rows predict c's mean over every present training row, 11-29 fix)
         assert t_top["covered"] is False and 0.2 < t_top["var_kept_worst"] < 0.5
 
+    def test_place_all_k_places_every_row_a_thin_gated_member_would_leave(self, spaces):
+        """Rule 6.5's guard k (DECIDED 2026-12-10): the k at which every scored row is placed, stably."""
+        sp = dict(spaces)
+        X = sp["b"].X.copy()
+        X[N // 3:] = np.nan  # b present on the first third only
+        sp["b"] = SpaceMatrix(name="b", labels=sp["b"].labels, X=X, features=sp["b"].features)
+        nulls = {"a": None, "b": {f: {"means": "undefined", "when": "gate"} for f in sp["b"].features}, "c": None}
+        kw = dict(block="T", targets=["c"], target_rows="block", nulls=nulls, n_splits=3)
+        top = fit_block(sp, ["a", "b"], fixed_k=500, cap_fixed_k=True, **kw)
+        pa = fit_block(sp, ["a", "b"], fixed_k=500, cap_fixed_k=True, fixed_k_rule="place_all", **kw)
+        rec = pa.manifest["fixed_k_place_all"]
+        assert rec["used"] == pa.k < top.k <= rec["asked"]  # asked: the fold maps' capped k
+        assert rec["binding"]["absent"] == ["b"] and rec["rows_no_member"] == 0
+        assert {tuple(x["absent"]) for x in rec["patterns"]} == {(), ("b",)}
+        t = pa.manifest["per_target"]["c"]
+        assert t["placed_share"] == 1.0 and sum(t["scored_per_fold"]) == N
+        assert t["covered"] is True and top.manifest["fixed_k_place_all"] is None
+        with pytest.raises(SpaceError, match="needs the variance-kept criterion and at least one target"):
+            fit_block(sp, ["a", "b"], fixed_k=8, fixed_k_rule="place_all", block="T", nulls=nulls, n_splits=3)
+
     def test_thin_target_below_the_rows_per_parameter_floor_is_unscoreable(self, spaces):
         sp = dict(spaces)
         X = sp["c"].X.copy()

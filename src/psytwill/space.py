@@ -47,7 +47,7 @@ import warnings
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -648,6 +648,43 @@ class BlockMap:
             S = (W - self.block_mean) @ self.block_components.T
             return S if k is None else S[:, :k]
         return self.scores_from_concat(W, k)
+
+
+def _place_all_k(fold_maps: Sequence["BlockMap"], members: Sequence[str], present: Mapping[str, np.ndarray],
+                 targets: Sequence[str], k_cap: int, cond_max: float) -> dict:
+    """Rule 6.5's guard k: the largest k at which every row a target is scored on is placed, stably.
+
+    Over the rows where any target is present, each presence pattern of the
+    block's members gets its stable k' (rule 5.4, cond <= ``cond_max``) on
+    every fold map, at most ``k_cap``. The place-all k is the smallest. Rows
+    with no member present can't be placed at any k; they are counted, and
+    recover nothing, as rule 6.4 scores every unplaced row.
+    """
+    from psytwill.placement import k_prime
+
+    n = len(next(iter(present.values())))
+    rows = np.zeros(n, dtype=bool)
+    for t in targets:
+        rows |= np.asarray(present[t], dtype=bool)
+    P = np.column_stack([np.asarray(present[m], dtype=bool) for m in members])[rows]
+    pats, counts = np.unique(P, axis=0, return_counts=True)
+    per, no_member = [], 0
+    for pat, c in zip(pats, counts):
+        on = [m for m, v in zip(members, pat) if v]
+        if not on:
+            no_member += int(c)
+            continue
+        ks = min(int(k_prime(fm, on, k_cap, cond_max=cond_max)["k_prime_stable"]) for fm in fold_maps)
+        per.append({"absent": [m for m, v in zip(members, pat) if not v], "n_rows": int(c), "k_prime_stable": ks})
+    if not per:
+        raise SpaceError("place-all k: no row a target is scored on has a block member present")
+    per.sort(key=lambda d: (d["k_prime_stable"], -d["n_rows"]))
+    if per[0]["k_prime_stable"] < 1:
+        raise SpaceError(f"place-all k is 0: rows lacking {per[0]['absent']} ({per[0]['n_rows']}) can't be "
+                         "placed stably at any k")
+    return {"rule": "place_all (psytwill-space 0.3.0 rule 6.5)", "asked": int(k_cap),
+            "used": per[0]["k_prime_stable"], "cond_max": float(cond_max), "binding": per[0],
+            "patterns": per, "n_rows": int(rows.sum()), "rows_no_member": no_member}
 
 
 def _unique_patterns(present: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1949,6 +1986,7 @@ def fit_block(
     placement_cond_max: float | None = None,
     cap_fixed_k: bool = False,
     target_rows_per_param: float = TARGET_ROWS_PER_PARAM,
+    fixed_k_rule: str | None = None,
 ) -> BlockFit:
     """Fit one private block; see the module docstring for the pipeline.
 
@@ -1983,7 +2021,12 @@ def fit_block(
     (worst scored cell >= ``var_kept_floor``). ``cap_fixed_k`` lowers a
     ``fixed_k`` above the concatenation's rank to that rank, recorded as
     ``fixed_k_capped`` (a leave-one-out or guard block can have fewer
-    directions than the base block's k). ``"ridge"``: the 0.1-0.2.x
+    directions than the base block's k). ``fixed_k_rule="place_all"`` (with
+    outside ``targets``; psytwill-space 0.3.0 rule 6.5's guard k) lowers the
+    fixed k to the place-all k: the smallest stable k' (rule 5.4), over the
+    folds, of the presence patterns of the rows where a target is present, so
+    the block places every such row that has any member. It is recorded as
+    ``fixed_k_place_all`` with the pattern that binds. ``"ridge"``: the 0.1-0.2.x
     ridge R^2 + neighbour-overlap criterion below (``r2_min`` ... ``block_size``,
     ``per_corpus``), kept to rebuild a 0.2.x fit as it was. ``k_schedule``
     defaults to :data:`VARIANCE_KEPT_K_SCHEDULE` or :data:`DEFAULT_K_SCHEDULE`.
@@ -2291,6 +2334,12 @@ def fit_block(
 
     members_declared = list(members)
     fixed_k_capped: dict | None = None
+    fixed_k_place_all: dict | None = None
+    if fixed_k_rule not in (None, "place_all"):
+        raise SpaceError(f"fixed_k_rule {fixed_k_rule!r}: the only rule is 'place_all'")
+    if fixed_k_rule is not None and (ridge or not targets):
+        raise SpaceError("fixed_k_rule 'place_all' sets the k outside targets are read at: it needs the "
+                         "variance-kept criterion and at least one target")
     target_placed: dict[str, list] = {}  # target -> per fold [placed, scored] held-out rows (rule 6.4)
     auto_attached: list[dict] = []
     auto_attach_not_kept: list[dict] = []
@@ -2311,6 +2360,13 @@ def fit_block(
                 raise SpaceError(f"fixed k {fixed_k} exceeds the concatenation's rank {k_top}")
             fixed_k_capped = {"asked": int(fixed_k), "used": int(k_top), "reason": "concatenation rank"}
             fixed_k = int(k_top)
+        if fixed_k_rule is not None and score:
+            from psytwill.placement import STABLE_COND_MAX
+
+            fixed_k_place_all = _place_all_k(
+                fold_maps, members, present, targets, int(k_top if fixed_k is None else fixed_k),
+                STABLE_COND_MAX if placement_cond_max is None else float(placement_cond_max))
+            fixed_k = fixed_k_place_all["used"]
         schedule = ([] if not score else [int(fixed_k)] if fixed_k is not None
                     else _vk_schedule(k_schedule, k_top))
         curve: list[dict] = []
@@ -2812,6 +2868,7 @@ def fit_block(
         "per_member": per_member,
         "outside_targets": targets,
         "fixed_k_capped": fixed_k_capped,
+        "fixed_k_place_all": fixed_k_place_all,
         "per_target": per_target,
         "target_rows": {"mode": target_rows,
                         # rows the table lacks + rows the target is undefinable on
