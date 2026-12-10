@@ -88,7 +88,9 @@ from psytwill.exceptions import SpaceError
 # split `members` (coverage per member, `members_admitted`, `admitted_members`) and
 # `validity_waived`; validity `adjustment`; gap `form` (feature | brain); rescue
 # evidence may list per-ROI `targets`
-MEMBERSHIP_SCHEMA_VERSION = "1.1"
+# 1.2: a one-member block keeps its member as `sole_member` (no leave-one-out fit); declared
+# validity columns, gap targets and rescue targets must equal the evidence's
+MEMBERSHIP_SCHEMA_VERSION = "1.2"
 MEMBERSHIP_RULE = "psytwill-space 0.3.0 rules 6.1-6.10"
 DEFAULTS = {
     "covered_floor": 0.80,
@@ -101,8 +103,12 @@ DEFAULTS = {
     # external-brain register's gap, read in rule 6.6's form per target section
     "entry": {"alpha": 0.05, "brain_holm_alpha": 0.025, "brain_min_subject_share": 2 / 3,
               "brain_min_median_delta_r2": 0.002},
-    "rescue": {"available": True, "holm_alpha": 0.025, "min_subject_share": 2 / 3, "min_median_delta_r2": 0.002},
+    # targets: the sections (ROIs) the per-ROI rescue form is read in; declared, the evidence must list
+    # exactly these (no section added or dropped after the prereg)
+    "rescue": {"available": True, "holm_alpha": 0.025, "min_subject_share": 2 / 3, "min_median_delta_r2": 0.002,
+               "targets": []},
 }
+GAP_KEYS = {"name", "register", "form", "targets", "note"}
 VALIDITY_ADJUSTMENTS = ("holm", "max_t")
 GAP_FORMS = ("feature", "brain")
 PASS_KEYS = {"name", "block", "base", "out", "covered_floor", "rows_per_param"}
@@ -175,6 +181,8 @@ def load_prereg(path: str | Path) -> dict:
         unknown = set(c) - set(CANDIDATE_REQUIRED) - set(CANDIDATE_OPTIONAL)
         if unknown:
             raise SpaceError(f"{p}: candidate {c['name']!r}: unknown keys {sorted(unknown)}")
+        if set(c["gap"]) - GAP_KEYS:
+            raise SpaceError(f"{p}: candidate {c['name']!r}: unknown gap keys {sorted(set(c['gap']) - GAP_KEYS)}")
         c["gap"] = {**c["gap"], "form": c["gap"].get("form", "feature")}
         if c["gap"]["form"] not in GAP_FORMS:
             raise SpaceError(f"{p}: candidate {c['name']!r}: gap form is one of {GAP_FORMS}")
@@ -275,7 +283,8 @@ def plan(prereg_path: str | Path) -> Path:
     fits_dir = out / "fits"
     rpp = float(ps["rows_per_param"])
     fits = []
-    for m in members:
+    # a one-member block has no rest to cover its member (rule 6.4): no leave-one-out fit
+    for m in (members if len(members) > 1 else []):
         fits.append({"id": f"lomo__{m}", "kind": "lomo", "member": m,
                      "argv": _fit_argv(str(base), str(fits_dir), f"lomo__{m}", leave_out=m, rows_per_param=rpp)})
     for m in members:
@@ -462,6 +471,21 @@ def _evidence(path: Path, kind: str, key: str, name: str, missing: list) -> dict
     return {**ev, "_path": str(path), "_sha256": _sha(path)}
 
 
+def _same_set(ev: Mapping, field: str, key: str, declared, what: str) -> None:
+    """The evidence's ``field`` lists exactly the declared names (a declared list; a string declares none).
+
+    A family read on fewer columns or sections than the prereg named would loosen its
+    correction, and one read on others was not preregistered (rule 6.1).
+    """
+    if not isinstance(declared, (list, tuple)) or not declared:
+        return
+    got = [str(x[key]) for x in ev.get(field) or []]
+    if sorted(got) != sorted(map(str, declared)) or len(set(got)) != len(got):
+        extra, lack = sorted(set(got) - set(map(str, declared))), sorted(set(map(str, declared)) - set(got))
+        raise SpaceError(f"{what}: evidence {field} differ from the prereg's (extra {extra[:5]}, missing "
+                         f"{lack[:5]}{', duplicates' if len(set(got)) != len(got) else ''})")
+
+
 def _joint_id(members: Sequence[str]) -> str:
     return "joint__" + "+".join(members)
 
@@ -523,6 +547,10 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
 
     incumbents = {}
     for m in pl["base"]["members"]:
+        if len(pl["base"]["members"]) == 1:
+            incumbents[m] = {"nameable": pl["nameable"][m], "evidence": {}, "disposition": "keep",
+                             "reason": "sole_member"}
+            continue
         f = fits[f"lomo__{m}"]
         lomo = _coverage(f, f["manifest"], m, base_sha)
         rec: dict[str, Any] = {"nameable": pl["nameable"][m], "evidence": {"lomo": lomo}}
@@ -559,6 +587,7 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
             if ev is None:
                 rec.update(disposition=None, reason="awaiting_rescue_evidence")
             else:
+                _same_set(ev, "targets", "target", pr["rescue"].get("targets"), f"rescue of {m!r}")
                 v = rescue_verdict(ev, pr["rescue"])
                 rec["evidence"]["rescue"] = {**v, "file": ev["_path"], "sha256": ev["_sha256"]}
                 rec.update(disposition="keep" if v["passed"] else "prune",
@@ -586,6 +615,9 @@ def decide(plan_path: str | Path, out: str | Path | None = None) -> Path:
             rec.update(disposition=None, reason="awaiting_evidence")
             candidates[n] = rec
             continue
+        if val is not None:
+            _same_set(val, "columns", "column", c["columns"], f"validity of {n!r}")
+        _same_set(gap, "targets", "target", c["gap"].get("targets"), f"gap of {n!r}")
         vv = ({"passed": True, "waived": waived} if waived
               else validity_verdict(val, float(pr["validity"]["alpha"]), pr["validity"]["adjustment"]))
         gv = gap_verdict(gap, float(pr["entry"]["alpha"]), c["gap"]["form"], pr["entry"])
