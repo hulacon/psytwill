@@ -5,6 +5,13 @@ commit per version.
 
 ## Unreleased
 
+## 0.97.1 — 2026-12-11
+
+### Changed
+- **A binder of rank ≥ 3 stays in the block and is not a decision (rule 5.3).** Its record (`material`, `net_gain`,
+  `k_without`) is unchanged, but `space fit` reports it as staying rather than as a class-6 decision to make: a
+  member that passes the rules stays. `criterion.attach_rule` says so. No fit number changes.
+
 ## 0.97.0 — 2026-12-11
 
 ### Changed
