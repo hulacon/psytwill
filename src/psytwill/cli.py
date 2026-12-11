@@ -1032,6 +1032,9 @@ def _apply_like(args: argparse.Namespace) -> dict:
         args.seed = crit["random_state"]
         if args.var_kept_floor is None:
             args.var_kept_floor = crit["floor"]
+        if getattr(args, "k_resolution", None) is None:
+            # a manifest before space schema 1.27 walked to a schedule step
+            args.k_resolution = crit.get("k_resolution", "schedule")
     if args.k_schedule and args.fixed_k is not None:
         raise SpaceError("--k-schedule walks to the variant's own k; --fixed-k freezes it: give one")
     if args.k_schedule and args.no_criterion:
@@ -1174,7 +1177,9 @@ def _space_fit_setup(args: argparse.Namespace, *, curve_to_disk: bool = True) ->
               select=args.select, label_sources=rep.label_sources, absent=absent,
               target_rows=args.target_rows, criterion=args.criterion,
               var_kept_floor=VAR_KEPT_FLOOR if getattr(args, "var_kept_floor", None) is None else args.var_kept_floor,
-              attach=getattr(args, "attach", None) or (), cap_fixed_k=bool(getattr(args, "cap_k_at_rank", False)),
+              attach=getattr(args, "attach", None) or (),
+              **({"k_resolution": args.k_resolution} if getattr(args, "k_resolution", None) else {}),
+              cap_fixed_k=bool(getattr(args, "cap_k_at_rank", False)),
               fixed_k_rule=("place_all" if getattr(args, "fixed_k_rule", None) == "place-all" else None),
               **({"target_rows_per_param": args.target_rows_per_param}
                  if getattr(args, "target_rows_per_param", None) is not None else {}))
@@ -1313,22 +1318,32 @@ def _print_variance_kept(fit) -> None:
                  if pm["low_variance_cells"] else ""))
     for a in man["attached_given"]:
         print(f"  ATTACHED {a} (kept out of the block, as the --like source moved it)")
+    def cols(mv):
+        return f", {mv['width']} columns" if mv.get("width") is not None else ""
+
     for mv in man["auto_attached"]:
-        print(f"  ATTACHED {mv['member']} (rank {mv['whitened_rank']}, rule 5.3): kept {f3(mv['var_kept'])} at "
-              f"k={mv['k_below']} in {mv['corpus']} fold {mv['fold']}; k {mv['k_with']} with it -> "
-              f"{mv['k_without']} without")
+        print(f"  ATTACHED {mv['member']} (rank {mv['whitened_rank']}{cols(mv)}, rule 5.3): kept "
+              f"{f3(mv['var_kept'])} at k={mv['k_below']} in {mv['corpus']} fold {mv['fold']}; k {mv['k_with']} "
+              f"with it -> {mv['k_without']} without")
     for mv in man.get("auto_attach_not_kept") or []:
-        print(f"  considered {mv['member']} (rank {mv['whitened_rank']}): moving it left k at {mv['k_without']} "
-              f"(from {mv['k_with']}), so it stays in the block (rule 5.3: only moves that pay)")
+        print(f"  considered {mv['member']} (rank {mv['whitened_rank']}{cols(mv)}): moving it left k at "
+              f"{mv['k_without']} (from {mv['k_with']}), so it stays in the block (rule 5.3: only moves that "
+              f"shrink what ships)")
     b = man["binding"]
     if b:
         auto = crit["auto_attach_max_rank"]
         not_kept = {mv["member"] for mv in man.get("auto_attach_not_kept") or []}
-        note = ("a class-6 decision (rank above the auto-move's)" if auto is None or b["whitened_rank"] > auto
-                else "kept: moving it bought no k" if b["member"] in not_kept
+        material = b.get("material")
+        high = auto is None or b["whitened_rank"] > auto
+        note = ("a class-6 decision (rank above the auto-move's; moving it would ship fewer columns)"
+                if high and material is not False
+                else "stays: moving it would not ship fewer columns (rule 5.3)" if high
+                else "kept: moving it did not shrink what ships" if b["member"] in not_kept
                 else "not moved: the last deciding member")
-        print(f"  binding {b['member']} (rank {b['whitened_rank']}): kept {f3(b['var_kept'])} at k={b['k_below']} "
-              f"in {b['corpus']} fold {b['fold']}; k {b['k_with']} with it, {b['k_without']} without -- {note}")
+        net = f", net {b['net_gain']:+d} columns" if b.get("net_gain") is not None else ""
+        print(f"  binding {b['member']} (rank {b['whitened_rank']}{cols(b)}): kept {f3(b['var_kept'])} at "
+              f"k={b['k_below']} in {b['corpus']} fold {b['fold']}; k {b['k_with']} with it, {b['k_without']} "
+              f"without{net} -- {note}")
 
 
 def _print_placement(pl: dict, k: int, *, census: bool = True) -> None:
@@ -2915,6 +2930,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "naming the other one walks k afresh under it")
     f.add_argument("--var-kept-floor", type=float, default=None,
                    help="variance-kept floor (default .80, rule 5.1; a diagnostic arm otherwise)")
+    f.add_argument("--k-resolution", choices=("integer", "schedule"), default=None,
+                   help="variance kept: 'integer' (the default; rule 5.1) brackets k on the schedule, then "
+                        "reads the smallest integer inside the bracket that passes; 'schedule' stops at the "
+                        "schedule step. With --like: the source's (a manifest before space schema 1.27 "
+                        "walked on the schedule)")
     f.add_argument("--n-splits", type=int, default=5)
     f.add_argument("--targets",
                    help="comma-separated OUTSIDE targets: spaces scored by the block like members at "

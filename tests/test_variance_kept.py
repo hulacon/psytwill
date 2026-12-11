@@ -1,12 +1,15 @@
 """The variance-kept criterion (psytwill-space 0.3.0 rules 5.1-5.3, 5.7).
 
-k is the smallest schedule k at which every non-deferred member keeps >= .80
-of its variance in the block's reconstruction, worst fold, pooled and per
-corpus; a binding member of whitened rank <= 2 moves to the attached tier.
+k is the smallest k (the schedule brackets it, then every integer inside the
+bracket is read) at which every non-deferred member keeps >= .80 of its
+variance in the block's reconstruction, worst fold, pooled and per corpus; a
+binding member of whitened rank <= 2 moves to the attached tier, and the
+block is the walk that ships the fewest columns (k plus attached columns).
 What these pin: the estimator against an independent computation, the
-skip and row-floor rules, the walk's stopping point, the auto-attach move
-(a real refit without the member, rows kept), the binding record, and the
-CLI paths that must rebuild the same block (`--like` at a fixed k).
+skip and row-floor rules, the walk's stopping point at both resolutions, the
+auto-attach move (a real refit without the member, rows kept) and the
+net-width rule, the binding record, and the CLI paths that must rebuild the
+same block (`--like` at a fixed k).
 """
 
 import json
@@ -20,11 +23,13 @@ from psytwill.exceptions import SpaceError
 from psytwill.space import (
     AUTO_ATTACH_MAX_RANK,
     DEFAULT_CRITERION,
+    DEFAULT_K_RESOLUTION,
     LOW_VARIANCE_RATIO,
     MIN_CELL_ROWS,
     SPACE_SCHEMA_VERSION,
     VAR_KEPT_FLOOR,
     VARIANCE_KEPT_K_SCHEDULE,
+    _binding_member,
     _held_out,
     _folds,
     fit_block,
@@ -56,6 +61,22 @@ def spaces():
     # an independent member of whitened rank >= 3
     sp["d"] = _member("d", rng, rng.normal(size=(N, 3)), 8, noise=0.01)
     return sp
+
+
+def _matrix(name, X):
+    return SpaceMatrix(name=name, labels=[f"s{i:04d}" for i in range(X.shape[0])], X=X,
+                       features=[f"{name}_{j:03d}" for j in range(X.shape[1])])
+
+
+@pytest.fixture
+def moving():
+    """A one-column member r whose move pays: a carries private directions as
+    strong as r's, so keeping r costs k more than r's one column."""
+    rng = np.random.default_rng(0)
+    Z, P = rng.normal(size=(N, 2)), rng.normal(size=(N, 6))
+    a = Z @ rng.normal(size=(2, 24)) + 0.8 * P @ rng.normal(size=(6, 24)) + 0.02 * rng.normal(size=(N, 24))
+    b = Z @ rng.normal(size=(2, 6)) + 0.02 * rng.normal(size=(N, 6))
+    return {"a": _matrix("a", a), "b": _matrix("b", b), "r": _matrix("r", rng.normal(size=(N, 1)))}
 
 
 KW = dict(n_splits=3, k_schedule=(2, 4, 8, 16))
@@ -134,21 +155,41 @@ class TestEstimator:
 
 
 class TestWalk:
-    def test_k_is_the_first_schedule_step_every_member_keeps_the_floor(self, spaces):
-        fit = fit_block(spaces, ["a", "b", "c", "d"], block="T", **KW)
+    def test_k_is_the_smallest_integer_every_member_keeps_the_floor(self, spaces):
+        fit = fit_block(spaces, ["a", "b", "c", "d"], block="T", auto_attach_max_rank=None, **KW)
         man = fit.manifest
         assert man["criterion"]["name"] == DEFAULT_CRITERION == "variance_kept"
-        assert man["space_schema_version"] == SPACE_SCHEMA_VERSION == "1.26"
+        assert man["criterion"]["k_resolution"] == DEFAULT_K_RESOLUTION == "integer"
+        assert man["space_schema_version"] == SPACE_SCHEMA_VERSION == "1.27"
         worst = pd.DataFrame([r for r in fit.curve if r["status"] == "scored"]).groupby(["k", "member"])["var_kept"].min()
-        ks = sorted({r["k"] for r in fit.curve})
-        assert ks[-1] == fit.k  # the walk stopped at the first pass
+        assert fit.k not in KW["k_schedule"]  # read inside the bracket, not at a step
         assert (worst.loc[fit.k] >= VAR_KEPT_FLOOR).all()
-        assert (worst.loc[ks[-2]] < VAR_KEPT_FLOOR).any()
+        # every integer between the last failing step and k was read, and failed
+        last_fail = max(k for k in KW["k_schedule"] if k < fit.k)
+        for k in range(last_fail, fit.k):
+            assert (worst.loc[k] < VAR_KEPT_FLOOR).any()
+        assert max(worst.index.get_level_values("k")) <= max(x for x in KW["k_schedule"] if x >= fit.k)
         for m in fit.members:
             pm = man["per_member"][m]
             assert pm["passed_all_folds"] is True
             assert pm["var_kept_worst"] == pytest.approx(worst.loc[(fit.k, m)])
             assert "r2_per_fold" not in pm
+
+    def test_schedule_resolution_stops_at_the_step(self, spaces):
+        fine = fit_block(spaces, ["a", "b", "c", "d"], block="T", auto_attach_max_rank=None, **KW)
+        fit = fit_block(spaces, ["a", "b", "c", "d"], block="T", auto_attach_max_rank=None,
+                        k_resolution="schedule", **KW)
+        ks = sorted({r["k"] for r in fit.curve})
+        assert fit.manifest["criterion"]["k_resolution"] == "schedule"
+        assert ks[-1] == fit.k in KW["k_schedule"] and set(ks) <= set(KW["k_schedule"])
+        assert ks[-2] < fine.k <= fit.k
+        with pytest.raises(SpaceError, match="k resolution"):
+            fit_block(spaces, ["a", "b"], block="T", k_resolution="half", **KW)
+
+    def test_the_schedules_first_step_is_its_floor(self, spaces):
+        # a, b and c share 4 latent directions: k 4 passes, so a first step of 5 is never refined below
+        fit = fit_block(spaces, ["a", "b", "c"], block="T", n_splits=3, k_schedule=(5, 16))
+        assert fit.k == 5 and {r["k"] for r in fit.curve} == {5}
 
     def test_default_schedule_reaches_past_256(self):
         assert {288, 320, 384, 448} <= set(VARIANCE_KEPT_K_SCHEDULE)
@@ -279,21 +320,38 @@ class TestWalk:
 
 
 class TestAttach:
-    def test_rank_two_binder_moves_out_and_the_block_is_refitted(self, spaces):
-        fit = fit_block(spaces, ["a", "b", "c", "r"], block="T", **KW)
+    def test_rank_two_binder_moves_out_and_the_block_is_refitted(self, moving):
+        fit = fit_block(moving, ["a", "b", "r"], block="T", **KW)
         man = fit.manifest
-        assert fit.members == ["a", "b", "c"] and man["members_declared"] == ["a", "b", "c", "r"]
+        assert fit.members == ["a", "b"] and man["members_declared"] == ["a", "b", "r"]
         (mv,) = man["auto_attached"]
         assert mv["member"] == "r" and mv["whitened_rank"] <= AUTO_ATTACH_MAX_RANK and mv["basis"] == "auto"
         assert mv["var_kept"] < VAR_KEPT_FLOOR and mv["k_with"] > mv["k_without"] == fit.k
         assert mv["k_cost"] == mv["k_with"] - mv["k_without"]
-        assert [w["n_members"] for w in man["k_walks"]] == [4, 3]
+        # the net-width rule: the move saved more k than the one column it attaches
+        assert mv["width"] == 1 and mv["net_gain"] == mv["k_cost"] - 1 > 0
+        w0, w1 = man["k_walks"]
+        assert (w0["n_members"], w1["n_members"]) == (3, 2) and w1["kept"] and not w0["kept"]
+        assert w0["shipped_width"] == w0["k"] and w1["shipped_width"] == w1["k"] + 1 < w0["shipped_width"]
+        assert man["criterion"]["attach_rule"].startswith("least shipped width")
         assert {r["walk"] for r in fit.curve} == {0, 1}
         assert "r" not in fit.map.members and "r" not in man["per_member"]
         # the rows stay those aligned on every declared member
-        alone = fit_block(spaces, ["a", "b", "c"], block="T", **KW)
+        alone = fit_block(moving, ["a", "b"], block="T", **KW)
         assert man["n_rows"] == alone.manifest["n_rows"] and fit.k == alone.k
         assert np.allclose(fit.map.block_components, alone.map.block_components, atol=1e-10)
+
+    def test_a_move_that_does_not_shrink_what_ships_is_considered_not_kept(self, spaces):
+        # DECIDED 2026-12-11 (Ben): a move pays only if k falls by more than the
+        # columns it attaches. Here r (3 columns) costs 2 k: moving it would ship more
+        fit = fit_block(spaces, ["a", "b", "c", "r"], block="T", **KW)
+        man = fit.manifest
+        assert "r" in fit.members and man["auto_attached"] == []
+        (nk,) = man["auto_attach_not_kept"]
+        assert nk["member"] == "r" and nk["width"] == 3 and nk["net_gain"] == nk["k_cost"] - 3 <= 0
+        assert [w["kept"] for w in man["k_walks"]] == [True, False]
+        assert man["binding"]["member"] == "r" and man["binding"]["material"] is False
+        assert man["per_member"]["r"]["passed_all_folds"] is True
 
     def test_a_move_that_buys_no_k_is_considered_not_kept(self):
         # DECIDED 2026-11-28 (Ben): keep moves only up to the earliest walk at the lowest k.
@@ -303,7 +361,8 @@ class TestAttach:
         Z = rng.normal(size=(N, 2))
         sp = {"m1": _member("m1", rng, Z, 3, noise=0.01), "m2": _member("m2", rng, Z, 3, noise=0.01),
               "r": _member("r", rng, rng.normal(size=(N, 1)), 3, noise=0.01)}
-        fit = fit_block(sp, ["m1", "m2", "r"], block="T", n_splits=3, k_schedule=(1, 2, 3))
+        fit = fit_block(sp, ["m1", "m2", "r"], block="T", n_splits=3, k_schedule=(1, 2, 3),
+                        k_resolution="schedule")
         man = fit.manifest
         assert fit.k == 2 and fit.members == ["m1", "m2"]
         assert [mv["member"] for mv in man["auto_attached"]] == ["r"] and man["auto_attached"][0]["k_cost"] > 0
@@ -328,20 +387,51 @@ class TestAttach:
         assert fit.manifest["auto_attached"] == [] and "d" in fit.members
         assert b["member"] == "d" and b["whitened_rank"] > AUTO_ATTACH_MAX_RANK
         assert b["k_with"] == fit.k and b["k_without"] < fit.k and b["var_kept"] < VAR_KEPT_FLOOR
+        # d's 8 columns outweigh the k it costs: no class-6 decision to make
+        assert b["width"] == 8 and b["net_gain"] == b["k_with"] - b["k_without"] - 8 and b["material"] is False
+        # k_without is read at integer resolution too: one below it fails without d
+        worst = pd.DataFrame([r for r in fit.curve if r["status"] == "scored"]).groupby(["k", "member"])["var_kept"].min()
+        assert (worst.loc[b["k_without"]].drop("d") >= VAR_KEPT_FLOOR).all()
+        assert (worst.loc[b["k_without"] - 1].drop("d") < VAR_KEPT_FLOOR).any()
+
+    def test_binding_record_net_width(self):
+        """The record's arithmetic on a hand-made curve: material when k falls by
+        more than the member's columns, or when no k passes with it."""
+        ok, bad = ({"var_kept": v, "corpus": "all", "fold": 0, "n_rows": 50} for v in (0.9, 0.5))
+
+        def curve(rows):
+            return {k: dict(zip(("x", "y"), v)) for k, v in rows.items()}
+
+        wb = curve({8: (bad, bad), 16: (ok, bad), 24: (ok, ok)})
+        rank, width = {"x": 5, "y": 3}, {"x": 40, "y": 2}
+        read = {}
+
+        def passes(k, who):  # y passes from 20 on, x from 9 on
+            read[k] = who
+            return all((k >= 20) if m == "y" else (k >= 9) for m in who)
+
+        b = _binding_member(wb, 24, ["x", "y"], VAR_KEPT_FLOOR, rank, width=width, passes=passes)
+        assert b["member"] == "y" and b["k_without"] == 9 and set(read) == set(range(9, 10))
+        assert b["width"] == 2 and b["net_gain"] == 24 - 9 - 2 and b["material"] is True
+        b = _binding_member(wb, 24, ["x", "y"], VAR_KEPT_FLOOR, rank, width={"x": 40, "y": 15})
+        assert b["k_without"] == 16 and b["net_gain"] == -7 and b["material"] is False
+        b = _binding_member(curve({8: (bad, bad), 16: (ok, bad)}), None, ["x", "y"], VAR_KEPT_FLOOR, rank,
+                            width=width)
+        assert b["k_with"] is None and b["net_gain"] is None and b["material"] is True
 
     def test_auto_attach_off_keeps_the_binder(self, spaces):
         fit = fit_block(spaces, ["a", "b", "c", "r"], block="T", auto_attach_max_rank=None, **KW)
         assert "r" in fit.members and fit.manifest["auto_attached"] == []
         assert fit.manifest["binding"]["member"] == "r"
 
-    def test_given_attach_rebuilds_the_moved_block_at_its_k(self, spaces):
-        walked = fit_block(spaces, ["a", "b", "c", "r"], block="T", **KW)
-        again = fit_block(spaces, ["a", "b", "c", "r"], block="T", attach=["r"], fixed_k=walked.k, **KW)
+    def test_given_attach_rebuilds_the_moved_block_at_its_k(self, moving):
+        walked = fit_block(moving, ["a", "b", "r"], block="T", **KW)
+        again = fit_block(moving, ["a", "b", "r"], block="T", attach=["r"], fixed_k=walked.k, **KW)
         assert again.members == walked.members and again.manifest["attached_given"] == ["r"]
         assert np.array_equal(again.map.block_components, walked.map.block_components)
 
-    def test_manifest_round_trips(self, spaces, tmp_path):
-        fit = fit_block(spaces, ["a", "b", "c", "r"], block="T", corpora=CORPORA, **KW)
+    def test_manifest_round_trips(self, moving, tmp_path):
+        fit = fit_block(moving, ["a", "b", "r"], block="T", corpora=CORPORA, **KW)
         _, mpath, cpath = save_fit(fit, tmp_path, stem="T")
         back = load_fit(mpath)
         assert back.members == fit.members and back.k == fit.k
@@ -352,7 +442,7 @@ class TestAttach:
 
 # ---------------------------------------------------------------- CLI
 
-N_STIM, N_BINS = 24, 6
+N_STIM, N_BINS, PRIV = 24, 6, 8
 
 
 def _table(path, corpus, rng, W, solo):
@@ -362,7 +452,11 @@ def _table(path, corpus, rng, W, solo):
         for b in range(N_BINS):
             z = rng.normal(size=2)
             for model, w in W.items():
-                x = (rng.normal(size=1) @ w if model in solo else z @ w) + 0.02 * rng.normal(size=w.shape[1])
+                # a solo model has its own latent; rows of w past the shared two
+                # are the model's private directions
+                lat = (rng.normal(size=w.shape[0]) if model in solo
+                       else np.concatenate([z, rng.normal(size=w.shape[0] - 2)]))
+                x = lat @ w + 0.02 * rng.normal(size=w.shape[1])
                 for j, v in enumerate(x):
                     rows.append((sid, 0.25 + 0.5 * b, model, f"{model}_{j:02d}", float(v)))
     df = pd.DataFrame(rows, columns=["stimulus_id", "time", "model", "feature", "value"])
@@ -377,13 +471,16 @@ def _table(path, corpus, rng, W, solo):
 @pytest.fixture
 def tables(tmp_path):
     rng = np.random.default_rng(0)
-    W = {"a": rng.normal(size=(2, 6)), "b": rng.normal(size=(2, 3)), "r": rng.normal(size=(1, 3))}
+    # r: one column of its own. a's private directions are as strong as r's, so
+    # keeping r costs k more than its one column and its move (rule 5.3) pays
+    W = {"a": np.vstack([rng.normal(size=(2, 8)), rng.normal(size=(PRIV, 8))]),
+         "b": rng.normal(size=(2, 3)), "r": rng.normal(size=(1, 1))}
     return [_table(tmp_path / f"{c}_audio_frames_features.parquet", c, rng, W, solo={"r"})
             for c in ("librispeech", "musopen")]
 
 
 ARGS = ["--key", "stimulus_id,time", "--window", "0.5", "--groups-from-label",
-        "--k-schedule", "1,2,3", "--n-splits", "3"]
+        "--k-schedule", "2,4,8", "--n-splits", "3"]
 
 
 class TestCLI:
@@ -412,10 +509,19 @@ class TestCLI:
         wa, wb = (np.load(out / f"{s}.npz") for s in ("T", "T2"))
         assert np.array_equal(wa["block_components"], wb["block_components"])
         # a walk re-derives the move from the declared members
-        assert main(["space", "fit", "--like", str(out / "T.json"), "--k-schedule", "1,2,3", "-o", str(out),
+        assert main(["space", "fit", "--like", str(out / "T.json"), "--k-schedule", "2,4,8", "-o", str(out),
                      "--stem", "T3"]) == 0
         c = json.loads((out / "T3.json").read_text())
         assert c["attached_given"] == [] and [x["member"] for x in c["auto_attached"]] == ["r"]
+        assert c["criterion"]["k_resolution"] == a["criterion"]["k_resolution"] == "integer"
+        # a source from before space schema 1.27 walked to a schedule step, and a re-walk does too
+        old = dict(a, criterion={k: v for k, v in a["criterion"].items() if k != "k_resolution"})
+        (out / "OLD.json").write_text(json.dumps(old))
+        (out / "OLD.npz").write_bytes((out / "T.npz").read_bytes())
+        assert main(["space", "fit", "--like", str(out / "OLD.json"), "--k-schedule", "2,4,8", "-o", str(out),
+                     "--stem", "T4"]) == 0
+        d = json.loads((out / "T4.json").read_text())
+        assert d["criterion"]["k_resolution"] == "schedule" and d["k"] in (2, 4, 8)
 
     def test_ridge_source_keeps_ridge_and_switching_walks(self, tables, tmp_path):
         out = tmp_path / "space"

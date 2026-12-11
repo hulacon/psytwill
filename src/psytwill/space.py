@@ -7,8 +7,9 @@ one of two criteria (``fit_block(criterion=...)``):
 
 * ``variance_kept`` (the default; psytwill-space 0.3.0 rules 5.1-5.3): every
   non-deferred member keeps >= .80 of its variance in the block's
-  reconstruction, in the worst fold, pooled and per corpus; a binding member
-  of whitened rank <= 2 moves to the attached tier;
+  reconstruction, in the worst fold, pooled and per corpus, with k read at
+  integer resolution; a binding member of whitened rank <= 2 moves to the
+  attached tier when the move ships fewer columns;
 * ``ridge`` (0.1-0.2.x, kept to rebuild those fits): the feature-space-geometry
   pre-registered subsumption criterion, ridge R^2 (block scores -> space) >=
   ``r2_min`` AND top-``k_nn`` neighbour overlap beating its permutation null
@@ -322,7 +323,13 @@ def split_members(models: Sequence[str]) -> list[str]:
 # when every member is gated: the declared gates reach that pattern, so it is
 # no longer listed as undeclared (`psytwill.placement.none_declared`, read
 # from `member_gates`, so older manifests read the same at the card).
-SPACE_SCHEMA_VERSION = "1.26"
+# 1.27: k at integer resolution (rule 5.1; `criterion.k_resolution`, "schedule"
+# for the step-resolution walk) and rule 5.3's net-width rule
+# (`criterion.attach_rule`): each `k_walks` entry has `shipped_width` (k plus
+# the columns its moves attach), the block is the walk with the least, and
+# `binding` and each move carry the member's `width` (columns) and `net_gain`;
+# `binding.material` says whether moving the binder would ship fewer columns.
+SPACE_SCHEMA_VERSION = "1.27"
 TARGET_ROW_MODES = ("narrow", "block")
 WINDOW_SOURCES = ("sidecar", "battery", "undeclared")
 
@@ -1633,6 +1640,17 @@ AUTO_ATTACH_MAX_RANK = 2
 #: the 0.2.x schedule plus the steps between 256 and full rank that the class-5
 #: and settle-4 scoring read (V's 320 and L's 384 were set on them)
 VARIANCE_KEPT_K_SCHEDULE: tuple[int, ...] = DEFAULT_K_SCHEDULE + (288, 320, 384, 448)
+#: rule 5.1: how finely k is read. "integer" (the default): the schedule brackets
+#: k and the walk then scores every integer between the last failing step and
+#: the first passing one, so k is the smallest integer that passes (the
+#: schedule's first step is its floor). "schedule": k is a schedule step, as
+#: fits before psytwill 0.97 read it. A coarse step was an implicit, uneven
+#: materiality threshold for rule 5.3's moves; the net-width rule replaces it.
+K_RESOLUTIONS = ("integer", "schedule")
+DEFAULT_K_RESOLUTION = "integer"
+#: rule 5.3: the block is the walk that ships the fewest columns
+ATTACH_RULE = ("least shipped width: k plus the attached members' columns, earliest walk on a tie; "
+               "a higher-rank binder is a decision only when moving it would ship fewer columns")
 #: curve-row status of a variance-kept cell; only "scored" cells decide k
 CELL_STATUSES = ("scored", "low_variance", "too_few_rows", "no_variance")
 
@@ -1836,16 +1854,22 @@ def _keeps(cell: dict | None, floor: float) -> bool:
 
 
 def _binding_member(worst_by_k: dict[int, dict], chosen: int | None, deciding: Sequence[str],
-                    floor: float, rank: dict[str, int]) -> dict | None:
+                    floor: float, rank: dict[str, int], width: dict[str, int] | None = None,
+                    passes=None) -> dict | None:
     """Rule 5.3: the member that sets k, with k with and without it on the same fold maps.
 
-    The binder is the deciding member that keeps least at the schedule k just
+    The binder is the deciding member that keeps least at the walked k just
     below the chosen one (at the top k when none passes); a member with no
     scored cell there counts as keeping least. None when k is the schedule's
     first step (nothing binds). ``k_without`` is the smallest walked k at which
-    every OTHER deciding member passes, on the walk's own fold maps.
+    every OTHER deciding member passes, on the walk's own fold maps; with
+    ``passes`` (the walk's scorer, integer resolution) it is refined to the
+    integer between the walked k below it and it. With ``width`` ({member:
+    columns}) the record carries the move's net gain, k_with - k_without -
+    width (None when no k passes with the binder), and ``material``: moving
+    the binder would ship fewer columns (k plus attached columns).
     """
-    ks = list(worst_by_k)
+    ks = sorted(worst_by_k)
     if not ks or not deciding:
         return None
     if chosen is not None:
@@ -1862,31 +1886,51 @@ def _binding_member(worst_by_k: dict[int, dict], chosen: int | None, deciding: S
     cell = worst_by_k[kb][b]
     rest = [m for m in deciding if m != b]
     k_without = next((k for k in ks if all(_keeps(worst_by_k[k][m], floor) for m in rest)), None)
-    return {"member": b, "whitened_rank": int(rank[b]), "k_below": int(kb),
-            "var_kept": None if cell is None else cell["var_kept"],
-            "corpus": None if cell is None else cell["corpus"],
-            "fold": None if cell is None else cell["fold"],
-            "n_rows": None if cell is None else cell["n_rows"],
-            "k_with": chosen, "k_without": k_without}
+    if passes is not None and k_without is not None:
+        below = [k for k in ks if k < k_without]
+        if below:
+            k_without = next((k for k in range(below[-1] + 1, k_without) if passes(k, rest)), k_without)
+    out = {"member": b, "whitened_rank": int(rank[b]), "k_below": int(kb),
+           "var_kept": None if cell is None else cell["var_kept"],
+           "corpus": None if cell is None else cell["corpus"],
+           "fold": None if cell is None else cell["fold"],
+           "n_rows": None if cell is None else cell["n_rows"],
+           "k_with": chosen, "k_without": k_without}
+    if width is not None:
+        w = int(width[b])
+        out["width"] = w
+        out["net_gain"] = None if chosen is None or k_without is None else int(chosen) - int(k_without) - w
+        out["material"] = k_without is not None and (chosen is None or out["net_gain"] > 0)
+    return out
 
 
 def _walk_variance_kept(fold_maps: list[BlockMap], aligned: dict[str, SpaceMatrix], folds, members: Sequence[str],
                         present: dict[str, np.ndarray], corpora: np.ndarray | None, schedule: Sequence[int], *,
                         deciding: Sequence[str], floor: float, low_variance: float, min_rows: int, walk: int,
-                        record=None, progress=None) -> tuple[int | None, dict[int, dict]]:
+                        refine: bool = False, record=None, progress=None):
     """Walk ``schedule`` on the fold maps; stop at the first k every deciding member passes.
 
-    ``record`` receives each curve row. Returns the k (None: none passes) and,
-    per walked k, each member's worst scored cell.
+    With ``refine`` (rule 5.1 at integer resolution) the walk then scores each
+    integer between the last failing step and the passing one, and k is the
+    first that passes; the schedule's first step is its floor. ``record``
+    receives each curve row. Returns the k (None: none passes), per scored k
+    each member's worst scored cell, and ``passes(k, members)``, which scores
+    k on these fold maps if it is not yet scored.
     """
     held = [_held_out(fm, aligned, test) for fm, (_, test) in zip(fold_maps, folds)]
     corp = [None if corpora is None else corpora[ho.test] for ho in held]
     worst_by_k: dict[int, dict] = {}
     n_steps, step = len(schedule) * len(held), 0
-    for k in schedule:
+
+    def score(k: int) -> dict:
+        nonlocal step, n_steps
+        k = int(k)
+        if k in worst_by_k:
+            return worst_by_k[k]
         rows = []
         for fi, ho in enumerate(held):
             step += 1
+            n_steps = max(n_steps, step)
             if progress:
                 progress(step, n_steps, f"walk {walk} k={k} fold={fi}")
             for r in variance_kept_cells(ho, k, members, present, corp[fi], low_variance=low_variance,
@@ -1897,10 +1941,22 @@ def _walk_variance_kept(fold_maps: list[BlockMap], aligned: dict[str, SpaceMatri
                 rows.append(r)
                 if record is not None:
                     record(r)
-        worst_by_k[int(k)] = _worst_cells(rows, members)
-        if all(_keeps(worst_by_k[int(k)][m], floor) for m in deciding):
-            return int(k), worst_by_k
-    return None, worst_by_k
+        worst_by_k[k] = _worst_cells(rows, members)
+        return worst_by_k[k]
+
+    def passes(k: int, who: Sequence[str]) -> bool:
+        w = score(k)
+        return all(_keeps(w[m], floor) for m in who)
+
+    prev = None
+    for k in schedule:
+        if passes(k, deciding):
+            k = int(k)
+            if refine and prev is not None:
+                k = next(j for j in range(prev + 1, k + 1) if passes(j, deciding))
+            return k, worst_by_k, passes
+        prev = int(k)
+    return None, worst_by_k, passes
 
 
 def _vk_schedule(k_schedule: Sequence[int], k_top: int) -> list[int]:
@@ -1986,6 +2042,7 @@ def fit_block(
     min_cell_rows: int = MIN_CELL_ROWS,
     auto_attach_max_rank: int | None = AUTO_ATTACH_MAX_RANK,
     attach: Sequence[str] = (),
+    k_resolution: str = DEFAULT_K_RESOLUTION,
     member_gates: dict[str, Sequence[str]] | None = None,
     placement_cond_max: float | None = None,
     cap_fixed_k: bool = False,
@@ -2002,19 +2059,24 @@ def fit_block(
     keeps at its class's k'.
 
     ``criterion`` chooses k. ``"variance_kept"`` (the default; psytwill-space
-    0.3.0 rules 5.1-5.3, 5.7): k is the smallest schedule k at which every
+    0.3.0 rules 5.1-5.3, 5.7): k is the smallest k at which every
     non-deferred member keeps at least ``var_kept_floor`` of its variance in
     the block's reconstruction (:func:`variance_kept_cells`) in every scored
     cell -- every fold's held-out rows, pooled and, when ``corpora`` names two
     or more corpora, per corpus (``low_variance`` / ``min_cell_rows``: rule
-    5.2). A member with no scored cell blocks k. The member that binds k is
-    recorded with k with and without it (``binding``). A binder of whitened
+    5.2). ``k_resolution`` (:data:`K_RESOLUTIONS`): "integer" (the default)
+    walks the schedule to bracket k, then every integer inside the bracket;
+    "schedule" stops at the schedule step. A member with no scored cell blocks
+    k. The member that binds k is recorded with k with and without it, its
+    column width and the move's net gain (``binding``). A binder of whitened
     rank <= ``auto_attach_max_rank`` (None: never) moves to the attached tier:
     it leaves the block, the fold maps are refitted without it (its rows stay
-    the fit's rows) and the walk reruns, repeatedly. The block is the earliest
-    walk reaching the walks' lowest k: its moves go in ``auto_attached`` with
-    their k cost, later (zero-gain) ones in ``auto_attach_not_kept``. A
-    binder of higher rank stays, for a logged class-6 decision. ``attach``
+    the fit's rows) and the walk reruns, repeatedly. The block is the walk
+    that ships the fewest columns, k plus the moved members' columns (earliest
+    on a tie; :data:`ATTACH_RULE`): its moves go in ``auto_attached`` with
+    their k cost and net gain, later ones in ``auto_attach_not_kept``. A
+    binder of higher rank stays; it is a logged class-6 decision only when
+    its move is ``material`` (k would fall by more than its columns). ``attach``
     names declared members kept out of the block
     from the start, as a source fit's moves (``space fit --like``). The
     criterion is not weighted. Outside ``targets`` never decide k; at the
@@ -2118,6 +2180,8 @@ def fit_block(
         raise SpaceError(f"fixed k {fixed_k} must be >= 1")
     if criterion not in CRITERIA:
         raise SpaceError(f"unknown criterion {criterion!r}; use one of {CRITERIA}")
+    if k_resolution not in K_RESOLUTIONS:
+        raise SpaceError(f"unknown k resolution {k_resolution!r}; use one of {K_RESOLUTIONS}")
     ridge = criterion == "ridge"
     if ridge:
         _check_perm_floor(n_perm, alpha)
@@ -2385,22 +2449,28 @@ def fit_block(
         # block; the fold maps are refitted without it (the other members'
         # whiteners kept exactly) and the walk reruns, until a walk's binder is
         # of higher rank, nothing binds, or one deciding member is left. The
-        # moves are then kept only up to the earliest walk reaching the walks'
-        # lowest k (DECIDED 2026-11-28, Ben: keep moves that pay); later ones are
-        # recorded as considered, not kept
+        # block is then the walk that ships the fewest columns -- its k plus the
+        # columns its moves attach -- the earliest on a tie (DECIDED 2026-11-28,
+        # Ben: keep moves that pay; 2026-12-11, Ben: a move pays only if it
+        # shrinks what ships). Later moves are recorded as considered, not kept
+        refine = k_resolution == "integer" and fixed_k is None
+        width = {m: len(fold_maps[0].whiteners[m].features) for m in members} if score else {}
         states: list[dict] = []
         while score:
             deciding = [m for m in members if m not in defer]
             rank = {m: max(fm.whiteners[m].rank for fm in fold_maps) for m in members}
             walk = len(k_walks)
-            chosen, worst_by_k = _walk_variance_kept(
+            chosen, worst_by_k, passes = _walk_variance_kept(
                 fold_maps, aligned, folds, members, present, corp, schedule, deciding=deciding,
                 floor=var_kept_floor, low_variance=low_variance, min_rows=min_cell_rows, walk=walk,
-                record=_record_vk, progress=progress)
+                refine=refine, record=_record_vk, progress=progress)
             binding = (None if fixed_k is not None
-                       else _binding_member(worst_by_k, chosen, deciding, var_kept_floor, rank))
+                       else _binding_member(worst_by_k, chosen, deciding, var_kept_floor, rank, width=width,
+                                            passes=passes if refine else None))
             k_walks.append({"walk": walk, "n_members": len(members), "k": chosen, "k_top": int(k_top),
-                            "schedule": [int(k) for k in schedule]})
+                            "schedule": [int(k) for k in schedule],
+                            "shipped_width": (None if chosen is None else
+                                              int(chosen) + sum(width[mv["member"]] for mv in auto_attached))})
             states.append({"members": list(members), "fold_maps": fold_maps, "chosen": chosen,
                            "binding": binding, "k_top": k_top, "schedule": list(schedule)})
             if (binding is None or auto_attach_max_rank is None or len(deciding) <= 1
@@ -2409,7 +2479,8 @@ def fit_block(
             b = binding["member"]
             auto_attached.append({"member": b, "basis": "auto", "rule": "psytwill-space 0.3.0 rule 5.3",
                                   "walk": walk, **{f: binding[f] for f in ("whitened_rank", "k_below", "var_kept",
-                                                                          "corpus", "fold", "n_rows", "k_with")}})
+                                                                          "corpus", "fold", "n_rows", "k_with",
+                                                                          "width")}})
             members = [m for m in members if m != b]
             fold_maps = [fit_block_map(aligned, members, train, weights=_weights(train),
                                        member_scaling=member_scaling, whiteners=fm.whiteners)
@@ -2422,10 +2493,13 @@ def fit_block(
             after = k_walks[i + 1]["k"]
             mv["k_without"] = after
             mv["k_cost"] = None if mv["k_with"] is None or after is None else int(mv["k_with"]) - int(after)
+            # columns the move saved net of the columns it attaches (None: no k
+            # passed with the member, so any passing k after it pays)
+            mv["net_gain"] = None if mv["k_cost"] is None else mv["k_cost"] - mv["width"]
         final_walk = 0
         if states:
-            ks_walked = [math.inf if w["k"] is None else w["k"] for w in k_walks]
-            final_walk = ks_walked.index(min(ks_walked))
+            shipped = [math.inf if w["shipped_width"] is None else w["shipped_width"] for w in k_walks]
+            final_walk = shipped.index(min(shipped))
             st = states[final_walk]
             members, fold_maps, chosen, binding = st["members"], st["fold_maps"], st["chosen"], st["binding"]
             k_top, schedule = st["k_top"], st["schedule"]
@@ -2826,6 +2900,7 @@ def fit_block(
         "criterion": {"name": "variance_kept", "rule": VARIANCE_KEPT_RULE, "floor": var_kept_floor,
                       "low_variance_ratio": low_variance, "min_cell_rows": min_cell_rows,
                       "auto_attach_max_rank": auto_attach_max_rank, "random_state": random_state,
+                      "k_resolution": k_resolution, "attach_rule": ATTACH_RULE,
                       "scope": "pooled_and_per_corpus" if corp is not None else "pooled",
                       "corpus_rows": ({c: int((corp == c).sum()) for c in corpus_names}
                                       if corp is not None else None),
