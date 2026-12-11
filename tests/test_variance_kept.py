@@ -60,6 +60,8 @@ def spaces():
     sp["r"] = _member("r", rng, rng.normal(size=(N, 1)), 3, noise=0.01)
     # an independent member of whitened rank >= 3
     sp["d"] = _member("d", rng, rng.normal(size=(N, 3)), 8, noise=0.01)
+    # r again, but 6 columns wide: the same k cost is worth less than its columns
+    sp["r6"] = _member("r6", rng, rng.normal(size=(N, 1)), 6, noise=0.01)
     return sp
 
 
@@ -68,18 +70,11 @@ def _matrix(name, X):
                        features=[f"{name}_{j:03d}" for j in range(X.shape[1])])
 
 
-@pytest.fixture
-def moving():
-    """A one-column member r whose move pays: a carries private directions as
-    strong as r's, so keeping r costs k more than r's one column."""
-    rng = np.random.default_rng(0)
-    Z, P = rng.normal(size=(N, 2)), rng.normal(size=(N, 6))
-    a = Z @ rng.normal(size=(2, 24)) + 0.8 * P @ rng.normal(size=(6, 24)) + 0.02 * rng.normal(size=(N, 24))
-    b = Z @ rng.normal(size=(2, 6)) + 0.02 * rng.normal(size=(N, 6))
-    return {"a": _matrix("a", a), "b": _matrix("b", b), "r": _matrix("r", rng.normal(size=(N, 1)))}
-
-
 KW = dict(n_splits=3, k_schedule=(2, 4, 8, 16))
+# a move's gain at step resolution is a whole schedule step (8 -> 4 for r below), so whether
+# it pays does not hang on the order of tied unit-variance directions, which BLAS builds break
+# differently; the integer read is pinned on its own (TestWalk, the binding-record test)
+STEP = dict(KW, k_resolution="schedule")
 CORPORA = ["x"] * (N // 2) + ["y"] * (N // 2)
 
 
@@ -320,38 +315,38 @@ class TestWalk:
 
 
 class TestAttach:
-    def test_rank_two_binder_moves_out_and_the_block_is_refitted(self, moving):
-        fit = fit_block(moving, ["a", "b", "r"], block="T", **KW)
+    def test_rank_two_binder_moves_out_and_the_block_is_refitted(self, spaces):
+        fit = fit_block(spaces, ["a", "b", "c", "r"], block="T", **STEP)
         man = fit.manifest
-        assert fit.members == ["a", "b"] and man["members_declared"] == ["a", "b", "r"]
+        assert fit.members == ["a", "b", "c"] and man["members_declared"] == ["a", "b", "c", "r"]
         (mv,) = man["auto_attached"]
         assert mv["member"] == "r" and mv["whitened_rank"] <= AUTO_ATTACH_MAX_RANK and mv["basis"] == "auto"
         assert mv["var_kept"] < VAR_KEPT_FLOOR and mv["k_with"] > mv["k_without"] == fit.k
         assert mv["k_cost"] == mv["k_with"] - mv["k_without"]
-        # the net-width rule: the move saved more k than the one column it attaches
-        assert mv["width"] == 1 and mv["net_gain"] == mv["k_cost"] - 1 > 0
+        # the net-width rule: the move saved more k than the 3 columns it attaches
+        assert mv["width"] == 3 and mv["net_gain"] == mv["k_cost"] - 3 > 0
         w0, w1 = man["k_walks"]
-        assert (w0["n_members"], w1["n_members"]) == (3, 2) and w1["kept"] and not w0["kept"]
-        assert w0["shipped_width"] == w0["k"] and w1["shipped_width"] == w1["k"] + 1 < w0["shipped_width"]
+        assert (w0["n_members"], w1["n_members"]) == (4, 3) and w1["kept"] and not w0["kept"]
+        assert w0["shipped_width"] == w0["k"] and w1["shipped_width"] == w1["k"] + 3 < w0["shipped_width"]
         assert man["criterion"]["attach_rule"].startswith("least shipped width")
         assert {r["walk"] for r in fit.curve} == {0, 1}
         assert "r" not in fit.map.members and "r" not in man["per_member"]
         # the rows stay those aligned on every declared member
-        alone = fit_block(moving, ["a", "b"], block="T", **KW)
+        alone = fit_block(spaces, ["a", "b", "c"], block="T", **STEP)
         assert man["n_rows"] == alone.manifest["n_rows"] and fit.k == alone.k
         assert np.allclose(fit.map.block_components, alone.map.block_components, atol=1e-10)
 
     def test_a_move_that_does_not_shrink_what_ships_is_considered_not_kept(self, spaces):
         # DECIDED 2026-12-11 (Ben): a move pays only if k falls by more than the
-        # columns it attaches. Here r (3 columns) costs 2 k: moving it would ship more
-        fit = fit_block(spaces, ["a", "b", "c", "r"], block="T", **KW)
+        # columns it attaches. r6 costs what r costs (one step, 8 -> 4) but has 6 columns
+        fit = fit_block(spaces, ["a", "b", "c", "r6"], block="T", **STEP)
         man = fit.manifest
-        assert "r" in fit.members and man["auto_attached"] == []
+        assert "r6" in fit.members and man["auto_attached"] == []
         (nk,) = man["auto_attach_not_kept"]
-        assert nk["member"] == "r" and nk["width"] == 3 and nk["net_gain"] == nk["k_cost"] - 3 <= 0
+        assert nk["member"] == "r6" and nk["width"] == 6 and nk["net_gain"] == nk["k_cost"] - 6 <= 0
         assert [w["kept"] for w in man["k_walks"]] == [True, False]
-        assert man["binding"]["member"] == "r" and man["binding"]["material"] is False
-        assert man["per_member"]["r"]["passed_all_folds"] is True
+        assert man["binding"]["member"] == "r6" and man["binding"]["material"] is False
+        assert man["per_member"]["r6"]["passed_all_folds"] is True
 
     def test_a_move_that_buys_no_k_is_considered_not_kept(self):
         # DECIDED 2026-11-28 (Ben): keep moves only up to the earliest walk at the lowest k.
@@ -424,14 +419,14 @@ class TestAttach:
         assert "r" in fit.members and fit.manifest["auto_attached"] == []
         assert fit.manifest["binding"]["member"] == "r"
 
-    def test_given_attach_rebuilds_the_moved_block_at_its_k(self, moving):
-        walked = fit_block(moving, ["a", "b", "r"], block="T", **KW)
-        again = fit_block(moving, ["a", "b", "r"], block="T", attach=["r"], fixed_k=walked.k, **KW)
+    def test_given_attach_rebuilds_the_moved_block_at_its_k(self, spaces):
+        walked = fit_block(spaces, ["a", "b", "c", "r"], block="T", **STEP)
+        again = fit_block(spaces, ["a", "b", "c", "r"], block="T", attach=["r"], fixed_k=walked.k, **STEP)
         assert again.members == walked.members and again.manifest["attached_given"] == ["r"]
         assert np.array_equal(again.map.block_components, walked.map.block_components)
 
-    def test_manifest_round_trips(self, moving, tmp_path):
-        fit = fit_block(moving, ["a", "b", "r"], block="T", corpora=CORPORA, **KW)
+    def test_manifest_round_trips(self, spaces, tmp_path):
+        fit = fit_block(spaces, ["a", "b", "c", "r"], block="T", corpora=CORPORA, **STEP)
         _, mpath, cpath = save_fit(fit, tmp_path, stem="T")
         back = load_fit(mpath)
         assert back.members == fit.members and back.k == fit.k
@@ -442,7 +437,7 @@ class TestAttach:
 
 # ---------------------------------------------------------------- CLI
 
-N_STIM, N_BINS, PRIV = 24, 6, 8
+N_STIM, N_BINS = 24, 6
 
 
 def _table(path, corpus, rng, W, solo):
@@ -452,11 +447,7 @@ def _table(path, corpus, rng, W, solo):
         for b in range(N_BINS):
             z = rng.normal(size=2)
             for model, w in W.items():
-                # a solo model has its own latent; rows of w past the shared two
-                # are the model's private directions
-                lat = (rng.normal(size=w.shape[0]) if model in solo
-                       else np.concatenate([z, rng.normal(size=w.shape[0] - 2)]))
-                x = lat @ w + 0.02 * rng.normal(size=w.shape[1])
+                x = (rng.normal(size=1) @ w if model in solo else z @ w) + 0.02 * rng.normal(size=w.shape[1])
                 for j, v in enumerate(x):
                     rows.append((sid, 0.25 + 0.5 * b, model, f"{model}_{j:02d}", float(v)))
     df = pd.DataFrame(rows, columns=["stimulus_id", "time", "model", "feature", "value"])
@@ -471,16 +462,14 @@ def _table(path, corpus, rng, W, solo):
 @pytest.fixture
 def tables(tmp_path):
     rng = np.random.default_rng(0)
-    # r: one column of its own. a's private directions are as strong as r's, so
-    # keeping r costs k more than its one column and its move (rule 5.3) pays
-    W = {"a": np.vstack([rng.normal(size=(2, 8)), rng.normal(size=(PRIV, 8))]),
-         "b": rng.normal(size=(2, 3)), "r": rng.normal(size=(1, 1))}
+    # r: one column of its own; at the steps (2, 4) keeping it costs 2 dimensions, so its move pays
+    W = {"a": rng.normal(size=(2, 6)), "b": rng.normal(size=(2, 3)), "r": rng.normal(size=(1, 1))}
     return [_table(tmp_path / f"{c}_audio_frames_features.parquet", c, rng, W, solo={"r"})
             for c in ("librispeech", "musopen")]
 
 
 ARGS = ["--key", "stimulus_id,time", "--window", "0.5", "--groups-from-label",
-        "--k-schedule", "2,4,8", "--n-splits", "3"]
+        "--k-schedule", "2,4", "--k-resolution", "schedule", "--n-splits", "3"]
 
 
 class TestCLI:
@@ -509,19 +498,29 @@ class TestCLI:
         wa, wb = (np.load(out / f"{s}.npz") for s in ("T", "T2"))
         assert np.array_equal(wa["block_components"], wb["block_components"])
         # a walk re-derives the move from the declared members
-        assert main(["space", "fit", "--like", str(out / "T.json"), "--k-schedule", "2,4,8", "-o", str(out),
+        assert main(["space", "fit", "--like", str(out / "T.json"), "--k-schedule", "2,4", "-o", str(out),
                      "--stem", "T3"]) == 0
         c = json.loads((out / "T3.json").read_text())
         assert c["attached_given"] == [] and [x["member"] for x in c["auto_attached"]] == ["r"]
-        assert c["criterion"]["k_resolution"] == a["criterion"]["k_resolution"] == "integer"
+        assert c["criterion"]["k_resolution"] == a["criterion"]["k_resolution"] == "schedule"
+
+    def test_like_rewalks_at_the_sources_resolution(self, tables, tmp_path):
+        out = tmp_path / "space"
+        assert main(["space", "fit", "--features", *map(str, tables), "--members", "a,b", "--block", "T",
+                     *ARGS, "--k-resolution", "integer", "-o", str(out), "--stem", "T"]) == 0
+        a = json.loads((out / "T.json").read_text())
+        assert a["criterion"]["k_resolution"] == "integer"
+        assert main(["space", "fit", "--like", str(out / "T.json"), "--k-schedule", "1,4", "-o", str(out),
+                     "--stem", "T2"]) == 0
+        assert json.loads((out / "T2.json").read_text())["criterion"]["k_resolution"] == "integer"
         # a source from before space schema 1.27 walked to a schedule step, and a re-walk does too
         old = dict(a, criterion={k: v for k, v in a["criterion"].items() if k != "k_resolution"})
         (out / "OLD.json").write_text(json.dumps(old))
         (out / "OLD.npz").write_bytes((out / "T.npz").read_bytes())
-        assert main(["space", "fit", "--like", str(out / "OLD.json"), "--k-schedule", "2,4,8", "-o", str(out),
-                     "--stem", "T4"]) == 0
-        d = json.loads((out / "T4.json").read_text())
-        assert d["criterion"]["k_resolution"] == "schedule" and d["k"] in (2, 4, 8)
+        assert main(["space", "fit", "--like", str(out / "OLD.json"), "--k-schedule", "1,4", "-o", str(out),
+                     "--stem", "T3"]) == 0
+        d = json.loads((out / "T3.json").read_text())
+        assert d["criterion"]["k_resolution"] == "schedule" and d["k"] in (1, 4)
 
     def test_ridge_source_keeps_ridge_and_switching_walks(self, tables, tmp_path):
         out = tmp_path / "space"
