@@ -5,6 +5,23 @@ commit per version.
 
 ## Unreleased
 
+## 0.97.0 — 2026-12-11
+
+### Changed
+- **k is read at integer resolution (rule 5.1).** The variance-kept walk still steps the schedule, but once a step
+  passes it scores every integer between the last failing step and that one, and k is the first integer that
+  passes. The schedule's first step stays its floor. The extra steps cost seconds each (the fold maps are fitted
+  once per walk). `space fit --k-resolution schedule` keeps the step-resolution walk, and `--like` re-walks a
+  manifest from before space schema 1.27 at step resolution. A coarse step had acted as an unstated materiality
+  threshold for rule 5.3: a binder whose cost fell inside one step was never seen.
+- **A rule 5.3 move must shrink what ships (the net-width rule).** The block is now the walk with the least shipped
+  width, k plus the columns of the members its moves attached, the earliest walk on a tie. Before, it was the
+  earliest walk at the lowest k, so a move that saved fewer dimensions than the columns it attached was kept. A
+  binder of rank ≥ 3 is flagged as a membership decision only when moving it would ship fewer columns
+  (`binding.material`). `binding` and every move record the member's `width` and `net_gain`, and the binding's
+  `k_without` is read at integer resolution too. Space schema 1.27 (`criterion.k_resolution`,
+  `criterion.attach_rule`, `k_walks[].shipped_width`).
+
 ## 0.96.0 — 2026-12-10
 
 ### Fixed
