@@ -382,7 +382,7 @@ class TestAttach:
         assert fit.manifest["auto_attached"] == [] and "d" in fit.members
         assert b["member"] == "d" and b["whitened_rank"] > AUTO_ATTACH_MAX_RANK
         assert b["k_with"] == fit.k and b["k_without"] < fit.k and b["var_kept"] < VAR_KEPT_FLOOR
-        # d's 8 columns outweigh the k it costs: no class-6 decision to make
+        # d's 8 columns outweigh the k it costs (recorded; a rank >= 3 binder stays either way)
         assert b["width"] == 8 and b["net_gain"] == b["k_with"] - b["k_without"] - 8 and b["material"] is False
         # k_without is read at integer resolution too: one below it fails without d
         worst = pd.DataFrame([r for r in fit.curve if r["status"] == "scored"]).groupby(["k", "member"])["var_kept"].min()

@@ -1650,7 +1650,7 @@ K_RESOLUTIONS = ("integer", "schedule")
 DEFAULT_K_RESOLUTION = "integer"
 #: rule 5.3: the block is the walk that ships the fewest columns
 ATTACH_RULE = ("least shipped width: k plus the attached members' columns, earliest walk on a tie; "
-               "a higher-rank binder is a decision only when moving it would ship fewer columns")
+               "a binder above the auto-move's rank stays in the block, recorded, and is not a decision")
 #: curve-row status of a variance-kept cell; only "scored" cells decide k
 CELL_STATUSES = ("scored", "low_variance", "too_few_rows", "no_variance")
 
@@ -2075,8 +2075,9 @@ def fit_block(
     that ships the fewest columns, k plus the moved members' columns (earliest
     on a tie; :data:`ATTACH_RULE`): its moves go in ``auto_attached`` with
     their k cost and net gain, later ones in ``auto_attach_not_kept``. A
-    binder of higher rank stays; it is a logged class-6 decision only when
-    its move is ``material`` (k would fall by more than its columns). ``attach``
+    binder of higher rank stays in the block. It is recorded (``material``:
+    k would fall by more than its columns) but is not a decision (0.3.0, from
+    psytwill 0.97.1: a member that passes the rules stays). ``attach``
     names declared members kept out of the block
     from the start, as a source fit's moves (``space fit --like``). The
     criterion is not weighted. Outside ``targets`` never decide k; at the

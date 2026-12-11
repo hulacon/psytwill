@@ -1335,9 +1335,10 @@ def _print_variance_kept(fit) -> None:
         not_kept = {mv["member"] for mv in man.get("auto_attach_not_kept") or []}
         material = b.get("material")
         high = auto is None or b["whitened_rank"] > auto
-        note = ("a class-6 decision (rank above the auto-move's; moving it would ship fewer columns)"
-                if high and material is not False
-                else "stays: moving it would not ship fewer columns (rule 5.3)" if high
+        note = ("stays: rank above the auto-move's (rule 5.3; recorded, not a decision; moving it would "
+                "ship fewer columns)" if high and material is not False
+                else "stays: rank above the auto-move's, and moving it would not ship fewer columns (rule 5.3)"
+                if high
                 else "kept: moving it did not shrink what ships" if b["member"] in not_kept
                 else "not moved: the last deciding member")
         net = f", net {b['net_gain']:+d} columns" if b.get("net_gain") is not None else ""
