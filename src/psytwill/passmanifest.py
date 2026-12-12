@@ -35,6 +35,10 @@ this repo.
 a pinned screen subset (``units`` required). ``top-up`` extracts an admitted
 candidate on its block's rows after the screens.
 
+A (corpus, source, model) is declared by one cell, with one exception: a
+``top-up`` cell may follow the ``screen`` cell that scored the same model there
+(one of each). The top-up cell then governs: it is the later, wider pin.
+
 A cell already on disk at another producer version is **carried**, not
 re-extracted: a version bump alone forces nothing, and a member re-extracts
 only when its output-parity check fails. The pin governs new extraction.
@@ -121,9 +125,10 @@ class PassManifest:
     sha256: str
 
     def cell_for(self, corpus: str, source: str, model: str) -> PassCell | None:
-        """The cell covering one (corpus, source, model): a named model wins over ``*``."""
+        """The cell covering one (corpus, source, model): a named model wins over ``*``,
+        and a ``top-up`` cell over the ``screen`` cell it follows."""
         hits = [c for c in self.cells if c.corpus == corpus and c.source == source and c.covers(model)]
-        named = [c for c in hits if model in c.models]
+        named = sorted((c for c in hits if model in c.models), key=lambda c: c.stage != "top-up")
         return (named or hits or [None])[0]
 
     def version_for(self, cell: PassCell, package: str) -> str | None:
@@ -192,9 +197,11 @@ def load_pass(path: str | Path) -> PassManifest:
             bad.append(f"{where}: a screen cell runs on a pinned subset (`units`)")
         for m in models:
             ident = (c["corpus"], c["source"], m)
-            if ident in seen:
-                bad.append(f"{where}: {c['corpus']}/{c['source']} {m} is already declared by cell {seen[ident]}")
-            seen[ident] = i
+            before = seen.setdefault(ident, [])
+            if before and sorted([st for _, st in before] + [c["stage"]]) != ["screen", "top-up"]:
+                bad.append(f"{where}: {c['corpus']}/{c['source']} {m} is already declared by cell "
+                           f"{before[0][0]} (only a top-up cell may follow the screen cell of the same model)")
+            before.append((i, c["stage"]))
         units_path = None
         if units is not None:
             units_path = Path(units) if Path(units).is_absolute() else p.parent / units
