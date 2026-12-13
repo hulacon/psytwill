@@ -13,6 +13,7 @@ from psytwill.battery import (
     CANDIDATES,
     EXTRACTOR_VERSIONS,
     NESTED_PREFIX_EXCEPTIONS,
+    NOT_ADMITTED,
     BatteryModel,
     _validate,
     version_key,
@@ -33,8 +34,8 @@ class TestPins:
         by = {}
         for m in BATTERY.values():
             by[m.extractor] = by.get(m.extractor, 0) + 1
-        assert by == {"viz2psy": 18, "aud2psy": 20, "word2psy": 14}
-        assert len(BATTERY) == 52
+        assert by == {"viz2psy": 20, "aud2psy": 20, "word2psy": 14}
+        assert len(BATTERY) == 54
 
     def test_every_learned_model_names_a_checkpoint(self):
         # §4.1: checkpoint REQUIRED for any model with learned weights. The
@@ -44,7 +45,7 @@ class TestPins:
             m.model for m in BATTERY.values() if m.checkpoint is None
         }
         assert analytic == {
-            "gist", "llstat", "motion",
+            "gist", "llstat", "motion", "moten",
             "conversation", "egemaps", "loudness", "onsets", "pitch",
             "psychoacoustic", "rhythm", "spectral", "speech_rate", "timbre",
             "tonal",
@@ -62,7 +63,7 @@ class TestPins:
 
     def test_prefixes_unique_and_nesting_documented(self):
         prefixes = [p for m in BATTERY.values() for p in m.prefixes]
-        assert len(prefixes) == len(set(prefixes)) == 53
+        assert len(prefixes) == len(set(prefixes)) == 55
         nested = {
             (c, p) for c in prefixes for p in prefixes
             if c != p and c.startswith(p + "_")
@@ -88,7 +89,7 @@ class TestPins:
 
     def test_records_export(self):
         rows = to_records()
-        assert len(rows) == 52
+        assert len(rows) == 54
         assert rows[0]["extractor"] == "viz2psy"
         assert all(r["battery_version"] == BATTERY_VERSION for r in rows)
         assert all(r["extractor_version"] == EXTRACTOR_VERSIONS[r["extractor"]] for r in rows)
@@ -219,7 +220,7 @@ class TestCli:
         assert "clip_text" in text and BATTERY_VERSION in text
         assert main(["battery", "--json"]) == 0
         rows = json.loads(capsys.readouterr().out)
-        assert len(rows) == 52
+        assert len(rows) == 54
 
     def test_extractor_versions_are_those_released_by_the_clamp_date(self, capsys):
         # the releases current on BATTERY_CLAMPED_ON (battery 0.8): viz2psy 0.25.0
@@ -351,7 +352,7 @@ class TestVersionFloor:
 
     def test_faces_carries_the_rule_3c1_floor(self):
         assert BATTERY["faces"].min_version == "0.21.0"
-        assert {m.model for m in BATTERY.values() if m.min_version} == {"faces"}
+        assert {m.model for m in BATTERY.values() if m.min_version} == {"faces", "moten", "vjepa2"}
         assert [r["min_version"] for r in to_records() if r["model"] == "faces"] == ["0.21.0"]
 
     @pytest.mark.parametrize("version", ["0.21.0", "0.21", "0.24.0", "0.21.0.dev3", "1.0.0"])
@@ -387,13 +388,25 @@ class TestVersionFloor:
 
 
 class TestCandidates:
-    """Battery 0.8: a candidate is pinned for its screen but belongs to no block (rule 6.11)."""
+    """Battery 0.8 brought candidates: pinned for their screen, in no block (rule 6.11).
+    Battery 0.9 gave the dispositions: moten and vjepa2 admitted to D, pose and oasis declined."""
 
-    def test_candidates_are_pinned_and_not_members(self):
-        assert set(CANDIDATES) == {"moten", "vjepa2", "pose", "oasis"}
-        assert not set(CANDIDATES) & (set(BATTERY) | set(BACKBONES))
-        assert pinned_model("vjepa2") is CANDIDATES["vjepa2"]
-        assert heads_on("vitl14") == ["aesthetics", "context_affect", "experiential"]  # members only
+    @pytest.fixture
+    def a_candidate(self, monkeypatch):
+        """A synthetic candidate: the real list is empty once every screen has its disposition."""
+        import psytwill.battery as battery
+
+        c = BatteryModel("probe_x", "viz2psy", "visual", "profile", 3, None)
+        monkeypatch.setitem(battery.CANDIDATES, "probe_x", c)
+        return c
+
+    def test_the_dispositions(self):
+        assert CANDIDATES == {}
+        assert {"moten", "vjepa2"} <= set(BATTERY)
+        assert BATTERY["moten"].min_version == BATTERY["vjepa2"].min_version == "0.25.0"
+        assert {"pose", "oasis"} <= set(NOT_ADMITTED["viz2psy"]) and not {"pose", "oasis"} & set(BATTERY)
+        assert pinned_model("vjepa2") is BATTERY["vjepa2"]
+        assert heads_on("vitl14") == ["aesthetics", "context_affect", "experiential"]
 
     def test_sidecars_are_checked_like_a_members(self):
         ok = {**_sidecar("moten", None), "extractor_version": "0.25.0"}
@@ -406,9 +419,10 @@ class TestCandidates:
 
     def test_pins_match_the_live_extractor(self):
         registry = pytest.importorskip("viz2psy.cli").MODEL_REGISTRY
-        for name, pin in CANDIDATES.items():
+        for name in ("moten", "vjepa2"):
+            pin = BATTERY[name]
             if name not in registry:
-                pytest.skip("installed viz2psy predates the candidates")
+                pytest.skip("installed viz2psy predates the admitted D members")
             module_path, class_name, _ = registry[name]
             module = importlib.import_module(module_path)
             cls = getattr(module, class_name)
@@ -417,30 +431,41 @@ class TestCandidates:
                 assert module.WINDOW_SEC == pin.window_sec
 
     def test_pose_split_covers_its_columns_once(self):
+        # declined, but its split stays defined: the screen's tables and evidence read through it
         from psytwill.battery import model_gates
         from psytwill.placement import gate_classes
         from psytwill.space import MEMBER_SPLITS, split_members
 
         cols = [c for part in MEMBER_SPLITS["pose"].values() for c in part]
-        assert len(cols) == len(set(cols)) == CANDIDATES["pose"].dim
+        assert len(cols) == len(set(cols)) == 8
         members = split_members(["pose"])
         assert [model_gates(m) for m in members] == [(), ("person_facing",), ("pair_facing",)]
         assert [c.present for c in gate_classes(members)] == [tuple(members[:n]) for n in (1, 2, 3)]
 
-    def test_never_a_default_or_listed_member(self):
+    def test_never_a_default_or_listed_member(self, a_candidate):
         import argparse
 
         from psytwill.cli import _space_members
         from psytwill.exceptions import SpaceError
 
-        assert _space_members(argparse.Namespace(members=None, block="V"), ["clip", "oasis", "moten"]) == ["clip"]
-        for m in ("oasis", "pose_pair"):
-            with pytest.raises(SpaceError, match="not admitted"):
-                _space_members(argparse.Namespace(members=f"clip,{m}", block="V"), [])
+        assert _space_members(argparse.Namespace(members=None, block="V"), ["clip", "probe_x"]) == ["clip"]
+        with pytest.raises(SpaceError, match="not admitted"):
+            _space_members(argparse.Namespace(members="clip,probe_x", block="V"), [])
 
-    def test_an_entry_has_one_state(self):
-        c = CANDIDATES["oasis"]
+    def test_a_declined_model_is_refused_as_a_member(self):
+        import argparse
+
+        from psytwill.cli import _space_members
+        from psytwill.exceptions import SpaceError
+
+        for m in ("oasis", "pose_pair"):
+            with pytest.raises(SpaceError, match="declined"):
+                _space_members(argparse.Namespace(members=f"clip,{m}", block="V"), [])
+        assert _space_members(argparse.Namespace(members="motion,moten,vjepa2", block="D"), []) == [
+            "motion", "moten", "vjepa2"]
+
+    def test_an_entry_has_one_state(self, a_candidate):
         with pytest.raises(BatteryError, match="both a candidate and a battery member"):
-            _validate({**BATTERY, "oasis": c})
+            _validate({**BATTERY, "probe_x": a_candidate}, candidates={"probe_x": a_candidate})
         with pytest.raises(BatteryError, match="both a candidate and NOT_ADMITTED"):
-            _validate(BATTERY, {"viz2psy": {"oasis": "declined"}})
+            _validate(BATTERY, {"viz2psy": {"probe_x": "declined"}}, candidates={"probe_x": a_candidate})
