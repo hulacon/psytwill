@@ -5,6 +5,15 @@ commit per version.
 
 ## Unreleased
 
+## 0.98.0 — 2026-12-12
+
+### Changed
+- **A `top-up` pass cell may follow the `screen` cell of the same model (rule 6.11).** The manifest declared each
+  (corpus, source, model) once, so an admitted candidate's top-up could not be written where its screen had run.
+  Now one screen cell and one top-up cell may share a model, and the top-up cell governs (`cell_for`): `run`
+  extracts on its units and `plan` reports its progress. Any other repeat is still refused, including a pass cell
+  after a screen.
+
 ## 0.97.1 — 2026-12-11
 
 ### Changed

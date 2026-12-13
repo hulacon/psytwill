@@ -43,6 +43,8 @@ def test_a_manifest_loads_and_finds_cells(tmp_path):
     (_cell(stage="screen"), "pinned subset"),
     (_cell(extra='units = "ids.txt"\n'), "units_sha256"),
     (_cell() + _cell(), "already declared"),
+    (_cell(models='["moten"]') + _cell(models='["moten"]', stage="top-up"), "only a top-up cell may follow"),
+    (_cell(models='["moten"]', stage="top-up") + _cell(models='["moten"]', stage="top-up"), "already declared"),
     (_cell(extra='colour = "red"\n'), "unknown field"),
     ('\n[[cell]]\ncorpus = "fma"\n', "needs"),
 ])
@@ -153,7 +155,7 @@ def test_a_datetime_where_a_date_belongs_is_refused(tmp_path):
 # --- candidates (battery CANDIDATES, rule 6.11) ---------------------------------------
 
 
-def _candidate_pass(tmp_path, monkeypatch, done=()):
+def _candidate_pass(tmp_path, monkeypatch, done=(), extra_cells=""):
     """A film source of three units, two of them pinned for `moten`, under a pass whose "*" covers the members."""
     durable = tmp_path / "durable"
     units = [extract.Unit(id=f"f{i}", out_dir=durable / "ava" / "features" / f"f{i}", inputs=[str(tmp_path / f"f{i}.mkv")])
@@ -163,7 +165,7 @@ def _candidate_pass(tmp_path, monkeypatch, done=()):
     ids.write_text("f0\nf2\n")
     sha = hashlib.sha256(ids.read_bytes()).hexdigest()
     pm = load_pass(_write(tmp_path, _cell("ava", "frames") + _cell("ava", "frames", models='["moten"]', stage="screen",
-                          extra=f'units = "ids.txt"\nunits_sha256 = "{sha}"\nversion = "1.1.0"\n')))
+                          extra=f'units = "ids.txt"\nunits_sha256 = "{sha}"\nversion = "1.1.0"\n') + extra_cells))
     monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable, pass_=lambda: pm), raising=False)
     monkeypatch.setattr(extract, "build_sources", lambda: [src])
     monkeypatch.setattr(extract, "installed_version", lambda package: "1.1.0")
@@ -220,3 +222,28 @@ def test_motion_block_models_are_offered_on_films_only():
         "ava/frames", "blender/frames", "friends/frames", "movie10/frames"}
     nsd = srcs["nsd/image"]
     assert nsd.index("vitl14") < nsd.index("oasis") and "pose" not in nsd
+
+
+def _topup(added="2026-12-12"):
+    return _cell("ava", "frames", models='["moten"]', stage="top-up", added=added,
+                 extra='deviation = "2026-12-12: admitted; build log"\nversion = "1.1.0"\n')
+
+
+def test_a_top_up_cell_may_follow_its_screen_and_then_governs(tmp_path, monkeypatch, capsys):
+    pm, src, units = _candidate_pass(tmp_path, monkeypatch, done={("f0", "moten"), ("f2", "moten")},
+                                     extra_cells=_topup())
+    cell = pm.cell_for("ava", "frames", "moten")
+    assert cell.stage == "top-up" and cell.unit_ids() is None  # no subset: every unit of the source
+    assert extract.pass_problem(src, units[1], "moten") is None  # outside the screen's subset, inside the top-up
+    assert extract.cmd_plan(_run_args(corpus="ava", source="frames")) == 0
+    out = capsys.readouterr().out
+    assert "screen ava/frames" in out and "top-up ava/frames" in out
+    assert "ok, 2/3 units done; todo --unit-index 1" in out
+
+
+def test_a_second_screen_or_a_pass_cell_still_cannot_redeclare_a_screened_model(tmp_path):
+    screen = _cell("ava", "frames", models='["moten"]', stage="screen",
+                   extra='units = "ids.txt"\nunits_sha256 = "0"\n')
+    for later in (screen, _cell("ava", "frames", models='["moten"]')):
+        with pytest.raises(InputError, match="only a top-up cell may follow"):
+            load_pass(_write(tmp_path, screen + later))
