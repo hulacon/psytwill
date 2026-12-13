@@ -590,7 +590,7 @@ def _run_battery(args: argparse.Namespace) -> None:
 def _space_members(args: argparse.Namespace, available: list[str]) -> list[str]:
     """Members from --members, else every available model whose battery pin
     has the block's modality and a numeric kind (embedding | profile)."""
-    from psytwill.battery import BATTERY, CANDIDATES
+    from psytwill.battery import BATTERY, CANDIDATES, NOT_ADMITTED
     from psytwill.space import member_source, split_members
 
     if args.members:
@@ -599,6 +599,11 @@ def _space_members(args: argparse.Namespace, available: list[str]) -> list[str]:
         if cands:
             raise SpaceError(f"{cands}: candidate(s), not admitted to any block; score them as --targets "
                              "(`space membership`). Admission moves the entry to BATTERY")
+        declined = [m for m in members if member_source(m)[0] not in BATTERY
+                    and any(member_source(m)[0] in d for d in NOT_ADMITTED.values())]
+        if declined:
+            raise SpaceError(f"{declined}: declined, not admitted to any block (battery NOT_ADMITTED gives "
+                             "the reason); a declined model re-enters only through a new screen")
         attached = [m for m in members if m in BATTERY and BATTERY[m].attached]
         if attached:
             raise SpaceError(f"{attached}: attached model(s) are in no block; read them as --targets, "

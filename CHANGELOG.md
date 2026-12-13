@@ -5,6 +5,16 @@ commit per version.
 
 ## Unreleased
 
+## 0.99.0 — 2026-12-12
+
+### Changed
+- **Battery 0.9: the class-6 candidates' dispositions (rule 6.11).** `moten` and `vjepa2` are admitted: they move
+  from `CANDIDATES` to `BATTERY` with their pins and floors unchanged, so the fit-corpus driver runs them like any
+  member and `aggregate` puts them in the group tables. `pose` and `oasis` are declined and move to `NOT_ADMITTED`
+  with their reasons. `CANDIDATES` is now empty. Pins and dims are unchanged, so there is no re-clamp.
+- `space fit --members` refuses a declined model (or one of its split members) by name.
+- `extract.py plan` reads a declined model in a past screen cell as `declined (NOT_ADMITTED)`, not as unknown.
+
 ## 0.98.0 — 2026-12-12
 
 ### Changed

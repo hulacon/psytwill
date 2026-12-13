@@ -155,8 +155,18 @@ def test_a_datetime_where_a_date_belongs_is_refused(tmp_path):
 # --- candidates (battery CANDIDATES, rule 6.11) ---------------------------------------
 
 
-def _candidate_pass(tmp_path, monkeypatch, done=(), extra_cells=""):
+def _as_candidate(monkeypatch, model="moten"):
+    """Treat an admitted model as a candidate again: the real list is empty once every
+    screen has its disposition (battery 0.9), and the machinery is name-based."""
+    import psytwill.battery as battery
+
+    monkeypatch.setitem(battery.CANDIDATES, model, battery.BATTERY[model])
+
+
+def _candidate_pass(tmp_path, monkeypatch, done=(), extra_cells="", screen_models='["moten"]', candidate=True):
     """A film source of three units, two of them pinned for `moten`, under a pass whose "*" covers the members."""
+    if candidate:
+        _as_candidate(monkeypatch)
     durable = tmp_path / "durable"
     units = [extract.Unit(id=f"f{i}", out_dir=durable / "ava" / "features" / f"f{i}", inputs=[str(tmp_path / f"f{i}.mkv")])
              for i in range(3)]
@@ -164,7 +174,7 @@ def _candidate_pass(tmp_path, monkeypatch, done=(), extra_cells=""):
     ids = tmp_path / "ids.txt"
     ids.write_text("f0\nf2\n")
     sha = hashlib.sha256(ids.read_bytes()).hexdigest()
-    pm = load_pass(_write(tmp_path, _cell("ava", "frames") + _cell("ava", "frames", models='["moten"]', stage="screen",
+    pm = load_pass(_write(tmp_path, _cell("ava", "frames") + _cell("ava", "frames", models=screen_models, stage="screen",
                           extra=f'units = "ids.txt"\nunits_sha256 = "{sha}"\nversion = "1.1.0"\n') + extra_cells))
     monkeypatch.setattr(extract, "ROOTS", types.SimpleNamespace(durable=durable, pass_=lambda: pm), raising=False)
     monkeypatch.setattr(extract, "build_sources", lambda: [src])
@@ -173,7 +183,8 @@ def _candidate_pass(tmp_path, monkeypatch, done=(), extra_cells=""):
     return pm, src, units
 
 
-def test_a_star_cell_never_covers_a_candidate(tmp_path):
+def test_a_star_cell_never_covers_a_candidate(tmp_path, monkeypatch):
+    _as_candidate(monkeypatch)
     pm = load_pass(_write(tmp_path, _cell("friends", "frames")))
     assert pm.cell_for("friends", "frames", "motion") is not None
     assert pm.cell_for("friends", "frames", "moten") is None
@@ -221,7 +232,18 @@ def test_motion_block_models_are_offered_on_films_only():
     assert films == {k for k, models in srcs.items() if "motion" in models} == {
         "ava/frames", "blender/frames", "friends/frames", "movie10/frames"}
     nsd = srcs["nsd/image"]
-    assert nsd.index("vitl14") < nsd.index("oasis") and "pose" not in nsd
+    assert "vitl14" in nsd and "moten" not in nsd
+    # declined after their screens (battery 0.9): no source offers them any more
+    assert not any({"pose", "oasis"} & set(models) for models in srcs.values())
+
+
+def test_plan_reads_a_declined_model_in_a_screen_cell_as_declined(tmp_path, monkeypatch, capsys):
+    _candidate_pass(tmp_path, monkeypatch, done={("f0", "moten"), ("f2", "moten")},
+                    screen_models='["moten", "pose"]', candidate=False)
+    assert extract.cmd_plan(_run_args(corpus="ava", source="frames")) == 0
+    out = capsys.readouterr().out
+    assert "UNKNOWN MODEL" not in out
+    assert "ok, 2 units done; declined (NOT_ADMITTED): pose" in out
 
 
 def _topup(added="2026-12-12"):

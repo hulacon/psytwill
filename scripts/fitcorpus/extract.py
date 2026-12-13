@@ -113,7 +113,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from psytwill.battery import BACKBONES, BATTERY, CANDIDATES, check_sidecar, pinned_model
+from psytwill.battery import BACKBONES, BATTERY, CANDIDATES, NOT_ADMITTED, check_sidecar, pinned_model
 from psytwill.fitcorpus import CORPORA, EXT_PREFIX, ext_id, fit_split
 from psytwill.passmanifest import PassCell, PassManifest, load_pass
 from psytwill.staging import ONE_RECORDING_LAYOUTS
@@ -1112,10 +1112,16 @@ def _plan_pass(pm: PassManifest, rows: list, outside: dict[str, list[str]], args
         if c.key not in driver:
             state = "NO DRIVER SOURCE"
         else:
-            unknown = sorted(set(c.models) - driver[c.key] - {"*"})
+            # a candidate declined after its screen (battery NOT_ADMITTED) leaves the driver:
+            # its cell stays in the record, read as declined rather than unknown
+            declined = sorted(m for m in c.models
+                              if m not in driver[c.key] and any(m in d for d in NOT_ADMITTED.values()))
+            unknown = sorted(set(c.models) - driver[c.key] - {"*"} - set(declined))
             state = f"UNKNOWN MODEL(S) {', '.join(unknown)}" if unknown else "ok"
-            if not unknown and c.stage != "pass":
+            if not unknown and c.stage != "pass" and set(c.models) - set(declined):
                 state = _screen_state(c)
+            if declined:
+                state += f"; declined (NOT_ADMITTED): {', '.join(declined)}"
         print(f"  {c.stage:6} {c.key:28} {','.join(c.models)[:40]:40} {state}"
               + (f"  [deviation: {c.deviation}]" if c.deviation else ""))
     for key, models in sorted(outside.items()):

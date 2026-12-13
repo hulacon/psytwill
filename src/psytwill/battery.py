@@ -84,7 +84,11 @@ from psytwill.exceptions import BatteryError
 #: 0.8 (2026-12-08): candidates (`CANDIDATES`: moten, vjepa2, pose, oasis) and the gates of
 #: pose's split members; re-clamped against viz2psy 0.25.0, the first release to ship
 #: them. No member, pin or inventory changes.
-BATTERY_VERSION = "0.8"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
+#: 0.9 (2026-12-12): psytwill-space 0.3.0's class-6 dispositions (rule 6.11). `moten` and
+#: `vjepa2` ADMITTED to D (brain gap gain over V + D on the motion-cortex register); `pose`
+#: and `oasis` declined (no gap gain) and moved to NOT_ADMITTED. CANDIDATES is empty. Pins,
+#: dims and version floors are unchanged, so no re-clamp.
+BATTERY_VERSION = "0.9"  # 0.4: attached models (context_affect, experiential, lexical_norms_experiential)
 BATTERY_CLAMPED_ON = "2026-12-08"
 
 #: Extractor versions the battery was clamped against. Outputs already in
@@ -294,6 +298,13 @@ BATTERY: dict[str, BatteryModel] = {
         _m("llstat", "viz2psy", "visual", "profile", 17, None),
         _m("motion", "viz2psy", "visual", "profile", 7, None, window_sec="grid", gates=("motion_energy",),
            notes="video only (frame pairs); absent from image sources"),
+        _m("moten", "viz2psy", "visual", "profile", 83, None, window_sec=1.17, min_version="0.25.0",
+           notes="D: position-pooled motion energy (pymoten's Gabor pyramid); video only. "
+                 "Admitted battery 0.9 (psytwill-space 0.3.0, rule 6.11)"),
+        _m("vjepa2", "viz2psy", "visual", "embedding", 1024, "facebook/vjepa2-vitl-fpc64-256@b3c1679b7c34",
+           window_sec=2.0, min_version="0.25.0",
+           notes="D: V-JEPA 2 ViT-L, mean over space-time tokens; video only. "
+                 "Admitted battery 0.9 (psytwill-space 0.3.0, rule 6.11)"),
         _m("places", "viz2psy", "visual", "profile", 467,
            "wideresnet18_places365", extra_prefixes=("sunattr",),
            notes="365 scene + 102 sunattr columns; stores written before "
@@ -392,25 +403,7 @@ BACKBONES: dict[str, BatteryModel] = {
 #: group table; extracted only where a pass cell names them. ``min_version`` is the
 #: first release that ships them: an analytic model has no checkpoint to tell a
 #: development build's output apart.
-CANDIDATES: dict[str, BatteryModel] = {
-    m.model: m
-    for m in (
-        _m("moten", "viz2psy", "visual", "profile", 83, None, window_sec=1.17, min_version="0.25.0",
-           notes="candidate for D: position-pooled motion energy (pymoten's Gabor pyramid); video only"),
-        _m("vjepa2", "viz2psy", "visual", "embedding", 1024, "facebook/vjepa2-vitl-fpc64-256@b3c1679b7c34",
-           window_sec=2.0, min_version="0.25.0",
-           notes="candidate for D: V-JEPA 2 ViT-L, mean over space-time tokens; video only"),
-        _m("pose", "viz2psy", "visual", "profile", 8,
-           "PekingU/rtdetr_r50vd_coco_o365@457857cec8ac+usyd-community/vitpose-plus-base@92be54d7a29e+"
-           "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf@8078d68a9c75",
-           window_sec="grid", gates=("pair_facing",), min_version="0.25.0",
-           notes="candidate for D: people's position in depth, facing and closest pair; reads one frame. "
-                 "Presence-gated, fitted as pose_people / pose_person / pose_pair"),
-        _m("oasis", "viz2psy", "visual", "profile", 2, "ViT-L-14/openai+oasis_v1", backbone="vitl14",
-           min_version="0.25.0",
-           notes="candidate for V: mean viewer valence / arousal, OASIS probe on CLIP ViT-L-14"),
-    )
-}
+CANDIDATES: dict[str, BatteryModel] = {}  # battery 0.9: moten, vjepa2 admitted; pose, oasis declined
 
 
 def heads_on(backbone: str, battery: Mapping[str, BatteryModel] | None = None) -> list[str]:
@@ -428,6 +421,12 @@ NOT_ADMITTED: dict[str, dict[str, str]] = {
                  "(mmmdata-agents workbench functional-space, 2026-09-28). Not a "
                  "psytwill-space member: admission would add it to V at the next fit, "
                  "where dinov2/clip/places/gist already cover it (Ben 2026-10-01).",
+        "pose": "candidate for D (people's position in depth, facing and closest pair; viz2psy "
+                "0.25.0), declined at psytwill-space 0.3.0 (battery 0.9): its brain gap gain over "
+                "V + D was under the decided floor, so the gap test failed (rule 6.11).",
+        "oasis": "candidate for V (OASIS valence / arousal probe on CLIP ViT-L-14; viz2psy "
+                 "0.25.0), declined at psytwill-space 0.3.0 (battery 0.9): valid on held-out "
+                 "OASIS images, but no gap gain over V on the film affect register (rule 6.11).",
     },
     "aud2psy": {
         "phonetics": "candidate A member (articulatory features from a CTC phone "
