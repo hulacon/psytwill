@@ -5,6 +5,17 @@ commit per version.
 
 ## Unreleased
 
+## 0.101.0 — 2026-12-14
+
+### Added
+- **A measured absence may name its relation (release schema 1.10).** `release write --absent 'NAME@X,Y: evidence'`
+  records a relation measured at k = 0 under its own name. Two relations can share a block pair in different
+  scopes (say, two corpus domains), so one scope can be absent while another is a released relation. A named
+  absence is refused when a released relation has the same name, when the name is given twice, or when an unnamed
+  absence covers the same pair. An unnamed absence (`X,Y: evidence`) still means the whole pair shares nothing, and
+  it is still refused on a pair with a relation; the refusal now says how to name the scope. The card lists a
+  named absence as `NAME (X ↔ Y): evidence`.
+
 ## 0.100.0 — 2026-12-14
 
 ### Fixed
