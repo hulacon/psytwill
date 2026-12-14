@@ -585,10 +585,11 @@ def caption_shards(ids: list[str], size: int, whole: bool) -> list[tuple[int, in
     return out
 
 
-# Stills staged by stage.py (coco, peterson): 425 px PNG named by stimulus id.
+# Stills staged by stage.py (coco, peterson, things): 425 px PNG named by stimulus id.
 STAGED_STILLS = {
     "coco": "COCO images outside NSD (one pinned draw per root), central square at 425 px",
     "peterson": "Peterson et al. 2018 similarity images (six sets of 120) at 425 px",
+    "things": "THINGS reference images (one per concept, 1,854) at 425 px",
 }
 
 

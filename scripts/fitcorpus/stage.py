@@ -27,6 +27,7 @@ the unit's `stimulus_id` is the clip's, and the caption tables join on it.
     stage.py song-describer | paraspeechcaps ...   (captioned registers; also captions.csv)
     stage.py coco --split draw-1 --draw-table D/coco.csv --coco-captions DIR ...   (stills + captions)
     stage.py peterson         ...   (stills)
+    stage.py things           ...   (stills; reference images linked into <scratch>/things/reference_images)
     stage.py vidor --draw-table T.csv [--media-root M] ...   (soundtracks of a pinned draw; with
                                     --media-root also copies its videos to M/vidor, where extract.py reads them)
     stage.py tvc --friends-fit-episodes FILE ...   (captions only)
@@ -1100,7 +1101,7 @@ def tvc_rows(args) -> list[dict]:
 
 STILL_PX = 425  # NSD's image size: the V fit grain
 STILL_UNIT = 1000
-IMAGE_CORPORA = ("coco", "peterson")
+IMAGE_CORPORA = ("coco", "peterson", "things")
 TEXT_CORPORA = ("tvc", "semeval-2022", "semeval-2026")
 SEMEVAL_2026_SPLITS = ("dev", "test")
 COCO_DRAWS = ("draw-1", "draw-2")
@@ -1131,6 +1132,8 @@ def still_rows(corpus: str, args) -> list[dict]:
         return [{"stimulus_id": ext_id("coco", f"{int(r['coco_id']):012d}"), "split": args.split,
                  "source": str(args.scratch_root / "coco" / r["coco_split"] / f"{int(r['coco_id']):012d}.jpg"),
                  "wh": (int(r["width"]), int(r["height"]))} for r in coco_draw(args)]
+    if corpus == "things":
+        return things_still_rows(args)
     import zipfile
 
     root, rows = args.scratch_root / "peterson" / "images", []
@@ -1141,6 +1144,31 @@ def still_rows(corpus: str, args) -> list[dict]:
             sys.exit(f"ERROR: peterson {name}.zip lists {len(members)} images, expected 120")
         rows += [{"stimulus_id": ext_id("peterson", f"{name}-{slug(Path(m).stem)}"), "split": name,
                   "source": str(root / m), "wh": None} for m in members]
+    return rows
+
+
+#: THINGS reference images are named ``<concept>_01<letter>.jpg`` (b, s = substituted, n); one per concept.
+THINGS_N_CONCEPTS = 1854
+_THINGS_REF = re.compile(r"^(?P<concept>.+)_01[a-z]$")
+
+
+def things_still_rows(args) -> list[dict]:
+    """THINGS: one reference image per concept, in ``<scratch>/things/reference_images`` (media "manual":
+    linked in by hand). The id is the concept (``ext-things-<concept>``), the key the triplets name."""
+    root = args.scratch_root / "things" / "reference_images"
+    files = sorted(p for p in root.glob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
+    rows, bad = [], []
+    for p in files:
+        m = _THINGS_REF.match(p.stem)
+        if not m:
+            bad.append(p.name)
+            continue
+        rows.append({"stimulus_id": ext_id("things", slug(m["concept"])), "split": "reference",
+                     "source": str(p), "wh": None})
+    if bad:
+        sys.exit(f"ERROR: things: {len(bad)} file(s) not named <concept>_01<letter>, e.g. {bad[0]}")
+    if len(rows) != THINGS_N_CONCEPTS:
+        sys.exit(f"ERROR: things: {len(rows)} reference images in {root}, expected {THINGS_N_CONCEPTS}")
     return rows
 
 
