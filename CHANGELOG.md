@@ -5,6 +5,18 @@ commit per version.
 
 ## Unreleased
 
+## 0.100.0 — 2026-12-14
+
+### Fixed
+- **A relation side read below its block's k (rule 7.2).** A relation side may be fitted on the block's first K
+  components (its score table from `space project --k K`; K is the side's `block_k`), e.g. the k' of its rows'
+  declared gate class. `release project` used to feed every side the block's full-k coordinates. For a side with
+  K < k, that is a shape error. It now feeds the side the first K coordinates of each row placed through K
+  (own k' >= K), exactly as `relate project` reads a `space project --k K` table. Rows placed short of K get no
+  relation coordinates (declared `undefined`). The sidecar's relation `leak_guard` records the side's `block_k`
+  and `n_rows_placed`.
+- `release write` refuses a relation side whose `block_k` is outside its pinned block's 1..k.
+
 ## 0.99.0 — 2026-12-12
 
 ### Changed
