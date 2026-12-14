@@ -689,8 +689,9 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
             else:
                 what = (f"One coordinate of relation {src} of {rel['name']} {rel['version']}: a frozen CV-CCA "
                         f"canonical direction between blocks {entry['a']} and {entry['b']}, read from the side of "
-                        f"the table's block; undefined unless the row is placed at that block's full k "
-                        f"(`{kp_model}`)")
+                        f"the table's block, which it reads at K block coordinates (the side's `block_k` in this "
+                        f"table's `leak_guard`; rule 7.2); undefined unless the row is placed through K "
+                        f"(`{kp_model}` >= K)")
             labels_at.setdefault(model, {})[tname] = {"interpretability": "opaque", "derivation": "embedding",
                                                       "Description": what, **window}
             # one model may sit in several tables (a relation's two sides): per-table facts here

@@ -190,8 +190,8 @@ def test_every_family_column_is_labelled(space, family):
         assert {e["derivation"] for e in res.values()} == (
             {"bookkeeping"} if entry["kind"] == "placement" else {"embedding"})
         assert all(e["interpretability"] == "opaque" and "window_sec" not in e for e in res.values())
-    assert "full k" in meta["models"]["pspace_vl"]["labels"]["default"]["Description"]
-    assert "full k" in meta["models"]["pspace_vl"]["nulls"]["pspace_vl_000"]["when"]
+    assert "placed through K" in meta["models"]["pspace_vl"]["labels"]["default"]["Description"]
+    assert "placed through the relation side's K" in meta["models"]["pspace_vl"]["nulls"]["pspace_vl_000"]["when"]
     for tname, key in (("base", ["stimulus_id"]), ("chunks", ["stimulus_id", "chunk_idx"])):
         o = meta["output"][tname]
         side = json.loads(Path(o["columns_json"]).read_text())
