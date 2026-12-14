@@ -1235,6 +1235,7 @@ def test_the_pass_cells_of_the_owed_corpora_have_sources():
                          "tvc/caption": "word2psy"}.items():
         assert keys[key].package == package
     assert keys["coco/image"].models == keys["nsd/image"].models == keys["peterson/image"].models
+    assert keys["things/image"].package == "viz2psy" and keys["things/image"].models == keys["nsd/image"].models
     assert keys["coco/humancap"].prefix == keys["nsd/humancap"].prefix
     # names and prefixes of the caption sources extracted before are unchanged
     assert {k: keys[k].prefix for k in ("clotho/audiocap", "avcaps/audiocap", "avcaps/visualcap",

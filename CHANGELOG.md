@@ -5,6 +5,15 @@ commit per version.
 
 ## Unreleased
 
+## 0.102.0 — 2026-12-14
+
+### Added
+- **THINGS reference images as a staged stills read set.** `stage.py things` stages one reference image per
+  concept (1,854, `<concept>_01<letter>.jpg`, linked by hand into `<scratch>/things/reference_images`) as 425 px
+  stills keyed `ext-things-<concept>`. The concept is the key the THINGS triplets name. `extract.py` has a
+  `things/image` source with the same V models as every other stills set. THINGS is a read set (no fit or
+  register role), so it stages only into a held-out root. A short or misnamed set is refused.
+
 ## 0.101.0 — 2026-12-14
 
 ### Added

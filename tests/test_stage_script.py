@@ -1416,3 +1416,32 @@ class TestSemeval2026:
         monkeypatch.setattr(sys, "argv", [a for a in argv if a not in ("--split", "dev")])
         with pytest.raises(SystemExit, match="needs --split"):
             stage.main()
+
+
+class TestThingsStills:
+    def _tree(self, tmp_path, names):
+        root = tmp_path / "scratch" / "things" / "reference_images"
+        root.mkdir(parents=True)
+        for n in names:
+            (root / n).write_bytes(b"")
+        return root
+
+    def test_one_still_per_concept_keyed_by_concept(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(stage, "THINGS_N_CONCEPTS", 3)
+        self._tree(tmp_path, ["aardvark_01b.jpg", "air_pump_01s.jpg", "bib_01n.jpg"])
+        rows = stage.still_rows("things", _args(tmp_path))
+        assert [r["stimulus_id"] for r in rows] == ["ext-things-aardvark", "ext-things-air-pump", "ext-things-bib"]
+        assert {r["split"] for r in rows} == {"reference"}
+
+    def test_a_short_or_misnamed_set_is_refused(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(stage, "THINGS_N_CONCEPTS", 3)
+        self._tree(tmp_path, ["aardvark_01b.jpg", "abacus_01b.jpg"])
+        with pytest.raises(SystemExit, match="expected 3"):
+            stage.still_rows("things", _args(tmp_path))
+        (tmp_path / "scratch" / "things" / "reference_images" / "notes.png").write_bytes(b"")
+        with pytest.raises(SystemExit, match="not named"):
+            stage.still_rows("things", _args(tmp_path))
+
+    def test_things_is_a_read_set_staged_into_a_marked_root(self, tmp_path):
+        with pytest.raises(SystemExit, match="held out"):
+            stage.check_heldout_root("things", None, tmp_path)
