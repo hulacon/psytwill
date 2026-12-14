@@ -2245,7 +2245,7 @@ def _run_release_write(args: argparse.Namespace) -> None:
         print(f"  labels {path.parent / rel['labels']['table']}\n  columns {path.parent / rel['labels']['columns']}")
     b = ", ".join(f"{n} k={e['k']}" for n, e in rel["blocks"].items())
     r = ", ".join(f"{n} ({e['a']}<->{e['b']}) k={e['k']}" for n, e in rel["relations"].items()) or "none"
-    a = ", ".join("<->".join(x["pair"]) for x in rel["absent"]) or "none"
+    a = ", ".join((f"{x['name']}@" if x.get("name") else "") + "<->".join(x["pair"]) for x in rel["absent"]) or "none"
     t = ", ".join(f"{x['name']} ({x['basis']}, {len(x['columns'])} col, {x['n_cells']} cells)"
                   for x in rel["attached"]) or "none"
     print(f"psytwill space release {rel['name']} {rel['version']}: blocks {b}; relations {r}; absent {a}; "
@@ -3231,8 +3231,10 @@ def build_parser() -> argparse.ArgumentParser:
     rw.add_argument("--version", required=True, help="release version, e.g. 0.1.0")
     rw.add_argument("--blocks", nargs="+", required=True, help="block .json manifests")
     rw.add_argument("--relations", nargs="+", help="relation .json manifests (fitted on blocks given here)")
-    rw.add_argument("--absent", nargs="+", metavar="'X,Y: evidence'",
-                    help="pairs measured to share nothing (k = 0), each with where the measurement is recorded")
+    rw.add_argument("--absent", nargs="+", metavar="'[NAME@]X,Y: evidence'",
+                    help="pairs measured to share nothing (k = 0), each with where the measurement is recorded; "
+                         "NAME@ names the relation that was measured absent, for one scope of a pair whose other "
+                         "scope is a released relation (e.g. 'XYs@X,Y: ...' beside a released XY)")
     rw.add_argument("--note", help="free-text note recorded in the release")
     rw.add_argument("--model-prefix", default="pspace",
                     help="store model names a projection writes, <prefix>_<block> (default pspace); a "

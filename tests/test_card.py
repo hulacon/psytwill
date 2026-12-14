@@ -85,7 +85,7 @@ def test_release_card_and_pins(fitted, tmp_path, capsys):
                  "--tier", "C=pending", "--tier", "B=read", "-o", str(out)]) == 0
     assert "card " in capsys.readouterr().out
     rel = json.loads((out / "sp_0.3.0.json").read_text())
-    assert rel["release_schema_version"] == "1.9" and rel["tiers"] == {"C": "pending", "B": "read"}
+    assert rel["release_schema_version"] == "1.10" and rel["tiers"] == {"C": "pending", "B": "read"}
     assert rel["views"]["V"]["names"] == ["fitted"] and rel["views"]["V"]["revision"] == 1
     assert rel["membership"]["V"]["matches_block"] is True
     assert rel["pass_manifest"]["name"] == "sp 0.3.0" and rel["pass_manifest"]["frozen"] is None

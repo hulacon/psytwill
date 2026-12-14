@@ -243,7 +243,10 @@ def render_card(rel: dict, e3: dict | None) -> str:
     else:
         L.append("None.")
     if rel.get("absent"):
-        L += ["", "Measured absences (k = 0):", ""] + [f"- {' ↔ '.join(a['pair'])}: {a['evidence']}" for a in rel["absent"]]
+        def _absence(a: dict) -> str:
+            pair = " ↔ ".join(a["pair"])
+            return f"- {a['name']} ({pair}): {a['evidence']}" if a.get("name") else f"- {pair}: {a['evidence']}"
+        L += ["", "Measured absences (k = 0):", ""] + [_absence(a) for a in rel["absent"]]
     L += ["", "## Exclusions and row arithmetic (rules 3d.1–3d.3)", ""]
     decl = rel.get("exclusion_declarations") or {}
     if decl:

@@ -123,7 +123,7 @@ def test_member_windows_are_recorded_and_checked(tmp_path):
     ok = _new_block(tmp_path, "A", "stimulus_id,time",
                     {"clap": (10.0, "battery"), "pitch": ("grid", "battery"), "conv": ("event", "labels")})
     rel = build_release(name="sp", version="0.2.0", blocks=[ok])
-    assert rel["release_schema_version"] == "1.9"
+    assert rel["release_schema_version"] == "1.10"
     assert rel["blocks"]["A"]["member_windows"] == {"clap": 10.0, "pitch": "grid", "conv": "event"}
     bad = _new_block(tmp_path, "B", "stimulus_id,time", {"x": (None, "undeclared")})
     with pytest.raises(SpaceError, match="x: no window declared"):
@@ -230,7 +230,7 @@ def _entry(**kw):
 def test_attached_members_are_pinned_and_verified(fitted, store):
     rel = build_release(name="sp", version="0.2.0", blocks=[fitted["P"]], attached_root=store,
                         attached=[_entry(), _entry(model="norms", basis="bar", columns=["norms_a"])])
-    assert rel["release_schema_version"] == "1.9"
+    assert rel["release_schema_version"] == "1.10"
     head, norms = rel["attached"]
     assert (head["n_cells"], head["columns"], head["package"]) == (2, ["head_x", "head_y"], "viz2psy")
     assert sorted(Path(f).name for f in head["files"]) == ["head.csv", "head.csv", "head.meta.json", "head.meta.json"]
@@ -455,3 +455,60 @@ def test_resolve_attached_rereads_with_the_walk_filter(store, monkeypatch, model
     with pytest.raises(SpaceError) as old:
         _resolve_attached_walk_reference([_entry()], root=store)
     assert str(new.value) == str(old.value)
+
+
+def test_parse_absent_reads_an_optional_relation_name():
+    assert parse_absent("P,R: log") == (["P", "R"], "log", None)
+    assert parse_absent("PRs@P,R: log 2026-10-01") == (["P", "R"], "log 2026-10-01", "PRs")
+    assert parse_absent("PR_v0.3@P, R: log")[2] == "PR_v0.3"
+    for bad in ("@P,R: x", "P R@P,R: x", "PRs@P: x", "PRs@P,R:  "):
+        with pytest.raises(SpaceError, match="write it as|plain name"):
+            parse_absent(bad)
+
+
+def test_a_named_absence_may_sit_beside_a_relation_of_the_same_pair(fitted):
+    """Two scopes of one block pair: one released (PQ), one measured at k = 0 (PQs)."""
+    f = fitted
+    rel = build_release(name="sp", version="0.1.0", blocks=[f["P"], f["Q"], f["R"]], relations=[f["PQ"]],
+                        absent=[parse_absent("PQs@Q,P: log 2026-12-14"), parse_absent("P,R: log")], parity=False)
+    assert rel["release_schema_version"] == "1.10"
+    assert rel["absent"] == [{"pair": ["Q", "P"], "k": 0, "evidence": "log 2026-12-14", "name": "PQs"},
+                             {"pair": ["P", "R"], "k": 0, "evidence": "log"}]
+    path = write_release(rel, f["tmp"] / "releases-named")
+    assert load_release(path).relation("PQ").k == 2
+    card = (path.parent / rel["card"]["file"]).read_text()
+    assert "- PQs (Q ↔ P): log 2026-12-14" in card and "- P ↔ R: log" in card
+
+
+def test_named_absences_are_checked(fitted):
+    f = fitted
+    blocks = [f["P"], f["Q"], f["R"]]
+    with pytest.raises(SpaceError, match="name it"):  # unnamed on a related pair: the refusal says how
+        build_release(name="sp", version="0.1.0", blocks=blocks, relations=[f["PQ"]],
+                      absent=[parse_absent("P,Q: x")], parity=False)
+    with pytest.raises(SpaceError, match="also a released relation"):
+        build_release(name="sp", version="0.1.0", blocks=blocks, relations=[f["PQ"]],
+                      absent=[parse_absent("PQ@P,Q: x")], parity=False)
+    with pytest.raises(SpaceError, match="given twice"):
+        build_release(name="sp", version="0.1.0", blocks=blocks,
+                      absent=[parse_absent("PRs@P,R: x"), parse_absent("PRs@P,Q: y")], parity=False)
+    for order in (["P,R: x", "PRs@R,P: y"], ["PRs@R,P: y", "P,R: x"]):  # unnamed = the whole pair: no scope beside it
+        with pytest.raises(SpaceError, match="given twice"):
+            build_release(name="sp", version="0.1.0", blocks=blocks, absent=[parse_absent(a) for a in order],
+                          parity=False)
+    with pytest.raises(SpaceError, match="not among this release's blocks"):
+        build_release(name="sp", version="0.1.0", blocks=blocks, absent=[parse_absent("PZs@P,Z: x")], parity=False)
+    # two named scopes of one pair, neither released, are fine
+    rel = build_release(name="sp", version="0.1.0", blocks=blocks,
+                        absent=[parse_absent("PRa@P,R: x"), parse_absent("PRb@P,R: y")], parity=False)
+    assert [a["name"] for a in rel["absent"]] == ["PRa", "PRb"]
+
+
+def test_cli_write_prints_a_named_absence(fitted, capsys):
+    f = fitted
+    out = f["tmp"] / "releases-cli-named"
+    assert main(["space", "release", "write", "--name", "sp", "--version", "0.1.0",
+                 "--blocks", str(f["P"]), str(f["Q"]), str(f["R"]), "--relations", str(f["PQ"]),
+                 "--absent", "PQs@P,Q: log", "-o", str(out)]) == 0
+    assert "absent PQs@P<->Q" in capsys.readouterr().out
+    assert main(["space", "release", "verify", str(out / "sp_0.1.0.json")]) == 0

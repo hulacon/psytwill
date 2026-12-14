@@ -5,7 +5,9 @@ manifest + weights pair on disk. A release names a set of them as one
 versioned object: every file pinned by sha256, every relation checked to have
 been fitted on blocks in the same release, and every pair that was measured
 and found to share nothing recorded as an **absence** with a pointer to its
-evidence. It is what a consumer cites ("psytwill-space 0.1.0") instead of a
+evidence. An absence may name the relation it is (``NAME@X,Y``): two
+relations can share a block pair in different scopes (say, two corpus
+domains), so one scope can be measured absent while another is released. It is what a consumer cites ("psytwill-space 0.1.0") instead of a
 list of loose paths, and :func:`load_release` refuses it if any file it names
 has changed since.
 
@@ -113,7 +115,9 @@ from psytwill.relate import RelationFit, load_relation, sha256_file
 #: kind}]; `tiers` {tier: status}; `labels` gains `table_sha256` and
 #: `columns_sha256`; `card` {file, sha256} and `e3` {file, sha256} (written by
 #: :func:`write_release`).
-RELEASE_SCHEMA_VERSION = "1.9"
+#: 1.10: an `absent` entry may carry `name` -- the relation it is, so one scope of a block pair can be
+#: absent while another scope of the same pair is a released relation.
+RELEASE_SCHEMA_VERSION = "1.10"
 #: The `basis` of an attached member: met the pre-registered bar, or attached by decision.
 ATTACHED_BASES = ("bar", "decided")
 #: Block / relation manifest fields that name an exclusion file.
@@ -131,15 +135,21 @@ def _pinned(manifest: Path) -> tuple[dict, dict]:
                   "weights": str(weights.resolve()), "weights_sha256": sha256_file(weights)}
 
 
-def parse_absent(spec: str) -> tuple[list[str], str]:
-    """``"V,A: evidence text"`` -> (["V", "A"], "evidence text")."""
-    pair, sep, evidence = spec.partition(":")
+def parse_absent(spec: str) -> tuple[list[str], str, str | None]:
+    """``"V,A: evidence text"`` -> (["V", "A"], "evidence text", None);
+    ``"VAs@V,A: evidence text"`` -> (["V", "A"], "evidence text", "VAs"), an absence that names its relation."""
+    head, sep, evidence = spec.partition(":")
+    name, at, pair = head.rpartition("@")
+    name = name.strip() if at else None
     blocks = [b.strip() for b in pair.split(",") if b.strip()]
-    if not sep or len(blocks) != 2 or not evidence.strip():
-        raise SpaceError(f"--absent {spec!r}: write it as 'X,Y: <where the measurement is recorded>'")
+    if not sep or len(blocks) != 2 or not evidence.strip() or (at and not name):
+        raise SpaceError(f"--absent {spec!r}: write it as '[NAME@]X,Y: <where the measurement is recorded>'")
+    if name is not None and not name.replace(".", "_").replace("-", "_").isidentifier():
+        raise SpaceError(f"--absent {spec!r}: the relation name {name!r} must be a plain name (letters, digits, "
+                         "_ . -), as a relation manifest's name is")
     if blocks[0] == blocks[1]:
         raise SpaceError(f"--absent {spec!r}: an absence is between two different blocks")
-    return blocks, evidence.strip()
+    return blocks, evidence.strip(), name
 
 
 def _schema_at_least(version: str | None, want: tuple[int, int]) -> bool:
@@ -344,7 +354,7 @@ def resolve_attached(entries: Sequence[dict], *, root: str | Path | None = None,
 
 
 def build_release(*, name: str, version: str, blocks: Sequence[str | Path], relations: Sequence[str | Path] = (),
-                  absent: Sequence[tuple[Sequence[str], str]] = (), note: str | None = None,
+                  absent: Sequence[tuple] = (), note: str | None = None,
                   model_prefix: str = "pspace", data_root: str | Path | None = None,
                   attached: Sequence[dict] = (), attached_root: str | Path | None = None,
                   registry_usage: str | Path | None = None, parity: bool = True,
@@ -352,7 +362,8 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
                   pass_manifest: str | Path | None = None, supersedes: Sequence[str | Path] = (),
                   tiers: dict[str, str] | None = None) -> dict:
     """Check and pin a release (see the module docstring). ``parity=False`` skips
-    reading the fit cells' sidecars and records ``parity: null`` (tests, dry runs)."""
+    reading the fit cells' sidecars and records ``parity: null`` (tests, dry runs). ``absent`` holds
+    ``(pair, evidence)`` or ``(pair, evidence, name)`` (:func:`parse_absent`)."""
     if not model_prefix.isidentifier() or model_prefix != model_prefix.lower():
         raise SpaceError(f"model prefix {model_prefix!r} must be a lower-case identifier (it names store models)")
     out: dict = {"release_schema_version": RELEASE_SCHEMA_VERSION, "name": name, "version": version,
@@ -407,17 +418,35 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
         pairs.add(frozenset((sides["a"], sides["b"])))
         metas.append((str(path), meta))
         relation_metas[meta["name"]] = meta
-    absent_pairs: set[frozenset] = set()
-    for pair, evidence in absent:
+    # An unnamed absence says the pair shares nothing, so nothing else may sit on that pair. A named absence
+    # is one scope of the pair (one relation) measured at k = 0; it may sit beside a released relation of
+    # the same pair, but never beside one of its own name.
+    unnamed: set[frozenset] = set()
+    named: dict[str, frozenset] = {}
+    for entry in absent:
+        pair, evidence = entry[0], entry[1]
+        name = entry[2] if len(entry) > 2 else None
         unknown = [b for b in pair if b not in out["blocks"]]
         if unknown:
             raise SpaceError(f"absent pair {list(pair)}: {unknown} not among this release's blocks")
-        if frozenset(pair) in pairs:
-            raise SpaceError(f"absent pair {list(pair)} also has a relation in this release")
-        if frozenset(pair) in absent_pairs:
+        fp = frozenset(pair)
+        if name is None:
+            if fp in pairs:
+                raise SpaceError(f"absent pair {list(pair)} also has a relation in this release; if one scope of "
+                                 "the pair was measured absent, name it ('NAME@X,Y: evidence')")
+            if fp in unnamed or fp in named.values():
+                raise SpaceError(f"absent pair {list(pair)} given twice")
+            unnamed.add(fp)
+            out["absent"].append({"pair": list(pair), "k": 0, "evidence": evidence})
+            continue
+        if name in out["relations"]:
+            raise SpaceError(f"absent relation {name!r} is also a released relation in this release")
+        if name in named:
+            raise SpaceError(f"absent relation {name!r} given twice")
+        if fp in unnamed:
             raise SpaceError(f"absent pair {list(pair)} given twice")
-        absent_pairs.add(frozenset(pair))
-        out["absent"].append({"pair": list(pair), "k": 0, "evidence": evidence})
+        named[name] = fp
+        out["absent"].append({"pair": list(pair), "k": 0, "evidence": evidence, "name": name})
     out["exclusions"] = _exclusions(metas, data_root)
     out["exclusion_declarations"] = _declarations(sorted(out["exclusions"]))
     out["row_accounting"] = {"blocks": {b: block_metas[b].get("row_accounting") for b in out["blocks"]},
