@@ -393,6 +393,13 @@ def build_release(*, name: str, version: str, blocks: Sequence[str | Path], rela
                     f"(block {meta['sides'][side]['block']}), which is not one of this release's blocks "
                     "(or has changed since). Release the blocks it was fitted on, or refit it.")
             sides[side] = by_sha[sha]
+            side_k = meta["sides"][side].get("block_k")
+            block_k = int(block_metas[sides[side]]["k"])
+            if side_k is not None and not 1 <= int(side_k) <= block_k:
+                raise SpaceError(
+                    f"relation {meta['name']} side {side} was fitted on block {sides[side]} read at K = {side_k}, "
+                    f"but that block's k is {block_k}: a side reads the block's first K components, K <= k "
+                    "(rule 7.2)")
         if meta["name"] in out["relations"]:
             raise SpaceError(f"relation {meta['name']!r} given twice")
         out["relations"][meta["name"]] = {**pin, "k": int(meta["k"]), "a": sides["a"], "b": sides["b"],

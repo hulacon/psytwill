@@ -89,8 +89,9 @@ TABLE_NAMES = tuple(s.lstrip("_") for s in _TABLE_SUFFIXES)
 UNPLACED_WHEN = ("past this row's k' (the `k_prime` column): the block places a row at its presence pattern's "
                  "stable k' (rule 5.4), so a column past it is undefined there; k' 0 = unplaced (no present "
                  "member can place it, or a member holds an `undefinable` null)")
-RELATION_UNPLACED_WHEN = ("unless this row is placed at its block's full k (the `k_prime` column; rule 7.2): a "
-                         "relation side reads only complete block coordinates")
+RELATION_UNPLACED_WHEN = ("unless this row is placed through the relation side's K (its `k_prime` column >= the "
+                         "side's `block_k` in the sidecar; rule 7.2): a side reads the block's first K coordinates, "
+                         "and only rows that have all of them")
 #: a source row the block never aligned (a member's table has no row there, or an `undefinable` null)
 UNALIGNED_CLASS = "unaligned"
 
@@ -432,7 +433,6 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
     res.columns[model_name(grain.block, pre)] = full
     res.leak[model_name(grain.block, pre)] = block_leak_guard(fit.manifest, grain.features, src_ids)
 
-    ok = np.isfinite(full).all(axis=1)
     for rname, rentry in release.meta["relations"].items():
         for side in ("a", "b"):
             if rentry[side] != grain.block:
@@ -441,13 +441,23 @@ def project_grain(release: Release, grain: Grain, spaces: dict, id_map: dict[str
             if rel.manifest["sides"][side]["manifest_sha256"] != meta["manifest_sha256"]:
                 raise SpaceError(f"relation {rname} side {side} was not fitted on the release's block "
                                  f"{grain.block}; the release is inconsistent")
+            # rule 7.2: the side was fitted on the block's first K components (K = the width of
+            # its score table, `block_k`; the block's k, or the k' of its rows' declared gate
+            # class). Each row enters with those K coordinates as the family writes them, when
+            # it has them all (own k' >= K); a row placed short of K gets no relation coordinates.
+            K = int(rel.manifest["sides"][side].get("block_k", fit.k))
+            if not 1 <= K <= fit.k:
+                raise SpaceError(f"relation {rname} side {side} reads block {grain.block} at K = {K}, outside "
+                                 f"its 1..{fit.k} (rule 7.2)")
+            okK = np.isfinite(full[:, :K]).all(axis=1)
             # `full` is the covariance view; a side fitted on another view gets that view
             # of the same scores, or the map would return wrong coordinates
-            S = block_view(full[ok], fit.map.block_eigenvalues, side_view(rel.manifest, side))
+            S = block_view(full[okK, :K], fit.map.block_eigenvalues, side_view(rel.manifest, side))
             P = np.full((len(full), rel.k), np.nan)
-            P[ok] = rel.project(S, side)
+            P[okK] = rel.project(S, side)
             res.columns[model_name(rname, pre)] = P
-            res.leak[model_name(rname, pre)] = {"side": side, **relation_leak_guard(rel.manifest, src_ids)}
+            res.leak[model_name(rname, pre)] = {"side": side, "block_k": K, "n_rows_placed": int(okK.sum()),
+                                                **relation_leak_guard(rel.manifest, src_ids)}
     return res
 
 
@@ -679,8 +689,9 @@ def write_family(release: Release, results: Sequence[GrainResult], stem: str | P
             else:
                 what = (f"One coordinate of relation {src} of {rel['name']} {rel['version']}: a frozen CV-CCA "
                         f"canonical direction between blocks {entry['a']} and {entry['b']}, read from the side of "
-                        f"the table's block; undefined unless the row is placed at that block's full k "
-                        f"(`{kp_model}`)")
+                        f"the table's block, which it reads at K block coordinates (the side's `block_k` in this "
+                        f"table's `leak_guard`; rule 7.2); undefined unless the row is placed through K "
+                        f"(`{kp_model}` >= K)")
             labels_at.setdefault(model, {})[tname] = {"interpretability": "opaque", "derivation": "embedding",
                                                       "Description": what, **window}
             # one model may sit in several tables (a relation's two sides): per-table facts here

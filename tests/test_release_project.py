@@ -190,8 +190,8 @@ def test_every_family_column_is_labelled(space, family):
         assert {e["derivation"] for e in res.values()} == (
             {"bookkeeping"} if entry["kind"] == "placement" else {"embedding"})
         assert all(e["interpretability"] == "opaque" and "window_sec" not in e for e in res.values())
-    assert "full k" in meta["models"]["pspace_vl"]["labels"]["default"]["Description"]
-    assert "full k" in meta["models"]["pspace_vl"]["nulls"]["pspace_vl_000"]["when"]
+    assert "placed through K" in meta["models"]["pspace_vl"]["labels"]["default"]["Description"]
+    assert "placed through the relation side's K" in meta["models"]["pspace_vl"]["nulls"]["pspace_vl_000"]["when"]
     for tname, key in (("base", ["stimulus_id"]), ("chunks", ["stimulus_id", "chunk_idx"])):
         o = meta["output"][tname]
         side = json.loads(Path(o["columns_json"]).read_text())
@@ -410,6 +410,67 @@ def test_a_whitened_relation_is_fed_whitened_block_scores(space, tmp_path):
     cols = sorted(c for c in ref.columns if c.startswith("VL_"))
     ours = img[[c for c in img.columns if c.startswith("pspace_vl_")]].to_numpy()
     np.testing.assert_allclose(ours, got[cols].to_numpy(), rtol=1e-5, atol=1e-5)
+
+
+def _vl_at_k(space, tmp_path, K):
+    """VL refitted with side a (V) read at K block components: `space project --k K` tables."""
+    s, sp = space, space["sp"]
+    ex = s["tmp"] / "held.txt"
+    for tag, extra in (("fitrows", ["--exclude-ids", str(ex)]), ("all", [])):
+        assert main(["space", "project", "--features", str(s["vp"]), "--key", "stimulus_id", *extra, "--k", str(K),
+                     "--space", str(sp / "V_t.json"), "-o", str(tmp_path / f"V_{tag}_K.parquet")]) == 0
+    assert main(["space", "relate", "fit", "--a", str(tmp_path / "V_fitrows_K.parquet"),
+                 "--b", str(sp / "L_fitrows.parquet"), "--name", "VL", "--pool-b", "mean", "--n-perm", "0",
+                 "-o", str(tmp_path / "rel"), "--stem", "VL_K"]) == 0
+    return tmp_path / "rel" / "VL_K.json"
+
+
+def test_a_relation_side_read_below_its_block_k_gets_the_first_k_coordinates(space, tmp_path):
+    """Rule 7.2: a side may enter at K < its block's k (the k' of its rows' declared gate class). The release
+    feeds that side the block's first K coordinates, as `relate project` reads a `space project --k K` table,
+    and records K in the sidecar."""
+    s, sp = space, space["sp"]
+    k = json.loads((sp / "V_t.json").read_text())["k"]
+    assert k >= 2, "the toy V block needs k >= 2 for a side below it"
+    K = k - 1
+    rel = _vl_at_k(s, tmp_path, K)
+    assert json.loads(rel.read_text())["sides"]["a"]["block_k"] == K
+    assert main(["space", "relate", "project", "--relation", str(rel), "--side", "a",
+                 "--scores", str(tmp_path / "V_all_K.parquet"), "-o", str(tmp_path / "VL_V_all_K.parquet")]) == 0
+    rels = tmp_path / "releases"
+    assert main(["space", "release", "write", "--name", "sk", "--version", "0.1.0",
+                 "--blocks", str(sp / "V_t.json"), str(sp / "L_t.json"), "--relations", str(rel),
+                 "--data-root", str(s["tmp"]), "-o", str(rels)]) == 0
+    out = tmp_path / "store" / "toy" / "psytwill_space"
+    argv = _argv(s, out)
+    argv[argv.index("--release") + 1] = str(rels / "sk_0.1.0.json")
+    assert main(argv) == 0
+    img = pd.read_csv(out.parent / "psytwill_space.csv")
+    ref = pd.read_parquet(tmp_path / "VL_V_all_K.parquet")
+    ref["stimulus_id"] = ref["stimulus_id"].astype(str)
+    to_src = {f"img{i + 1:04d}": f"ext-t-{i:04d}" for i in range(N_HELD)}
+    got = img.assign(stimulus_id=img["stimulus_id"].map(to_src))[["stimulus_id"]].merge(ref, on="stimulus_id")
+    assert len(got) == len(img) == N_HELD
+    cols = sorted(c for c in ref.columns if c.startswith("VL_"))
+    ours = img[[c for c in img.columns if c.startswith("pspace_vl_")]].to_numpy()
+    np.testing.assert_allclose(ours, got[cols].to_numpy(), rtol=1e-5, atol=1e-5)
+    meta = json.loads((out.parent / "psytwill_space.meta.json").read_text())
+    guard = meta["models"]["pspace_vl"]["tables"]["base"]["leak_guard"]
+    assert guard["side"] == "a" and guard["block_k"] == K and guard["n_rows_placed"] == N_HELD
+
+
+def test_a_relation_side_read_above_its_block_k_is_refused(space, tmp_path, capsys):
+    s, sp = space, space["sp"]
+    k = json.loads((sp / "V_t.json").read_text())["k"]
+    rel = _vl_at_k(s, tmp_path, k)
+    doc = json.loads(rel.read_text())
+    doc["sides"]["a"]["block_k"] = k + 1
+    rel.write_text(json.dumps(doc))
+    capsys.readouterr()
+    assert main(["space", "release", "write", "--name", "sk", "--version", "0.1.0",
+                 "--blocks", str(sp / "V_t.json"), str(sp / "L_t.json"), "--relations", str(rel),
+                 "--data-root", str(s["tmp"]), "-o", str(tmp_path / "releases")]) == 1
+    assert f"read at K = {k + 1}, but that block's k is {k}" in capsys.readouterr().err
 
 
 def test_cli_grain_table_with_no_rows_in_the_set_contributes_nothing(space, family, tmp_path):
