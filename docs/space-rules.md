@@ -157,7 +157,7 @@ number it judges, not by code.
 |---|---|---|---|
 | 9.1 | Tiers. **D** (development): re-readable; all α / g / k′ tuning happens here. **B** (release bars): unread external data, used whole. **C** (confirmation): the consumer's held-out data, read once per major release. | — | registry `read_by`; prereg |
 | 9.2 | Tune on one dataset and bar on another of the same modality and read type. Follow a benchmark's own split where it has one; a within-set split is a labelled fallback. | — | prereg |
-| 9.3 | Bar form: (P − chance) / (E − chance) at or above the bar on the point estimate; brain bars also need the subject count; CIs are reported. Each bar line names its view. | .80; brain ≥ 2/3 subjects | bar prereg |
+| 9.3 | Bar form: (P − chance) / (E − chance) at or above the bar on the point estimate; brain bars also need the subject count; CIs are reported. Each bar line names its view. The ratio counts only where E's own 95 % CI lies above chance: near chance its denominator is noise. Otherwise the bar passes when P's 95 % CI lies above chance and P ≥ E. | .80; brain ≥ 2/3 subjects | bar prereg |
 | 9.4 | Metric reads default to each block's `similarity` view: (α, g) learned on the block's D set. Fitted reads use stored coordinates. A block without a large D set ships presence g, flagged in its manifest. | learned (α, g) | `space view add`; manifest flag |
 | 9.5 | Every bench read records (α, g, k′) in a sidecar `view` field. | — | `space view apply`; `psytwill bench` |
 | 9.6 | A release is written on the B bars. The C tier runs later as a version-keyed confirmation file; a C failure is handled by 8.2 (erratum or patch). | — | release card |
