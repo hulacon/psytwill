@@ -465,3 +465,13 @@ def test_resolve_view_takes_absent_members_as_an_array(block):
     for absent in (np.array(["b"]), np.array([], dtype=str), (m for m in ["b"])):
         rv = resolve_view(spec, bm, k_scores=S.shape[1], members_absent=absent)
         assert rv.members_absent == ([] if isinstance(absent, np.ndarray) and not absent.size else ["b"])
+
+
+def test_add_takes_long_inline_weights(projected, tmp_path):
+    _, manifest, _ = projected
+    vf = tmp_path / "views.json"
+    g = '{"a": 2.0,' + " " * 300 + '"b": 0.5}'  # longer than NAME_MAX (255): a path stat would raise
+    assert len(g) > 255
+    assert main(["space", "view", "add", "--space", str(manifest), "--views", str(vf), "--name", "sim",
+                 "--weights", g, "--source", "learned", "--alpha", "0.25"]) == 0
+    assert json.loads(vf.read_text())["views"]["sim"]["weights"]["b"] == 0.5
