@@ -5,6 +5,13 @@ commit per version.
 
 ## Unreleased
 
+## 0.102.1 — 2026-12-14
+
+### Fixed
+- `space view add --weights` takes inline JSON of any length. It used to stat the argument as a path first, and a
+  string longer than the file-name limit raised `OSError: File name too long`. An argument starting with `{` is
+  read as JSON; anything else is a file.
+
 ## 0.102.0 — 2026-12-14
 
 ### Added

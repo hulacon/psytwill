@@ -1769,8 +1769,9 @@ def _view_spec_from_args(args: argparse.Namespace):
 
     weights = None
     if args.weights:
-        w = Path(args.weights)
-        weights = json.loads(w.read_text() if w.exists() else args.weights)
+        text = args.weights.strip()
+        # inline JSON first: a long JSON string is not a usable path (stat raises ENAMETOOLONG)
+        weights = json.loads(text if text.startswith("{") else Path(text).read_text())
     if args.as_stored:
         if args.alpha is not None or weights is not None or args.presence:
             raise SpaceError("--as-stored takes no --alpha, --presence or --weights (it is alpha 1, g 1)")
