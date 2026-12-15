@@ -5,6 +5,10 @@ commit per version.
 
 ## Unreleased
 
+### Changed
+- **Space rule 9.3 has a validity condition** (docs only). The retention ratio (P − chance) / (E − chance) counts only
+  where the comparator E is itself above chance. Otherwise a bar passes when P is above chance and at least equals E.
+
 ## 0.102.1 — 2026-12-14
 
 ### Fixed
