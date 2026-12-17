@@ -5,6 +5,17 @@ commit per version.
 
 ## Unreleased
 
+## 0.103.0 — 2026-12-17
+
+### Added
+- **`space subspaces --read-members M,M,...`** (`shared_unique.block_subspaces(read_members=)`). Every object reads
+  the named members only, on the fit rows, both half fits and any projected row. It is for a corpus where gated
+  members are undefined on most rows: without it every unique object, and the reference spans, are unplaced there,
+  and `S` reads members they cannot. `S` keeps the block's own directions, is solved at the read members' stable
+  depth (rule 5.4) and refused if that depth does not reach it; a row that cannot be solved stably is left
+  unplaced. `S:all` (`S` from every member a row has, at the same depth) is written beside it. Without the flag
+  nothing changes. Subspaces schema 1.2: objects record `place_k`, the manifest `read_members`.
+
 ### Changed
 - **Space rule 9.3 has a validity condition** (docs only). The retention ratio (P − chance) / (E − chance) counts only
   where the comparator E is itself above chance. Otherwise a bar passes when P is above chance and at least equals E.

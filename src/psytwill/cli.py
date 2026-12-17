@@ -1575,8 +1575,9 @@ def _run_space_subspaces(args: argparse.Namespace) -> None:
 
     W = concat_through(frozen.map)
     weights = full.row_weights
+    read_members = _split(args.read_members) if args.read_members else None
     objs, info = su.block_subspaces(frozen.map, W, c=args.shared_c, unique=args.unique,
-                                    max_absent=args.max_absent, weights=weights)
+                                    max_absent=args.max_absent, weights=weights, read_members=read_members)
     Sr, Ur = objs["S"].raw_scores(frozen.map, W), objs["U"].raw_scores(frozen.map, W)
     ok = np.isfinite(Sr).all(axis=1) & np.isfinite(Ur).all(axis=1)
     overlap = {**su.span_overlap(Sr[ok], Ur[ok]), "n_rows": int(ok.sum())}
@@ -1608,7 +1609,8 @@ def _run_space_subspaces(args: argparse.Namespace) -> None:
                 raise SpaceError(f"half {h} keeps members {fh.members}; the block has {frozen.members}")
             Wh = concat_through(fh.map)
             oh, ih = su.block_subspaces(fh.map, Wh, c=args.shared_c, unique=args.unique,
-                                        max_absent=args.max_absent, weights=weights, rows=half == h, basis=False)
+                                        max_absent=args.max_absent, weights=weights, rows=half == h, basis=False,
+                                        read_members=read_members)
             halves.append((oh, fh.map, Wh))
             half_info.append({"half": h, "n_fit_rows": int(fh.manifest["n_rows"]),
                               "n_units": int(len({su.unit_of(x) for x in fh.labels})), **ih})
@@ -1631,6 +1633,7 @@ def _run_space_subspaces(args: argparse.Namespace) -> None:
     meta = {"block": frozen.block, "fit_manifest": str(like.resolve()),
             "fit_manifest_sha256": hashlib.sha256(raw).hexdigest(), "k": k, "members": list(frozen.members),
             "shared_c": args.shared_c, "unique": args.unique, "max_absent": args.max_absent,
+            "read_members": None if read_members is None else objs["S"].reads, "shared_place_k": objs["S"].place_k,
             "n_fit_rows": len(full.labels), "row_weights": (json.loads(raw).get("corpus_weights") or {}).get("scheme"),
             "unique_info": info, "overlap_S_U": overlap, "refit_vs_frozen": refit, "gate_settings": gate_meta,
             "draws": draw_info,
@@ -3045,6 +3048,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "on every other member (default 0.5)")
     sb.add_argument("--max-absent", type=float, default=0.5,
                     help="a member absent from >= this share of the rows gets no unique subspace (default 0.5)")
+    sb.add_argument("--read-members", metavar="M,M,...",
+                    help="every object reads these members only, on fit rows, half fits and projected rows: the "
+                         "members a corpus always defines, when others are gated. S is then solved at their stable "
+                         "depth (rule 5.4), and S:all (S from every member a row has) is written beside it "
+                         "(default: every member)")
     sb.add_argument("--row-cache", metavar="DIR",
                     help="the stage-0 row cache the refit reads its inputs through (as `space fit --row-cache`)")
     sb.add_argument("--half-seed", type=int, default=0,
