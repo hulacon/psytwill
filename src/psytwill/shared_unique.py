@@ -30,6 +30,18 @@ own placement (:meth:`~psytwill.space.BlockMap.scores_from_concat`), so a row
 with an absent member is placed whenever its present members determine ``S``'s
 directions. A unique object needs every member it reads present.
 
+**Read members** (optional, ``read_members``). On a corpus where some members
+are undefined on most rows (gated members: a voice feature where nobody
+speaks), the unique objects would be unplaced there, and ``S`` would read
+members they cannot. ``read_members`` names the members every object reads;
+the others are masked on every row, fit rows and half fits included. ``S``
+stays the block's own directions. It is solved at the read members' stable
+depth (rule 5.4, :func:`psytwill.placement.k_prime`) and its leading columns
+kept, because least squares is not nested, and a row whose present members
+cannot place that depth stably is left unplaced. "Unique" then means unique
+among the read members. ``S:all``, the same ``S`` solved at the same depth
+from every member a row has, is written beside it.
+
 **Gate (reproducibility).** Each object is re-estimated on the block refitted
 on each half of the fit-corpus units (:func:`unit_halves`: sha256 parity of
 ``"<seed>:<unit>"``). The two halves' spans are compared on common rows by
@@ -71,7 +83,9 @@ from psytwill.exceptions import SpaceError
 #: those same rows (before 1.1, on every finite reference row). It records
 #: the baseline's row count (`random_n_rows`, beside `n_rows`) and says in
 #: `reason` when the reference covers only some of the compared rows.
-SUBSPACES_SCHEMA_VERSION = "1.1"
+#: 1.2: an object records `place_k` (the depth a shared read is solved at; null =
+#: its own n_block), and the manifest `read_members` (null = every member).
+SUBSPACES_SCHEMA_VERSION = "1.2"
 #: shared floor: S keeps directions with eigenvalue >= 1 + c
 DEFAULT_SHARED_C = 0.5
 #: a direction of m is unique when >= this share of its variance is residual
@@ -82,6 +96,8 @@ DEFAULT_MAX_ABSENT = 0.5
 GATE_MSC = 0.5
 GATE_MARGIN = 0.25
 DEFAULT_N_RANDOM = 20
+#: with ``read_members``: ``S`` from every member a row has, beside the read members' ``S``
+SHARED_ALL = "S:all"
 KINDS = ("shared", "unique", "unique-union", "random")
 #: a canonical correlation at or above this counts toward ``share_ge_90``
 NEAR_ONE = 0.9
@@ -97,7 +113,8 @@ class Subspace:
     """One linear read of a block's concatenated member coordinates.
 
     ``shared``: the block's leading ``n_block`` directions, placed by the
-    block itself. ``unique`` / ``unique-union``: ``(W - center) @ weights``,
+    block itself; with ``place_k``, solved at that depth from the members in
+    ``reads`` only, on rows where that solve is stable. ``unique`` / ``unique-union``: ``(W - center) @ weights``,
     unplaced (NaN) on a row missing any member in ``reads``. ``basis_mean``
     and ``basis`` take those raw coordinates to orthonormal ones on the fit
     rows (None until :func:`orthonormalise`).
@@ -112,6 +129,7 @@ class Subspace:
     basis_mean: np.ndarray | None = None  # (raw dim,)
     basis: np.ndarray | None = None  # (raw dim, dim)
     detail: dict = field(default_factory=dict)
+    place_k: int | None = None  # shared only: the depth its rows are solved at (None: n_block)
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -120,6 +138,9 @@ class Subspace:
             raise SpaceError(f"subspace {self.name!r}: a shared subspace needs n_block")
         if self.kind != "shared" and (self.weights is None or self.center is None):  # unique, union, random
             raise SpaceError(f"subspace {self.name!r}: a {self.kind} subspace needs weights and center")
+        if self.place_k is not None and (self.kind != "shared" or self.place_k < self.n_block):
+            raise SpaceError(f"subspace {self.name!r}: place_k {self.place_k} is for a shared subspace of at most "
+                             f"that many directions")
 
     @property
     def raw_dim(self) -> int:
@@ -138,7 +159,9 @@ class Subspace:
             if self.n_block > block_map.k_max:
                 raise SpaceError(f"subspace {self.name!r} reads {self.n_block} block directions; the map keeps "
                                  f"{block_map.k_max}")
-            return block_map.scores_from_concat(W, self.n_block)
+            if self.place_k is None:
+                return block_map.scores_from_concat(W, self.n_block)
+            return _scores_at_depth(block_map, W, self.reads, self.place_k)[:, :self.n_block]
         cols = _read_mask(block_map, self.reads)
         out = np.full((W.shape[0], self.raw_dim), np.nan)
         ok = np.isfinite(W[:, cols]).all(axis=1)
@@ -177,6 +200,36 @@ def _read_mask(block_map, members: Sequence[str]) -> np.ndarray:
     return mask
 
 
+def _scores_at_depth(block_map, W: np.ndarray, reads: Sequence[str], k: int) -> np.ndarray:
+    """Block scores solved at depth ``k`` from ``reads`` only; NaN on a row whose present read
+    members do not place ``k`` directions stably (rule 5.4's cond)."""
+    from psytwill.placement import STABLE_COND_MAX, _cond
+    from psytwill.space import _unique_patterns
+
+    if k > block_map.k_max:
+        raise SpaceError(f"a depth of {k} directions; the map keeps {block_map.k_max}")
+    W = np.where(_read_mask(block_map, reads), W, np.nan)
+    V = np.asarray(block_map.block_components[:k], dtype=float).T
+    out = np.full((W.shape[0], k), np.nan)
+    pats, inv = _unique_patterns(~np.isnan(W))
+    for p, pat in enumerate(pats):
+        if int(pat.sum()) >= k and _cond(V[pat]) <= STABLE_COND_MAX:
+            rows = np.flatnonzero(inv == p)
+            out[rows] = block_map.scores_from_concat(W[rows], k)
+    return out
+
+
+def _read_list(block_map, read_members: Sequence[str]) -> list[str]:
+    """``read_members`` in block order; loud on a repeat, a stranger or fewer than two."""
+    want = list(read_members)
+    _read_mask(block_map, want)  # raises on a name the block does not hold
+    if len(set(want)) != len(want):
+        raise SpaceError(f"read members repeat a name: {', '.join(want)}")
+    if len(want) < 2:
+        raise SpaceError("a unique subspace needs >= 2 read members")
+    return [m for m in block_map.members if m in set(want)]
+
+
 def _require_pr(block_map) -> None:
     bad = [m for m in block_map.members if block_map.whiteners[m].scaling != "pr"]
     if bad:
@@ -209,8 +262,12 @@ def _rows(rows, n: int) -> np.ndarray:
     return r
 
 
-def shared_subspace(block_map, c: float = DEFAULT_SHARED_C) -> Subspace:
-    """``S``: the block's leading directions with eigenvalue ``>= 1 + c``."""
+def shared_subspace(block_map, c: float = DEFAULT_SHARED_C, read_members: Sequence[str] | None = None) -> Subspace:
+    """``S``: the block's leading directions with eigenvalue ``>= 1 + c``.
+
+    With ``read_members`` it reads those members only, solved at their stable
+    depth (module docstring); refused when that depth does not reach ``S``.
+    """
     _require_pr(block_map)
     if c < 0:
         raise SpaceError(f"c must be >= 0 (an eigenvalue of 1 is a direction no member shares); got {c}")
@@ -220,7 +277,16 @@ def shared_subspace(block_map, c: float = DEFAULT_SHARED_C) -> Subspace:
     if over[n:].any():
         raise SpaceError("the block's eigenvalues are not in descending order; S would not be its leading "
                          "directions")
-    return Subspace(name="S", kind="shared", reads=list(block_map.members), n_block=n,
+    reads, place_k = list(block_map.members), None
+    if read_members is not None:
+        from psytwill.placement import k_prime
+
+        reads = _read_list(block_map, read_members)
+        place_k = int(k_prime(block_map, reads)["k_prime_stable"])
+        if place_k < n:
+            raise SpaceError(f"S has {n} directions, but the read members place only {place_k} stably: "
+                             f"{', '.join(reads)}")
+    return Subspace(name="S", kind="shared", reads=reads, n_block=n, place_k=place_k,
                     detail={"c": float(c), "eigenvalues": [float(v) for v in lam[:n]],
                             "next_eigenvalue": float(lam[n]) if n < lam.size else None,
                             "k_max": int(lam.size),
@@ -240,7 +306,7 @@ def absent_shares(block_map, W: np.ndarray, rows=None) -> dict[str, float]:
 
 def unique_subspaces(block_map, W: np.ndarray, *, unique: float = DEFAULT_UNIQUE,
                      max_absent: float = DEFAULT_MAX_ABSENT, weights=None, rows=None,
-                     rel_tol: float = 1e-10) -> tuple[dict[str, Subspace], dict]:
+                     rel_tol: float = 1e-10, read_members: Sequence[str] | None = None) -> tuple[dict[str, Subspace], dict]:
     """``U:<m>`` per member and their union ``U``, estimated on ``rows`` of ``W``.
 
     ``W`` is ``block_map.concat`` of the rows; ``rows`` (default all) the
@@ -253,6 +319,9 @@ def unique_subspaces(block_map, W: np.ndarray, *, unique: float = DEFAULT_UNIQUE
     coordinates whose covariance is the identity this is the eigenvalue of the
     residual's covariance, the 0.1.0 probe's rule.
 
+    ``read_members`` restricts the members read; one of them absent too often
+    is refused, not skipped, since the caller named it.
+
     Returns ``({"U:<m>": ..., "U": ...}, info)``; ``info`` names the members
     read (``read``), those absent too often (``skipped``, with their absent
     shares), the shared-only ones and the row count. A member with no unique
@@ -264,8 +333,11 @@ def unique_subspaces(block_map, W: np.ndarray, *, unique: float = DEFAULT_UNIQUE
     r = _rows(rows, W.shape[0])
     sl = member_slices(block_map)
     absent = absent_shares(block_map, W, r)
-    read = [m for m in block_map.members if absent[m] < max_absent]
-    skipped = {m: absent[m] for m in block_map.members if m not in read}
+    asked = list(block_map.members) if read_members is None else _read_list(block_map, read_members)
+    read = [m for m in asked if absent[m] < max_absent]
+    skipped = {m: absent[m] for m in asked if m not in read}
+    if read_members is not None and skipped:
+        raise SpaceError(f"read members absent from >= {max_absent:g} of the rows: {skipped}")
     if len(read) < 2:
         raise SpaceError(f"a unique subspace needs >= 2 members present on most rows; only {read} are "
                          f"(absent shares {absent})")
@@ -322,6 +394,7 @@ def unique_subspaces(block_map, W: np.ndarray, *, unique: float = DEFAULT_UNIQUE
     out["U"] = Subspace(name="U", kind="unique-union", reads=list(read), weights=union, center=full_center.copy(),
                         detail={"members": [m for m in read if m not in shared_only]})
     info = {"read": read, "skipped": skipped, "shared_only": shared_only, "n_rows": n,
+            "not_read": [m for m in block_map.members if m not in asked],
             "max_absent": float(max_absent), "unique": float(unique)}
     return out, info
 
@@ -356,15 +429,20 @@ def orthonormalise(sub: Subspace, block_map, W: np.ndarray, *, weights=None, row
 
 def block_subspaces(block_map, W: np.ndarray, *, c: float = DEFAULT_SHARED_C, unique: float = DEFAULT_UNIQUE,
                     max_absent: float = DEFAULT_MAX_ABSENT, weights=None, rows=None,
-                    basis: bool = True) -> tuple[dict[str, Subspace], dict]:
+                    basis: bool = True, read_members: Sequence[str] | None = None) -> tuple[dict[str, Subspace], dict]:
     """Every object of one block: ``S``, each ``U:<m>``, then ``U``, in that order.
 
     With ``basis`` (default) each is orthonormalised on the same rows and
-    weights it was estimated on.
+    weights it was estimated on. With ``read_members`` every object reads those
+    members only, and ``S:all`` (``S`` from every member a row has, at the same
+    depth) comes last.
     """
-    objs = {"S": shared_subspace(block_map, c)}
-    uniq, info = unique_subspaces(block_map, W, unique=unique, max_absent=max_absent, weights=weights, rows=rows)
+    objs = {"S": shared_subspace(block_map, c, read_members)}
+    uniq, info = unique_subspaces(block_map, W, unique=unique, max_absent=max_absent, weights=weights, rows=rows,
+                                  read_members=read_members)
     objs.update(uniq)
+    if read_members is not None:
+        objs[SHARED_ALL] = replace(objs["S"], name=SHARED_ALL, reads=list(block_map.members))
     if basis:
         objs = {k: orthonormalise(v, block_map, W, weights=weights, rows=rows) for k, v in objs.items()}
     return objs, info
@@ -663,7 +741,7 @@ def save_subspaces(objects: dict[str, Subspace], meta: dict, out_dir: str | Path
             if v is not None:
                 arrays[f"{name}::{key}"] = np.asarray(v, dtype=float)
         listing.append({"name": name, "kind": s.kind, "reads": s.reads, "n_block": s.n_block,
-                        "raw_dim": s.raw_dim, "dim": s.dim, "detail": s.detail})
+                        "raw_dim": s.raw_dim, "dim": s.dim, "place_k": s.place_k, "detail": s.detail})
     npz = out / f"{stem}.npz"
     np.savez_compressed(npz, **arrays)
     doc = {"schema_version": SUBSPACES_SCHEMA_VERSION, "psytwill_version": __version__, **meta,
@@ -689,7 +767,7 @@ def load_subspaces(path: str | Path) -> tuple[dict[str, Subspace], dict]:
         get = (lambda k, n=o["name"]: data[f"{n}::{k}"] if f"{n}::{k}" in data.files else None)
         objs[o["name"]] = Subspace(name=o["name"], kind=o["kind"], reads=list(o["reads"]), n_block=o["n_block"],
                                    weights=get("weights"), center=get("center"), basis_mean=get("basis_mean"),
-                                   basis=get("basis"), detail=o["detail"])
+                                   basis=get("basis"), detail=o["detail"], place_k=o.get("place_k"))
     return objs, doc
 
 

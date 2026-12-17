@@ -558,3 +558,94 @@ def test_random_span_msc_refusals_are_unchanged():
         _ref_random_span_msc(bad, 3, 5)
     with pytest.raises(np.linalg.LinAlgError):
         su.random_span_msc(bad, 3, 5)
+
+
+# --- read members: the members a corpus always defines -----------------------
+
+
+def _gated(seed=0):
+    """_planted plus g, undefined on 40 % of rows: it shares a's first private latent and holds one alone."""
+    sp, z = _planted(seed)
+    rng = np.random.default_rng(seed + 100)
+    zg = rng.normal(size=(N, 1))
+    X = _embed(rng, np.hstack([z["a"][:, :1], zg]), 4)
+    gone = rng.random(N) < 0.4
+    X[gone] = np.nan
+    sp["g"] = _space("g", X)
+    return sp, z, gone
+
+
+def test_read_members_place_every_object_where_a_gated_member_is_undefined():
+    sp, z, gone = _gated()
+    bm = fit_block_map(sp, list(sp), np.arange(N))
+    W = bm.concat(sp)
+    plain, _ = su.block_subspaces(bm, W)
+    assert np.isnan(plain["U"].scores(bm, W)[gone]).all()  # the problem: unique objects read g
+    objs, info = su.block_subspaces(bm, W, read_members=["c", "a", "b"])
+    assert info["read"] == ["a", "b", "c"] and info["not_read"] == ["g"] and "U:g" not in objs
+    assert list(objs)[-1] == su.SHARED_ALL and objs["S"].reads == ["a", "b", "c"]
+    for name in ("S", "U:a", "U:b", "U"):
+        assert np.isfinite(objs[name].scores(bm, W)).all(), name
+    # g is masked, not read: changing its values moves nothing
+    W2 = W.copy()
+    W2[:, su.member_slices(bm)["g"]] = 7.0
+    draws, _ = su.draw_subspaces(objs, bm, W, n=2)
+    for name, o in {**objs, **draws}.items():
+        if o.dim and name != su.SHARED_ALL:
+            np.testing.assert_array_equal(o.scores(bm, W), o.scores(bm, W2), err_msg=name)
+    # unique among the read members: a keeps the latent it shares with g alone
+    assert su.span_overlap(objs["U:a"].scores(bm, W), z["a"])["msc"] > 0.99
+
+
+def test_read_members_solve_s_at_their_stable_depth_and_keep_its_leading_columns():
+    from psytwill.placement import k_prime
+
+    sp, _, gone = _gated(1)
+    bm = fit_block_map(sp, list(sp), np.arange(N))
+    W = bm.concat(sp)
+    S = su.shared_subspace(bm, read_members=["a", "b", "c"])
+    depth = k_prime(bm, ["a", "b", "c"])["k_prime_stable"]
+    assert S.place_k == depth >= S.n_block
+    masked = W.copy()
+    masked[:, su.member_slices(bm)["g"]] = np.nan
+    np.testing.assert_allclose(S.raw_scores(bm, W), bm.scores_from_concat(masked, depth)[:, :S.n_block])
+    # S:all reads g where a row has it: the block's own scores on complete rows
+    every = su.block_subspaces(bm, W, read_members=["a", "b", "c"], basis=False)[0][su.SHARED_ALL]
+    np.testing.assert_allclose(every.raw_scores(bm, W)[~gone], bm.scores_from_concat(W[~gone], S.n_block), atol=1e-10)
+    # a row whose present read members cannot place that depth stays unplaced
+    short = W.copy()
+    short[0, su.member_slices(bm)["a"]] = np.nan
+    short[0, su.member_slices(bm)["b"]] = np.nan
+    assert np.isnan(S.raw_scores(bm, short)[0]).all() and np.isfinite(S.raw_scores(bm, short)[1:]).all()
+
+
+def test_read_members_refusals():
+    sp, _, _ = _gated(2)
+    bm = fit_block_map(sp, list(sp), np.arange(N))
+    W = bm.concat(sp)
+    for bad, msg in ((["a"], ">= 2"), (["a", "a", "b"], "repeat"), (["a", "zzz"], "zzz")):
+        with pytest.raises(SpaceError, match=msg):
+            su.block_subspaces(bm, W, read_members=bad)
+    with pytest.raises(SpaceError, match="absent from"):
+        su.unique_subspaces(bm, W, read_members=["a", "g"], max_absent=0.2)
+    with pytest.raises(SpaceError, match="place_k"):
+        su.Subspace(name="S", kind="shared", reads=["a"], n_block=3, place_k=2)
+
+
+def test_space_subspaces_read_members_round_trips_through_the_cli(tmp_path, capsys):
+    table = _frames_table(tmp_path / "librispeech_audio_frames_features.parquet", "librispeech", 0)
+    out, sub = tmp_path / "space", tmp_path / "sub"
+    key = ["--key", "stimulus_id,time", "--window", "0.5"]
+    assert main(["space", "fit", "--features", str(table), *key, "--groups-from-label", "--members", "a,b,c",
+                 "--block", "T", "--fixed-k", "3", "--n-splits", "3", "--n-perm", "150", "--k-nn", "10",
+                 "--eval-n", "0", "--seed", "0", "-o", str(out), "--stem", "T"]) == 0
+    assert main(["space", "subspaces", "--like", str(out / "T.json"), "--read-members", "a,b", "--draws", "2",
+                 "--n-random", "5", "-o", str(sub)]) == 0
+    objs, doc = su.load_subspaces(sub / "T_subspaces.json")
+    assert doc["schema_version"] == "1.2" and doc["read_members"] == ["a", "b"]
+    assert objs["S"].place_k == doc["shared_place_k"] == objs["S@d001"].place_k and objs["S@d001"].reads == ["a", "b"]
+    assert objs["S:all"].reads == ["a", "b", "c"] and not any(n.startswith("U:c") for n in objs)
+    assert main(["space", "project", "--features", str(table), *key, "--space", str(out / "T.json"),
+                 "--subspaces", str(sub / "T_subspaces.json"), "-o", str(tmp_path / "p.parquet")]) == 0
+    p = pd.read_parquet(tmp_path / "p.parquet")
+    assert {"S__000", "S:all__000", "U__000"} <= set(p.columns) and p.notna().all().all()
